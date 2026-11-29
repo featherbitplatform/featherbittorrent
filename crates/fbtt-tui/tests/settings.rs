@@ -1069,3 +1069,195 @@ fn proxy_edits_are_unsaved_changes() {
         "{text}"
     );
 }
+
+// The alternative limits half of the Speed section.
+
+/// The library with the settings view filled with an alternative pair and its schedule: the
+/// alternative rows show and save as their own change.
+fn alt_snapshot() -> Snapshot {
+    let mut snap = loaded(false);
+    snap.alt_speed = Some(true);
+    if let SettingsState::Loaded(view) = &mut snap.settings {
+        view.alt_speed = fbtt_core::AltSpeedConfig {
+            download_kib: 100,
+            upload_kib: 50,
+            active: true,
+            schedule: fbtt_core::Schedule {
+                enabled: true,
+                from: fbtt_core::ClockTime { hour: 8, minute: 0 },
+                to: fbtt_core::ClockTime {
+                    hour: 20,
+                    minute: 0,
+                },
+                days: vec![
+                    fbtt_core::Day::Mon,
+                    fbtt_core::Day::Wed,
+                    fbtt_core::Day::Fri,
+                ],
+            },
+        };
+    }
+    snap
+}
+
+#[test]
+fn speed_form_saves_alternative_limits_as_their_own_change() {
+    let snap = alt_snapshot();
+    let mut model = open_speed(&snap);
+    // The alternative download row is five rows below the first field.
+    down(&mut model, &snap, 5);
+    replace_field(&mut model, &snap, "200");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(
+        actions,
+        vec![Action::Command(Command::Settings(SettingsCommand::Save(
+            SettingsChange::AltSpeed(fbtt_core::AltSpeedConfig {
+                download_kib: 200,
+                upload_kib: 50,
+                active: true,
+                schedule: fbtt_core::Schedule {
+                    enabled: true,
+                    from: fbtt_core::ClockTime { hour: 8, minute: 0 },
+                    to: fbtt_core::ClockTime {
+                        hour: 20,
+                        minute: 0
+                    },
+                    days: vec![
+                        fbtt_core::Day::Mon,
+                        fbtt_core::Day::Wed,
+                        fbtt_core::Day::Fri,
+                    ],
+                },
+            })
+        )))],
+        "the alternative half went out as its own change, with the normal half untouched"
+    );
+}
+
+#[test]
+fn a_bad_time_shows_the_refusal_and_sends_nothing() {
+    let snap = alt_snapshot();
+    let mut model = open_speed(&snap);
+    down(&mut model, &snap, 8);
+    replace_field(&mut model, &snap, "8:00");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(actions.is_empty(), "a bad time sent a change: {actions:?}");
+    let screen = Screen::new(&model, &snap, 120, 30);
+    let text = screen.text();
+    assert!(
+        text.contains("Write the time as HH:MM, from 00:00 to 23:59."),
+        "{text}"
+    );
+    let (x, y) = screen.find("8:00").expect("the From field was not drawn");
+    assert_eq!(
+        screen.fg(x, y),
+        ratatui::style::Color::Rgb(0xed, 0x4a, 0x49),
+        "the field with the bad time is not marked:\n{text}"
+    );
+}
+
+#[test]
+fn both_halves_changed_speed_goes_first_and_alt_speed_after_success() {
+    let snap = alt_snapshot();
+    let mut model = open_speed(&snap);
+    replace_field(&mut model, &snap, "64");
+    down(&mut model, &snap, 5);
+    replace_field(&mut model, &snap, "200");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(actions.len(), 1, "one save goes out: {actions:?}");
+    assert!(
+        matches!(
+            actions[0],
+            Action::Command(Command::Settings(SettingsCommand::Save(
+                SettingsChange::Speed(_)
+            )))
+        ),
+        "the normal half goes first: {actions:?}"
+    );
+    // The answer sends the alternative change, and the answer to that sends nothing.
+    let actions = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    assert_eq!(
+        actions.len(),
+        1,
+        "the alternative change went out: {actions:?}"
+    );
+    assert!(
+        matches!(
+            actions[0],
+            Action::Command(Command::Settings(SettingsCommand::Save(
+                SettingsChange::AltSpeed(_)
+            )))
+        ),
+        "and it is the alternative change: {actions:?}"
+    );
+    let actions = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    assert!(actions.is_empty(), "nothing was left to send: {actions:?}");
+}
+
+#[test]
+fn speed_refused_alt_speed_is_not_sent() {
+    let snap = alt_snapshot();
+    let mut model = open_speed(&snap);
+    replace_field(&mut model, &snap, "64");
+    down(&mut model, &snap, 5);
+    replace_field(&mut model, &snap, "200");
+    model.handle_key(ctrl_s(), &snap);
+    let actions = model.push_notice(
+        Notice::Error("the engine refused".to_string()),
+        Instant::now(),
+    );
+    assert!(
+        actions.is_empty(),
+        "the alternative change went out after a refused speed save: {actions:?}"
+    );
+    let text = Screen::new(&model, &snap, 120, 30).text();
+    assert!(text.contains("the engine refused"), "{text}");
+    assert!(
+        text.contains("64") && text.contains("200"),
+        "the typed values were lost:\n{text}"
+    );
+}
+
+#[test]
+fn no_day_selected_shows_the_refusal_and_sends_nothing() {
+    let snap = alt_snapshot();
+    let mut model = open_speed(&snap);
+    // The view has Monday, Wednesday and Friday checked: uncheck all three.
+    down(&mut model, &snap, 10);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    down(&mut model, &snap, 2);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    down(&mut model, &snap, 2);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(
+        actions.is_empty(),
+        "a change went out with no day selected: {actions:?}"
+    );
+    let text = Screen::new(&model, &snap, 120, 30).text();
+    assert!(text.contains("Choose at least one day."), "{text}");
+}
+
+#[test]
+fn alternative_rows_are_hidden_when_the_state_is_unknown() {
+    let snap = loaded(false);
+    let mut model = open_speed(&snap);
+    let text = Screen::new(&model, &snap, 120, 30).text();
+    assert!(text.contains("Download limit KiB/s"), "{text}");
+    assert!(!text.contains("Alternative limits"), "{text}");
+    assert!(!text.contains("Schedule"), "{text}");
+    assert!(!text.contains("Alternative download limit KiB/s"), "{text}");
+
+    // Speed saves as it does today: the normal change only.
+    replace_field(&mut model, &snap, "64");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [Action::Command(Command::Settings(SettingsCommand::Save(
+                SettingsChange::Speed(_)
+            )))]
+        ),
+        "{actions:?}"
+    );
+}

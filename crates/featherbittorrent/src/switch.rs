@@ -67,6 +67,20 @@ const SAVING: &str = "Saving...";
 /// What the footer says when a key press produced a command the backend would not take:
 /// its queue was full, so that press did nothing and the person should press it again.
 const BUSY: &str = "Busy, try again";
+
+/// Sends what a notice gave the screen. The settings screen owes the backend one command of its
+/// own when the normal change is answered well and the alternative half is still unsaved; a full
+/// queue drops it and says so.
+fn send_actions(model: &mut Model, actions: Vec<Action>, commands: &fbtt_core::Commands) {
+    for action in actions {
+        if let Action::Command(command) = action
+            && !commands.send(command)
+            && !model.quit_requested()
+        {
+            model.push_notice(Notice::Error(BUSY.to_string()), Instant::now());
+        }
+    }
+}
 /// What the footer says when the connect screen asks for the library this run already drives: the answer is
 /// that nothing changes, so the press needs a word rather than silence.
 const ALREADY_ON_THIS_LIBRARY: &str = "This library is already running its own engine";
@@ -793,7 +807,10 @@ async fn run_loop(
                                     target,
                                 );
                             }
-                            other => model.push_notice(other, Instant::now()),
+                            other => {
+                                let actions = model.push_notice(other, Instant::now());
+                                send_actions(model, actions, &parts.commands);
+                            }
                         }
                     }
                     if let Some(target) = refused {
@@ -822,7 +839,8 @@ async fn run_loop(
             // queue cannot happen while this loop runs: `work` keeps a sender of its own open between jobs, and
             // a queue with a live sender is never closed - so there is nothing to report when nothing arrives.
             done = once(rx.recv()) => if let Some(notice) = done {
-                model.push_notice(notice, Instant::now());
+                let actions = model.push_notice(notice, Instant::now());
+                send_actions(model, actions, &parts.commands);
                 dirty = true;
             },
             _ = frame.tick() => {

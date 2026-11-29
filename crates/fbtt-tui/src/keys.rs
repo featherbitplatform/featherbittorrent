@@ -40,6 +40,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("a", "add"),
     ("d", "delete"),
     ("S", "settings"),
+    ("A", "Use alternative limits"),
     ("c", "connect"),
     ("K", "devices"),
     ("?", "help"),
@@ -136,6 +137,14 @@ pub(crate) fn handle(model: &mut Model, key: KeyEvent, snap: &Snapshot) -> Vec<A
         code => {
             // Any other key answers the pending confirmation by not confirming it.
             model.cancel_quit();
+            // The alternative limits: the switch the `A` key owns. It is inert while the
+            // backend cannot answer for it, which is what an old server says.
+            if code == KeyCode::Char('A') {
+                return match snap.alt_speed {
+                    Some(current) => vec![Action::Command(Command::SetAltSpeed(!current))],
+                    None => Vec::new(),
+                };
+            }
             if model.files_focused {
                 return file_list_keys(model, code, snap);
             }

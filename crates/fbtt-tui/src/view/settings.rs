@@ -16,8 +16,8 @@ use crate::format;
 use crate::modal::{Input, Masked, keys_hint};
 use crate::model::Model;
 use crate::settings::{
-    DownloadsRow, Focus, HTTP_HELP, NEW_ADDRESS, PROXY_HELP, ProxyRow, SECTIONS, SET_IN_CONFIG,
-    SPEED_SAVE_ROW, SettingsScreen, TOO_OLD, TuiSection, UDP_LINE,
+    DAY_NAMES, DownloadsRow, Focus, HTTP_HELP, NEW_ADDRESS, PROXY_HELP, ProxyRow, SECTIONS,
+    SET_IN_CONFIG, SettingsScreen, SpeedRow, TOO_OLD, TuiSection, UDP_LINE, normal_row,
 };
 use crate::theme;
 
@@ -368,7 +368,8 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> Vec<Line<'static>> {
         }
         TuiSection::Speed => {
             let form = &screen.speed;
-            let on = |row: usize| fields && form.row == row;
+            let at = form.current();
+            let on = |row: SpeedRow| fields && at == row;
             let names = [
                 "Download limit KiB/s",
                 "Upload limit KiB/s",
@@ -377,6 +378,7 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> Vec<Line<'static>> {
                 "Active total",
             ];
             for (index, name) in names.iter().enumerate() {
+                let row = normal_row(index);
                 if index == 2 {
                     lines.push(Line::default());
                     lines.push(heading("Queue"));
@@ -384,15 +386,61 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> Vec<Line<'static>> {
                 lines.push(field(
                     name,
                     &form.fields[index],
-                    on(index),
+                    on(row),
                     editing,
-                    form.invalid == Some(index),
+                    form.invalid == Some(row),
                     room,
                 ));
             }
             lines.push(muted("  0 or nothing means unlimited"));
+            if form.alt_visible {
+                lines.push(Line::default());
+                lines.push(heading("Alternative limits"));
+                lines.push(field(
+                    "Alternative download limit KiB/s",
+                    &form.alt_download,
+                    on(SpeedRow::AltDownload),
+                    editing,
+                    form.invalid == Some(SpeedRow::AltDownload),
+                    room,
+                ));
+                lines.push(field(
+                    "Alternative upload limit KiB/s",
+                    &form.alt_upload,
+                    on(SpeedRow::AltUpload),
+                    editing,
+                    form.invalid == Some(SpeedRow::AltUpload),
+                    room,
+                ));
+                lines.push(Line::default());
+                lines.push(heading("Schedule"));
+                lines.push(switch(
+                    "Switch on a schedule",
+                    form.schedule_enabled,
+                    on(SpeedRow::ScheduleEnabled),
+                ));
+                lines.push(field(
+                    "From",
+                    &form.from,
+                    on(SpeedRow::From),
+                    editing,
+                    form.invalid == Some(SpeedRow::From),
+                    room,
+                ));
+                lines.push(field(
+                    "To",
+                    &form.to,
+                    on(SpeedRow::To),
+                    editing,
+                    form.invalid == Some(SpeedRow::To),
+                    room,
+                ));
+                for (index, name) in DAY_NAMES.iter().enumerate() {
+                    lines.push(switch(name, form.days[index], on(SpeedRow::Day(index))));
+                }
+            }
             lines.push(Line::default());
-            lines.push(save_row(on(SPEED_SAVE_ROW), screen.saving()));
+            lines.push(save_row(on(SpeedRow::Save), screen.saving()));
         }
         TuiSection::Proxy => proxy_lines(&mut lines, screen, width, room),
     }
