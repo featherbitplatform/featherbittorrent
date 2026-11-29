@@ -65,6 +65,11 @@ async fn within<T>(what: impl std::future::Future<Output = T>) -> T {
         .unwrap_or_else(|_| panic!("nothing happened within {} seconds", DEADLINE.as_secs()))
 }
 
+/// The wall a schedule test stands a server on: the tick the scheduler counts, and the readings it
+/// gets between them. A fn pointer - the fixed walls these tests use - so a restart can hand the next
+/// run the same wall as is (see [`Served::start_with_clock`] and [`Served::restart`]).
+type ScheduleWall = (Duration, fn() -> (Day, ClockTime));
+
 /// A server with a library of its own, on a scratch directory kept alive beside it.
 struct Served {
     /// The scratch library, removed when this goes down. Held for no other reason than that everything
@@ -73,6 +78,10 @@ struct Served {
     /// Where `config.yaml` and the state file are.
     paths: Paths,
     server: Server,
+    /// The scheduler tick and clock given to this server, `None` when it reads the machine's own wall:
+    /// held so [`restart`](Self::restart) hands the next run the same wall the first ran on, and no
+    /// schedule assertion here ever depends on the minute the test job started in.
+    clock: Option<ScheduleWall>,
 }
 
 impl Served {
@@ -95,7 +104,47 @@ impl Served {
         ))
         .await
         .expect("start the server");
-        Served { dir, paths, server }
+        Served {
+            dir,
+            paths,
+            server,
+            clock: None,
+        }
+    }
+
+    /// [`start`](Self::start) with the alt-speed scheduler's tick and wall handed to the server: what the
+    /// schedule tests need, so a window's answer comes from the test's own readings and a server with an
+    /// enabled schedule never reads the machine's clock (see [`Server::start_with_clock`]). The tick is not
+    /// production's minute either, so an edge lands on the next reading rather than the next real minute.
+    async fn start_with_clock(
+        tag: &str,
+        tick: Duration,
+        wall: fn() -> (Day, ClockTime),
+        base: impl FnOnce(&Path) -> Config,
+    ) -> Served {
+        let dir = ScratchDir::new(tag);
+        let paths = Paths {
+            config_dir: dir.path().join("config"),
+            data_dir: dir.path().join("data"),
+        };
+        let config = base(dir.path()).resolve(&paths);
+        let lock = LibraryLock::acquire(&paths.lock_file()).expect("lock the library");
+        let server = within(Server::start_with_clock(
+            loopback(&config),
+            config,
+            &paths,
+            lock,
+            tick,
+            wall,
+        ))
+        .await
+        .expect("start the server");
+        Served {
+            dir,
+            paths,
+            server,
+            clock: Some((tick, wall)),
+        }
     }
 
     /// The same, on the desktop app's engine: [`Server::start_desktop`] with [`LAUNCH_SECRET`] and no
@@ -123,7 +172,12 @@ impl Served {
         ))
         .await
         .expect("start the server");
-        Served { dir, paths, server }
+        Served {
+            dir,
+            paths,
+            server,
+            clock: None,
+        }
     }
 
     /// The address to send requests to.
@@ -144,22 +198,46 @@ impl Served {
     /// Stops serving, saves and releases the library, then starts again on the same library, with its
     /// config read back from the file - the restart that says a save survives.
     async fn restart(self) -> Served {
-        let Served { dir, paths, server } = self;
+        let Served {
+            dir,
+            paths,
+            server,
+            clock,
+        } = self;
         within(server.shutdown()).await.expect("the last save ran");
         let config = Config::load_for_edit(&paths.config_file())
             .expect("the config reads back")
             .expect("a file was written");
         let config = config.resolve(&paths);
         let lock = LibraryLock::acquire(&paths.lock_file()).expect("lock the library");
-        let server = within(Server::start_with_settings(
-            loopback(&config),
-            config,
-            &paths,
-            lock,
-        ))
-        .await
-        .expect("start the server again");
-        Served { dir, paths, server }
+        // The next run gets the wall the first one ran on: a schedule assertion survives a restart only
+        // if it does not depend on which minute the restart happens in.
+        let server = match clock {
+            Some((tick, wall)) => within(Server::start_with_clock(
+                loopback(&config),
+                config,
+                &paths,
+                lock,
+                tick,
+                wall,
+            ))
+            .await
+            .expect("start the server again"),
+            None => within(Server::start_with_settings(
+                loopback(&config),
+                config,
+                &paths,
+                lock,
+            ))
+            .await
+            .expect("start the server again"),
+        };
+        Served {
+            dir,
+            paths,
+            server,
+            clock,
+        }
     }
 
     /// Writes `config` to `config.yaml` as it stands, unresolved: what a person editing the file by hand
@@ -177,6 +255,20 @@ impl Served {
         within(server.shutdown()).await.expect("the last save ran");
         drop(dir);
     }
+}
+
+/// The wall the schedule tests stand the servers on: Wednesday noon, every reading. Equal answers
+/// make "this window is open right now" and "this one is closed" hold on every run whatever day and
+/// hour the test job starts in, and a fn pointer means a restart hands the same wall to the next run
+/// as is (see [`Served::start_with_clock`]).
+fn wednesday_noon() -> (Day, ClockTime) {
+    (
+        Day::Wed,
+        ClockTime {
+            hour: 12,
+            minute: 0,
+        },
+    )
 }
 
 /// The settings every engine here runs on: this config's, with the listening moved to loopback on a port
@@ -529,6 +621,28 @@ async fn wait_until(count: &mut tokio::sync::watch::Receiver<u64>, want: u64) ->
     *count.borrow_and_update()
 }
 
+/// Repeats the bearer `GET` at `url` until the answer satisfies `is_done`, and returns that answer: what
+/// the schedule tests use to watch this server's own loop act, since the reading that produces the edge
+/// is the injected clock's next tick and not something a request can make happen. Bounded by the same
+/// [`DEADLINE`] every other wait here uses, so a server that never acts fails with a message.
+async fn get_until(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    is_done: impl Fn(&Value) -> bool,
+) -> Value {
+    within(async {
+        loop {
+            let answer = body(get_bearer(client, url, token).await).await;
+            if is_done(&answer) {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+}
+
 /// Opens the save hold when a test goes out of scope, including on the way out of a failed assertion: tokio
 /// waits for every blocking job when a runtime is dropped, and a parked save only stops waiting when somebody
 /// opens the hold. Releasing twice costs nothing.
@@ -723,9 +837,15 @@ const ALL_DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 async fn put_alt_speed_saves_and_answers_the_view() {
     // The normal pair at 7 KiB/s and no alternative pair at all, which is how a file from before this
     // section reads: the rates the engine runs under are the normal ones, and the switch has nothing
-    // yet to say about them.
-    let served = Served::start(
+    // yet to say about them. The scheduler stands on the test's own clock and tick: the Friday window
+    // this test saves is closed at every reading this run will ever get, so every rate assertion below
+    // is about this run and not about the minute the test job happens to start in - on the machine's
+    // own wall a suite run on a Friday night would have had the window open on the server before the
+    // first assertion ran.
+    let served = Served::start_with_clock(
         "settings-alt-save",
+        Duration::from_millis(25),
+        wednesday_noon,
         alt_config((7, 4), (0, 0), false, Schedule::default()),
     )
     .await;
@@ -774,7 +894,9 @@ async fn put_alt_speed_saves_and_answers_the_view() {
     );
 
     // The engine follows a rates save only while the alternative pair is in force, and here it is not:
-    // the rates this run is under are still the normal pair, and only the file changed.
+    // the rates this run is under are still the normal pair, and only the file changed. The window it
+    // just got is closed at every reading this clock will ever give, so no reading moves the switch
+    // under it either, and this assertion holds a tick later exactly as it holds now.
     let session = body(get_bearer(&client, &served.url("/api/v1/session"), &token).await).await;
     assert_eq!(
         session["download_limit"],
@@ -795,10 +917,9 @@ async fn put_alt_speed_saves_and_answers_the_view() {
     );
 
     // Stop and serve the same library again, the config read back from the file: the pair and the
-    // window are what the next run reads, part for part. Which pair the next run *starts* under is
-    // this window's first reading and the switch's - `restart_inside_the_window_starts_active` in
-    // fbtt-core's own tests checks that with a clock it controls - so what this asserts is the record:
-    // the rates and the window, which no reading of the clock can move.
+    // window are what the next run reads, part for part. That run gets the same Wednesday noon the
+    // first one stood on, so which pair it starts under - and stays under - is settled by the record
+    // and this clock together, not by the minute of the restart.
     let served = served.restart().await;
     let client = http();
     let token = bearer(&served).await;
@@ -813,6 +934,104 @@ async fn put_alt_speed_saves_and_answers_the_view() {
         "{view}",
     );
     assert_eq!(view["speed"]["download_kib"], 7, "{view}");
+    // The window the file now holds is closed at every reading of this wall and the switch in it says
+    // off, so the next run starts - and, with no edge coming, keeps on running - under the normal pair.
+    let session = body(get_bearer(&client, &served.url("/api/v1/session"), &token).await).await;
+    assert_eq!(
+        session["download_limit"],
+        7 * 1024,
+        "the closed window answers off and the run starts under the normal pair: {session}"
+    );
+    assert_eq!(session["upload_limit"], 4 * 1024, "{session}");
+
+    served.stop().await;
+}
+
+/// The schedule half of an alternative save reaching the server's own loop: `PUT
+/// `/api/v1/settings/alt-speed`` hands the new window - and the switch as the file holds it - to the
+/// scheduler inside the same write that saved it, so the window the loop judges its next reading by is
+/// the one just written, and a server whose switch is off comes under an open window at that next
+/// reading with nobody touching the switch route. This wall is Wednesday noon and the saved window is
+/// every Wednesday from noon to noon - equal readings are the whole day - so the window is open the
+/// moment the loop hears of it, and the server's own file, switch and engine move to the alternative
+/// pair together. Without the save telling the loop, the run would sit on the schedule it started with
+/// and never ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_open_schedule_takes_the_server_on_its_next_reading() {
+    let served = Served::start_with_clock(
+        "settings-alt-schedule-on",
+        Duration::from_millis(25),
+        wednesday_noon,
+        alt_config((7, 4), (30, 5), false, Schedule::default()),
+    )
+    .await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    // Off, under the normal pair, before anybody saves a window.
+    let session = body(get_bearer(&client, &served.url("/api/v1/session"), &token).await).await;
+    assert_eq!(
+        session["download_limit"],
+        7 * 1024,
+        "this run starts with the switch off: {session}"
+    );
+
+    // The window, enabled and open right now on this wall, with the body carrying the screen's copy of
+    // the switch - the route keeps the file's off, and says so in its answer.
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/alt-speed"),
+        &token,
+        alt_speed_body(30, 5, false, true, "12:00", "12:00", json!(["wed"])),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a schedule save answers the settings it made",
+    );
+    let view = body(response).await;
+    assert_eq!(
+        view["alt_speed"]["active"], false,
+        "the save keeps the switch as the file has it: {view}"
+    );
+    assert_eq!(
+        view["alt_speed"]["schedule"]["days"],
+        json!(["wed"]),
+        "{view}"
+    );
+
+    // And then the server acts on its own: the loop's next reading falls inside the window it just
+    // got, the answer differs from the switch, and the switch route's whole write - file, switch and
+    // engine together - runs on the server for it. The view goes live first because the engine and the
+    // file move inside that write before its new state can be read from it, so the waits below end in
+    // the order the change lands, never beside it.
+    let moved = get_until(&client, &served.url("/api/v1/settings"), &token, |answer| {
+        answer["alt_speed"]["active"] == json!(true)
+    })
+    .await;
+    assert_eq!(
+        moved["alt_speed"]["schedule"]["days"],
+        json!(["wed"]),
+        "the switch moved under the window just saved: {moved}"
+    );
+    assert_eq!(
+        moved["speed"]["download_kib"], 7,
+        "and the normal pair in the view is still the normal pair: {moved}"
+    );
+    let session = get_until(&client, &served.url("/api/v1/session"), &token, |answer| {
+        answer["download_limit"] == json!(30 * 1024) && answer["upload_limit"] == json!(5 * 1024)
+    })
+    .await;
+    assert_eq!(
+        session["download_limit"],
+        30 * 1024,
+        "the engine is under the alternative pair the open window chose: {session}"
+    );
+    assert!(
+        file_alt_speed(&served).active,
+        "and the file records the window's answer"
+    );
 
     served.stop().await;
 }

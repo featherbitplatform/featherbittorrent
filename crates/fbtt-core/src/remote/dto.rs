@@ -6,6 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::AltSpeedConfig;
+use crate::settings::SettingsView;
+
 /// One torrent, as `GET /api/v1/torrents` and `GET /api/v1/torrents/{id}` answer it.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -191,6 +194,26 @@ pub(crate) struct LimitsBody {
 pub(crate) struct AltSpeedActive {
     /// Which of the server's two rate pairs is in force.
     pub(crate) active: bool,
+}
+
+/// The answer of `GET /api/v1/settings` and of every settings `PUT`: the whole [`SettingsView`],
+/// with the alternative pair read as optional.
+///
+/// `SettingsView.alt_speed` carries a `#[serde(default)]`, so reading the view alone cannot tell
+/// "this server's view has the switch" from "this server predates the alternative pair and the
+/// defaults were filled in" - and guessing wrong reports a switch of `Some(false)` on a server
+/// that never answered the question. The `alt_speed` key is pulled out of the answer here, before
+/// the flattened view is read; its absence means this server has no alternative pair at all,
+/// which is what [`crate::Snapshot::alt_speed`] carries as `None` (see [`crate::remote::map`]'s
+/// module docs for why this client reads the server's shapes as its own tolerant ones).
+#[derive(Debug, Deserialize)]
+pub(crate) struct SettingsDto {
+    /// Everything else the view answers, in the view's own shape. The key below consumes
+    /// `alt_speed`, so the flattened view never sees it and fills its own default.
+    #[serde(flatten)]
+    pub(crate) view: SettingsView,
+    /// The alternative pair, or `None` when this server's view carries no such key.
+    pub(crate) alt_speed: Option<AltSpeedConfig>,
 }
 
 /// The body of `POST /api/v1/auth/devices`: a name and the one-line OpenSSH key behind it.

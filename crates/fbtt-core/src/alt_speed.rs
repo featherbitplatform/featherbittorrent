@@ -122,10 +122,18 @@ pub type Edge = bool;
 /// differ from a file that says off, and the window wins from the first tick; if the file agreed
 /// with the window, nothing is sent, because nothing changed.
 ///
-/// `updates` is where a schedule edit arrives: the owner sends the schedule it just wrote, the
-/// loop keeps it for the next tick, and a tick then judges the moment against the new window -
-/// which, if the edit moved an edge across now, is itself an edge. A closed `updates` is the
-/// owner saying it is done: the loop returns, and the last schedule it was given is still what
+/// `updates` is where a schedule edit arrives: the owner sends the schedule it just wrote together
+/// with the switch as the file has it, the loop keeps the schedule for the next tick, and a tick
+/// then judges the moment against the new window - which, if the edit moved an edge across now,
+/// is itself an edge. An update that *enables* a schedule is a start for that window: while a
+/// schedule is disabled the loop computes nothing, its memory has gone stale with respect to the
+/// window the file is about to get, and a manual switch made in that time stands only until some
+/// window starts mattering. So an update that moves `enabled` from false to true re-seeds the
+/// loop's memory with the switch the update carries, exactly as a start does, and the very next
+/// reading may correct a hand that turned the pair on for a window that is closed right now. An
+/// update that leaves the schedule enabled - a window moved - deliberately does not re-seed: that
+/// is the case where a manual switch between two edges must keep standing. A closed `updates` is
+/// the owner saying it is done: the loop returns, and the last schedule it was given is still what
 /// `updates` was fed.
 ///
 /// `on_edge` runs on the loop's task and must not await or block on anything the backend waits
@@ -140,7 +148,7 @@ pub fn spawn<C, F>(
     active: bool,
     tick: Duration,
     clock: C,
-    mut updates: UnboundedReceiver<Schedule>,
+    mut updates: UnboundedReceiver<(Schedule, bool)>,
     mut on_edge: F,
 ) -> JoinHandle<()>
 where
@@ -160,11 +168,19 @@ where
                 // judged against the new window, not the window being replaced.
                 biased;
                 update = updates.recv() => {
-                    let Some(update) = update else {
+                    let Some((update, switch)) = update else {
                         // The owner dropped its end: it is shutting down, and there is nobody
                         // left to tell.
                         return;
                     };
+                    if !schedule.enabled && update.enabled {
+                        // The schedule was disabled, so every answer this loop holds comes from
+                        // a window the file no longer has. Re-seed from the switch the update
+                        // carries - the same seed a start takes - and the next reading is free to
+                        // correct a switch a hand moved while nothing was asking (see the
+                        // `updates` paragraph above).
+                        last = switch;
+                    }
                     schedule = update;
                 }
                 _ = ticker.tick() => {
@@ -326,5 +342,26 @@ mod tests {
         // Friday's window says nothing about the second evening.
         assert!(in_window(&late_night, Day::Sat, time("04:00")));
         assert!(!in_window(&late_night, Day::Sat, time("23:00")));
+    }
+
+    /// What [`super::clock_now`] can only do with a real zone database behind it: resolve an IANA
+    /// zone by its name.
+    ///
+    /// With jiff's `tz-system` alone - no bundled and no zoneinfo database - a zone looked up by
+    /// name is not found and the system zone falls back to one that behaves like UTC: on Windows
+    /// always, and on Unix whenever `TZ` names a zone (common in containers), a wall-clock
+    /// schedule then silently runs on UTC. `tzdb-bundle-platform` (the database jiff carries,
+    /// used where the system has none) and `tzdb-zoneinfo` (reading the machine's zoneinfo on
+    /// Unix) are what `Cargo.toml` asks jiff for to prevent that, and this test is the assertion
+    /// that they are still asked for. For this test the mutation is the feature list itself:
+    /// take either name out of the manifest and the zone database cannot answer "Europe/Rome"
+    /// where the machine has no copy to read.
+    #[test]
+    fn a_named_time_zone_resolves() {
+        assert!(
+            jiff::tz::TimeZone::get("Europe/Rome").is_ok(),
+            "a schedule's 22:00 means Rome's 22:00 on a box whose clock runs in Rome, so the \
+             zone database has to answer that name"
+        );
     }
 }

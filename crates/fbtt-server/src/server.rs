@@ -227,6 +227,26 @@ impl Server {
         Self::build(settings, config, paths, lock, None).await
     }
 
+    /// [`start_with_settings`](Self::start_with_settings) with the alt-speed scheduler's tick and
+    /// clock given to it as well: what a schedule test needs in order to drive a window on a clock
+    /// it moves and never read the machine's own wall while that window is enabled. The engine's
+    /// settings, the config and everything else are exactly as the plain start has them. Only the
+    /// `test-support` feature compiles it in (see [`fbtt_core::alt_speed::spawn`]).
+    #[cfg(feature = "test-support")]
+    pub async fn start_with_clock<C>(
+        settings: Settings,
+        config: Config,
+        paths: &Paths,
+        lock: LibraryLock,
+        tick: Duration,
+        clock: C,
+    ) -> Result<Self, ServerError>
+    where
+        C: Fn() -> (fbtt_core::Day, fbtt_core::ClockTime) + Send + 'static,
+    {
+        Self::build_with_clock(settings, config, paths, lock, None, tick, clock).await
+    }
+
     /// The engine the desktop app starts for its own window: [`start_with_settings`](Self::start_with_settings)
     /// with the access [`DesktopAccess`] describes.
     ///
@@ -255,7 +275,9 @@ impl Server {
         Self::build(settings, config, paths, lock, Some(access)).await
     }
 
-    /// The three starts, which differ only in where the settings came from and in the desktop access.
+    /// The three starts, which differ only in where the settings came from and in the desktop
+    /// access - all of them with the production scheduler tick and clock, one minute and the
+    /// machine's own clock (see [`build_with_clock`]).
     async fn build(
         settings: Settings,
         config: Config,
@@ -263,6 +285,34 @@ impl Server {
         lock: LibraryLock,
         desktop: Option<DesktopAccess>,
     ) -> Result<Self, ServerError> {
+        Self::build_with_clock(
+            settings,
+            config,
+            paths,
+            lock,
+            desktop,
+            fbtt_core::alt_speed::SCHEDULER_TICK,
+            fbtt_core::alt_speed::clock_now,
+        )
+        .await
+    }
+
+    /// The three starts, plus the alt-speed scheduler's tick and clock: production hands in one
+    /// minute and [`fbtt_core::alt_speed::clock_now`], and the `test-support` constructor starts a
+    /// server on a test's short tick and moving clock, so schedule edges land on the next reading
+    /// rather than on the next real minute (see [`fbtt_core::alt_speed::spawn`]).
+    async fn build_with_clock<C>(
+        settings: Settings,
+        config: Config,
+        paths: &Paths,
+        lock: LibraryLock,
+        desktop: Option<DesktopAccess>,
+        tick: Duration,
+        clock: C,
+    ) -> Result<Self, ServerError>
+    where
+        C: Fn() -> (fbtt_core::Day, fbtt_core::ClockTime) + Send + 'static,
+    {
         // The section this server was started from. A config with none is not a contradiction: `serve`
         // only gets here once something chose to serve, but a caller that hands its own settings (a test,
         // or a run serving a library somewhere other than where its config points) may hand a config that
@@ -393,8 +443,8 @@ impl Server {
         let alt_speed = fbtt_core::alt_speed::spawn(
             alt_start.0,
             alt_start.1,
-            fbtt_core::alt_speed::SCHEDULER_TICK,
-            fbtt_core::alt_speed::clock_now,
+            tick,
+            clock,
             alt_updates_rx,
             fbtt_core::alt_speed::edge_sender(alt_edges_tx),
         );

@@ -157,7 +157,7 @@ pub(crate) struct Shared {
     /// run started on. A plain unbounded sender: the loop reads everything it is given, so a send never
     /// waits, and it happens inside the write that wrote the window, so two saves tell the loop in the
     /// order the file has them. Not in the `Debug` printing below.
-    alt_updates: mpsc::UnboundedSender<fbtt_core::Schedule>,
+    alt_updates: mpsc::UnboundedSender<(fbtt_core::Schedule, bool)>,
     /// The hash an unknown user name is verified against, so that answering "no such account" costs
     /// what answering "wrong password" costs. `None` when no account could have been found anyway -
     /// with no users, or with nobody signing in, there is no name worth hiding. See [`login`].
@@ -226,7 +226,7 @@ impl Shared {
         launch: Option<(String, bool)>,
         proxy_password: Option<Arc<crate::KeychainWorker>>,
         automation: fbtt_core::downloads::AutomationHandle,
-        alt_updates: mpsc::UnboundedSender<fbtt_core::Schedule>,
+        alt_updates: mpsc::UnboundedSender<(fbtt_core::Schedule, bool)>,
     ) -> Self {
         // The login stores are built from the server section; a config with none is the defaults, which is
         // what `Server::build` serves on in the same case.
@@ -310,11 +310,13 @@ impl Shared {
         &self.automation
     }
 
-    /// A handle on the channel this server's own scheduler reads its windows from, for the settings save
-    /// that just wrote one ([`fbtt_core::alt_speed::spawn`]'s `updates`). A clone, because the send happens
-    /// inside the write that wrote the window and never waits: the loop reads everything it is given, and a
-    /// send answers that it is gone only when the loop has stopped for good.
-    pub(crate) fn alt_speed_updates(&self) -> mpsc::UnboundedSender<fbtt_core::Schedule> {
+    /// A handle on the channel this server's own scheduler reads its windows from, for the settings
+    /// save that just wrote one ([`fbtt_core::alt_speed::spawn`]'s `updates`) - together with the
+    /// switch as the file has it, which is what lets an update that enables a schedule re-seed the
+    /// loop the way a start seeds it. A clone, because the send happens inside the write that wrote
+    /// the window and never waits: the loop reads everything it is given, and a send answers that it
+    /// is gone only when the loop has stopped for good.
+    pub(crate) fn alt_speed_updates(&self) -> mpsc::UnboundedSender<(fbtt_core::Schedule, bool)> {
         self.alt_updates.clone()
     }
 

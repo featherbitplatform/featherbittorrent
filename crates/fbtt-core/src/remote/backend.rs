@@ -258,12 +258,14 @@ impl Backend {
     /// server's own clock runs moves the switch while this client just watches, and the settings
     /// view is the only route that carries its answer. The proxy gets the same treatment from its
     /// own little route; this one has none, so the question is the settings read itself - asked
-    /// `quiet`, because nobody asked it: it refreshes a field, and a server that cannot answer it
-    /// (one from before the settings routes) says nothing about it either. An error keeps the last
-    /// answer, and a `404` marks the server [`Unsupported`](crate::SettingsState::Unsupported),
-    /// which stops the asking: there is nothing on that server to keep current.
+    /// `quiet`, because nobody asked it. An error keeps the last answer, and a `404` marks the
+    /// server [`Unsupported`](crate::SettingsState::Unsupported), which stops the asking: there is
+    /// nothing on that server to keep current. A view that carries no `alt_speed` key stops it the
+    /// same way from the other direction: a server from before the section has no switch this read
+    /// could refresh, so the watching stops the moment that first view says so.
     pub(crate) async fn poll_alt_speed(&mut self, now: Instant) {
         if matches!(self.settings, SettingsState::Unsupported)
+            || !self.alt_speed_known
             || self
                 .settings_polled
                 .is_some_and(|at| now.duration_since(at) < SETTINGS_EVERY)
@@ -375,12 +377,16 @@ impl Backend {
             dirs: self.dirs.clone(),
             devices: self.devices.clone(),
             settings: self.settings.clone(),
-            // The switch, read off the settings this connection last got: `Some` with a view,
-            // `None` while it has not loaded or on a server that has no settings routes at all
-            // (see [`Snapshot::alt_speed`]).
+            // The switch, read off the settings this connection last got: `Some` with a view that
+            // carries the section, `None` while nothing has loaded, on a server that has no
+            // settings routes at all, and on one whose view has no `alt_speed` key - a server
+            // that never answered this question does not get an answer invented for it (see
+            // [`Snapshot::alt_speed`]).
             alt_speed: match &self.settings {
-                SettingsState::Loaded(view) => Some(view.alt_speed.active),
-                SettingsState::NotLoaded | SettingsState::Unsupported => None,
+                SettingsState::Loaded(view) if self.alt_speed_known => Some(view.alt_speed.active),
+                SettingsState::Loaded(_)
+                | SettingsState::NotLoaded
+                | SettingsState::Unsupported => None,
             },
             proxy: self.proxy.clone(),
         });
@@ -458,6 +464,7 @@ mod tests {
             settings: SettingsState::NotLoaded,
             settings_asked: false,
             settings_polled: None,
+            alt_speed_known: true,
             proxy: ProxyHealth::Off,
             proxy_old: false,
             proxy_polled: None,
@@ -610,6 +617,7 @@ mod tests {
             settings: SettingsState::NotLoaded,
             settings_asked: false,
             settings_polled: None,
+            alt_speed_known: true,
             proxy: ProxyHealth::Off,
             proxy_old: false,
             proxy_polled: None,

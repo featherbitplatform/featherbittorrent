@@ -71,10 +71,13 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 # The relay's body stream: `StreamExt` to map a response's chunks into an axum body.
 futures-util = { version = "0.3", default-features = false }
 # The alt-speed schedule's clock: `Zoned::now()` gives the local weekday and the wall-clock
-# minute the window is checked against. Only `std` and the system timezone are asked for, and
-# the scheduler takes its clock as a parameter, so tests never read a real clock. The version
-# the lock already resolved through another crate, so this adds no version to Cargo.lock.
-jiff = { version = "1", default-features = false, features = ["std", "tz-system"] }
+# minute the window is checked against. Only `std` and the system timezone are asked for, plus
+# the two zone databases that make a named zone resolvable everywhere: without them jiff falls
+# back to a zone that behaves like UTC wherever it cannot find the name - on Windows always and
+# on Unix whenever `TZ` names a zone - which would run a wall-clock schedule on UTC. The
+# scheduler takes its clock as a parameter, so tests never read a real clock (the fbtt-core
+# test `a_named_time_zone_resolves` is the one place they ask the database a name).
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 # serde_yaml is unmaintained (RUSTSEC-2024-0340); this is its maintained fork.
 serde_norway = "0.9"

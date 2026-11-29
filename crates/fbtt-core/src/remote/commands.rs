@@ -14,7 +14,6 @@ use crate::engine::map::{clean, rate_bytes};
 use crate::remote::bodies::ApiError;
 use crate::remote::routes::{encode, torrent_route};
 use crate::remote::{Backend, map};
-use crate::settings::SettingsView;
 
 impl Backend {
     /// One command, answered. `Shutdown` never reaches here: the loop stops on it before doing any work.
@@ -264,6 +263,11 @@ impl Backend {
     /// to the server; a surface must pass them through [`fbt::display_safe`] when it draws them.
     pub(crate) async fn settings_round(&mut self, command: SettingsCommand, quiet: bool) {
         let saving = !matches!(command, SettingsCommand::Load);
+        // A `404` on the alt-speed save names only that route: the switch route beside it answers a
+        // `404` the same way for itself (see [`Self::alt_speed`]), and neither may report Speed,
+        // Downloads and Proxy as "too old" on a server from before the alternative pair, which has
+        // all of those and answers their view without the section.
+        let alt_speed_only = matches!(command, SettingsCommand::Save(SettingsChange::AltSpeed(_)));
         let request = match command {
             SettingsCommand::Load => self.api.get("/api/v1/settings"),
             SettingsCommand::Save(SettingsChange::Speed(limits)) => {
@@ -287,13 +291,9 @@ impl Backend {
                 self.api.put_json("/api/v1/settings/alt-speed", &section)
             }
         };
-        match self.api.json::<SettingsView>(request).await {
-            Ok(mut view) => {
-                // Both lines are the server's text about its own disk.
-                view.downloads.watch_problem =
-                    view.downloads.watch_problem.map(|line| clean(&line));
-                view.downloads.on_complete_problem =
-                    view.downloads.on_complete_problem.map(|line| clean(&line));
+        match self.api.json::<map::SettingsDto>(request).await {
+            Ok(dto) => {
+                self.loaded_view(dto);
                 if saving {
                     // The rates this view carries are the file's normal pair, not what the server
                     // is running under: while the alternative pair is in force the two differ, and
@@ -304,12 +304,15 @@ impl Backend {
                     self.notify(Notice::Info("Saved.".to_owned()));
                 }
                 // Where a torrent goes when the add names no folder, and what the snapshot shows as the
-                // default: the server's own answer, since its roots stay where they were.
-                self.default_dir = view.downloads.default_dir.clone();
-                self.settings = SettingsState::Loaded(view);
+                // default, are the server's own answer, stored by [`Self::loaded_view`].
             }
             Err(ApiError::NotFound(_)) => {
-                self.settings = SettingsState::Unsupported;
+                // The settings routes are absent altogether on a server that predates them; on the
+                // alternative pair's two routes only, this state stays exactly as it was (see the
+                // note on `alt_speed_only` above).
+                if !alt_speed_only {
+                    self.settings = SettingsState::Unsupported;
+                }
                 if saving && !quiet {
                     self.notify(Notice::Error(TOO_OLD.to_owned()));
                 }
@@ -317,6 +320,25 @@ impl Backend {
             Err(_) if quiet => {}
             Err(problem) => self.notify(problem.notice()),
         }
+    }
+
+    /// Stores one answer of the settings routes: both complaint lines are the server's text about
+    /// its own disk and get cleaned, the answer about the alternative pair's key decides whether
+    /// this server knows the switch at all (see [`Snapshot::alt_speed`]), and the view's default
+    /// folder becomes what this client adds to. Every read or save whose reply is the whole view
+    /// ends here ([`Self::settings_round`], [`Self::alt_speed`]).
+    fn loaded_view(&mut self, dto: map::SettingsDto) {
+        let mut view = dto.view;
+        view.downloads.watch_problem = view.downloads.watch_problem.map(|line| clean(&line));
+        view.downloads.on_complete_problem =
+            view.downloads.on_complete_problem.map(|line| clean(&line));
+        // An absent key means this server's view has no alternative pair, so the switch is not
+        // known here - not off, and not to be guessed - and the 60 s watch has nothing to keep
+        // current on such a server (see [`Self::poll_alt_speed`]).
+        self.alt_speed_known = dto.alt_speed.is_some();
+        view.alt_speed = dto.alt_speed.unwrap_or_default();
+        self.default_dir = view.downloads.default_dir.clone();
+        self.settings = SettingsState::Loaded(view);
     }
 
     /// Turn the server's alternative pair on or off: `PUT /api/v1/settings/alt-speed/active`, a
@@ -334,15 +356,9 @@ impl Backend {
             "/api/v1/settings/alt-speed/active",
             &map::AltSpeedActive { active },
         );
-        match self.api.json::<SettingsView>(request).await {
-            Ok(mut view) => {
-                // Both lines are the server's text about its own disk.
-                view.downloads.watch_problem =
-                    view.downloads.watch_problem.map(|line| clean(&line));
-                view.downloads.on_complete_problem =
-                    view.downloads.on_complete_problem.map(|line| clean(&line));
-                self.default_dir = view.downloads.default_dir.clone();
-                self.settings = SettingsState::Loaded(view);
+        match self.api.json::<map::SettingsDto>(request).await {
+            Ok(dto) => {
+                self.loaded_view(dto);
                 self.want_limits = true;
             }
             Err(ApiError::NotFound(_)) => self.notify(Notice::Error(TOO_OLD.to_owned())),
@@ -351,6 +367,7 @@ impl Backend {
     }
 }
 
-/// What a save answers when the server has no settings routes: said in the plan's own words.
+/// What a save answers when the route it asked for is not on this server: said in the plan's own
+/// words.
 const TOO_OLD: &str =
     "This server is too old to change its settings here. Update it to change them.";

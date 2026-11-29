@@ -644,8 +644,10 @@ pub(super) struct AltSpeedActive {
 /// whatever the file says, so a screen that shows a switch somebody else moved cannot write its stale copy
 /// over the truth on its way to saving a window. Rates and window go in; the engine follows only if the
 /// switch is on, because then the pair it runs under is the pair just edited. A schedule that moved is
-/// handed to this server's own scheduler, so the window that takes hold at the next reading is the window
-/// just written and not the one this run started on.
+/// handed to this server's own scheduler together with the switch as the file has it, so the window that
+/// takes hold at the next reading is the window just written and not the one this run started on - and a
+/// save that *enables* a schedule lets the loop correct the switch at the next reading, the same way the
+/// server's own start would ([`fbtt_core::alt_speed::spawn`]).
 pub(super) async fn put_alt_speed(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
@@ -671,7 +673,7 @@ pub(super) async fn put_alt_speed(
                 Ok(())
             },
             move |config| {
-                let _ = updates.send(config.alt_speed.schedule.clone());
+                let _ = updates.send((config.alt_speed.schedule.clone(), config.alt_speed.active));
                 // The rates the person just saved are the rates in force exactly while the switch is on;
                 // with it off this save changed no pair the engine is under, and the engine keeps whatever
                 // it is under (see [`apply_speed`]'s rule for the other route).

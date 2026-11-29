@@ -1,8 +1,10 @@
 //! The alternative speed limits end to end: the switch, the schedule, and the file that records
 //! both. A library in a temporary directory, an engine on loopback with nothing that could leave
-//! the machine, and - for the scheduler - a clock the test moves by hand, so an edge lands on the
-//! next reading rather than on the next real minute.
+//! the machine, and - for the scheduler - a clock the test moves by hand and a channel that says,
+//! reading by reading, which one the loop has actually taken: an edge lands on the next reading
+//! rather than on the next real minute, and no test sleeps to find out what the loop did.
 
+use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -139,6 +141,102 @@ async fn the_manual_switch_changes_the_engine_limits_and_the_file() {
     shutdown(client, task).await;
 }
 
+/// Saving the alternative pair's rates moves the engine too, exactly while that pair is what the
+/// engine is under.
+///
+/// While the switch is on, the alternative rates are the rates in force, so a save of them has to
+/// reach the running engine the way a switch flip does; while it is off the engine runs the normal
+/// pair and an alternative-pair save moves nothing it is under. This is the same rule the
+/// server's own route runs, on purpose: a local run and a server answer a rates save the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_alternative_rates_while_on_moves_the_engine() {
+    let lib = Library::new("alt_rates_save_on");
+    let mut config = alt_config(&lib, 100, 50, true);
+    config.limits.download_kib = 300;
+    config.limits.upload_kib = 200;
+    let (mut client, task, session) = lib.start_on(config.clone()).await;
+
+    // The run comes up under the alternative pair the file names, and the view shows the normal
+    // pair beside it.
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    let snap = wait_for(&mut client, loaded).await;
+    assert_eq!(snap.alt_speed, Some(true));
+    assert_eq!(
+        session_kib(&session),
+        (100, 50),
+        "the engine started under the alternative pair the switch named"
+    );
+    assert_eq!(
+        view_speed(&snap),
+        config.limits.into(),
+        "and the view still shows the normal pair"
+    );
+
+    // The screen's save of the alternative pair. These are the rates the engine is under right
+    // now, so the moment the save lands they are what it runs under.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::AltSpeed(AltSpeedConfig {
+            download_kib: 200,
+            upload_kib: 80,
+            active: true,
+            schedule: Schedule::default(),
+        }),
+    ))));
+    let snap = wait_for(
+        &mut client,
+        |s| matches!(&s.settings, SettingsState::Loaded(view) if view.alt_speed.download_kib == 200),
+    )
+    .await;
+    assert_eq!(
+        session_kib(&session),
+        (200, 80),
+        "the engine moved to the alternative pair the save wrote"
+    );
+    let saved = saved_config(&lib.paths);
+    assert_eq!(
+        (saved.alt_speed.download_kib, saved.alt_speed.upload_kib),
+        (200, 80),
+        "the file has the saved rates"
+    );
+    assert!(
+        saved.alt_speed.active,
+        "and the save left the switch where it was"
+    );
+    assert_eq!(
+        view_speed(&snap),
+        LiveLimits::from(config.limits),
+        "and the view's normal pair is still the normal pair"
+    );
+
+    // Switching off hands the engine the normal pair, with no re-save of anything.
+    assert!(client.send(Command::SetAltSpeed(false)));
+    wait_for(&mut client, |s| s.alt_speed == Some(false)).await;
+    assert_eq!(session_kib(&session), (300, 200));
+
+    // The same save again with the switch off: the file takes the rates, and the engine, which is
+    // under the normal pair, stays there until the switch itself moves.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::AltSpeed(AltSpeedConfig {
+            download_kib: 10,
+            upload_kib: 10,
+            active: false,
+            schedule: Schedule::default(),
+        }),
+    ))));
+    wait_for(
+        &mut client,
+        |s| matches!(&s.settings, SettingsState::Loaded(view) if view.alt_speed.download_kib == 10),
+    )
+    .await;
+    assert_eq!(
+        session_kib(&session),
+        (300, 200),
+        "with the switch off a rates save does not move the engine"
+    );
+
+    shutdown(client, task).await;
+}
+
 /// The normal pair saves while the alternative one is in force, and the engine does not move.
 ///
 /// Saving rates in the settings screen edits `limits:`, the pair the screen shows. While the
@@ -215,28 +313,101 @@ async fn saving_normal_limits_while_alternative_is_on_keeps_both() {
     shutdown(client, task).await;
 }
 
+/// A switch the file could not record is not a switch at all: not for this run's view, and not
+/// for the engine.
+///
+/// The file is written first, and a write that fails stops the flip there. A run that moved its
+/// engine onto a switch its `config.yaml` never got would claim an alternative pair the next
+/// start - and every other reader of that file - knows nothing about, which is the drift a switch
+/// with exactly one owner exists to prevent. The same command is sent twice here: the second one
+/// proves the first is fully handled (on a backend that applied a switch the file refused, the
+/// second command finds the in-memory switch already moved and answers nothing), so every
+/// assertion below reads the state after the failed flip, never beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_the_file_cannot_record_moves_nothing() {
+    let lib = Library::new("alt_switch_write_fails");
+    let mut config = alt_config(&lib, 100, 50, false);
+    config.limits.download_kib = 300;
+    config.limits.upload_kib = 200;
+    let (mut client, task, session) = lib.start_on(config.clone()).await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    let snap = wait_for(&mut client, loaded).await;
+    assert_eq!(snap.alt_speed, Some(false));
+    assert_eq!(
+        session_kib(&session),
+        (300, 200),
+        "the run starts under the normal pair"
+    );
+
+    // Make the config impossible to write: the very path a save writes to is now a directory.
+    // Nothing has saved yet, so the config dir may not exist; make it, then put a directory at
+    // the file's path. A save writes `config.yaml.tmp` and renames it onto the target, and a
+    // rename of a file onto a directory fails on every platform this project builds on.
+    let config_path = lib.paths.config_file();
+    fs::create_dir_all(config_path.parent().expect("a parent directory"))
+        .expect("make the config dir");
+    fs::create_dir(&config_path).expect("put a directory where the file was");
+
+    assert!(client.send(Command::SetAltSpeed(true)));
+    let problem = error_text(notice(&mut client).await);
+    assert!(
+        problem.contains("config.yaml"),
+        "the run says the switch could not be written: {problem}"
+    );
+    // The same flip asked again: an announcement the backend already applied to itself would
+    // answer with nothing here, so this notice is the proof the failed flip is fully behind the
+    // backend - and on a backend that applied it anyway, its absence is what fails the test.
+    assert!(client.send(Command::SetAltSpeed(true)));
+    let problem = error_text(notice(&mut client).await);
+    assert!(
+        problem.contains("config.yaml"),
+        "and it says the second one failed too: {problem}"
+    );
+
+    assert_eq!(
+        client.snapshot().alt_speed,
+        Some(false),
+        "the switch stayed where the file has it"
+    );
+    assert_eq!(session_kib(&session), (300, 200), "and so did the engine");
+
+    shutdown(client, task).await;
+}
+
 /// A clock the test moves: the scheduler reads whatever reading is current, and nothing moves
-/// until the test says so.
+/// until the test says so. Each reading is announced on a channel as it is handed over, and
+/// since the loop handles one reading from beginning to end before it asks for the next, the
+/// *second* handover of a reading says the first one has been dealt with - its edge announced
+/// and queued, or its silence chosen. That is how the tests below wait for what the loop did
+/// without ever sleeping a real amount of time.
 struct ScriptedClock {
     readings: Vec<(Day, ClockTime)>,
     step: Arc<AtomicUsize>,
+    handovers: mpsc::UnboundedSender<usize>,
+    seen: Option<mpsc::UnboundedReceiver<usize>>,
 }
 
 impl ScriptedClock {
     fn new(readings: Vec<(Day, ClockTime)>) -> ScriptedClock {
+        let (handovers, seen) = mpsc::unbounded_channel();
         ScriptedClock {
             readings,
             step: Arc::new(AtomicUsize::new(0)),
+            handovers,
+            seen: Some(seen),
         }
     }
 
     /// The `Fn` to hand to a spawned scheduler: the reading at the current step, held at the
-    /// last one once the list runs out.
+    /// last one once the list runs out, with a handover announced for every one given out.
     fn clock(&self) -> impl Fn() -> (Day, ClockTime) + Send + Sync + 'static {
         let step = Arc::clone(&self.step);
         let readings = self.readings.clone();
+        let handovers = self.handovers.clone();
         move || {
             let i = step.load(Ordering::SeqCst).min(readings.len() - 1);
+            let _ = handovers.send(i);
             readings[i]
         }
     }
@@ -244,6 +415,23 @@ impl ScriptedClock {
     /// Move to the next reading.
     fn advance(&self) {
         self.step.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Wait until the loop has been handed reading `index` `times` over. Waiting on handovers
+    /// rather than on a clock is what makes every assertion after this one about a reading the
+    /// loop has actually taken - and, with `times` 2, about one whose handling is already done.
+    async fn wait_handover(&mut self, index: usize, times: usize) {
+        let mut rx = self.seen.take().expect("the handovers are taken once");
+        let mut handed = 0;
+        while handed < times {
+            let reading = within(rx.recv())
+                .await
+                .expect("the scheduler stopped before it took that reading");
+            if reading == index {
+                handed += 1;
+            }
+        }
+        self.seen = Some(rx);
     }
 }
 
@@ -274,6 +462,19 @@ async fn wait_parts(parts: &mut ClientParts, ready: impl Fn(&Snapshot) -> bool) 
     .await
 }
 
+/// A `Save` of the normal pair at the two given rates, sent onto `commands`.
+fn save_normal(commands: &fbtt_core::Commands, download_kib: u64, upload_kib: u64) {
+    assert!(commands.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Speed(LiveLimits {
+            download_kib,
+            upload_kib,
+            active_downloads: None,
+            active_seeds: None,
+            active_total: None,
+        }),
+    ))));
+}
+
 /// The scheduler flips the switch at the window's edges and says nothing between them.
 ///
 /// The loop is the test's own - [`fbtt_core::alt_speed::spawn`] with an injected clock and a
@@ -281,6 +482,11 @@ async fn wait_parts(parts: &mut ClientParts, ready: impl Fn(&Snapshot) -> bool) 
 /// the backend the way a hand's is. The config's own schedule stays off so the backend's loop
 /// asks nothing while this one drives. A manual switch inside the window stands until the
 /// window itself moves; re-entering the window is what turns the alternative pair back on.
+///
+/// Every wait below is on a handover or a snapshot, never on a sleep. A "says nothing" check
+/// waits for the reading to have been taken twice (its handling is then done, edge queued or
+/// not) and then drains the command queue with a save: if the loop had announced anything for
+/// that reading, the FIFO of the queue would have applied it before the save's answer arrived.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_scheduler_flips_active_on_an_edge_and_leaves_a_manual_switch_alone() {
     let lib = Library::new("alt_scheduler_edges");
@@ -299,17 +505,17 @@ async fn the_scheduler_flips_active_on_an_edge_and_leaves_a_manual_switch_alone(
     assert_eq!(snap.alt_speed, Some(false));
     assert_eq!(session_kib(&session), (0, 0));
 
-    // Inside, inside, outside, inside: the readings around Monday 17:00.
-    let clock = ScriptedClock::new(vec![
+    // Inside, inside, outside, inside: the readings around Monday 09:00 to 17:00.
+    let mut clock = ScriptedClock::new(vec![
         (Day::Mon, clock(10, 0)),
         (Day::Mon, clock(11, 0)),
         (Day::Mon, clock(17, 30)),
         (Day::Mon, clock(14, 0)),
     ]);
-    let (updates_tx, updates_rx) = mpsc::unbounded_channel::<Schedule>();
+    let (updates_tx, updates_rx) = mpsc::unbounded_channel::<(Schedule, bool)>();
     let scheduler: JoinHandle<()> = fbtt_core::alt_speed::spawn(
         monday_window(),
-        config.alt_speed.active,
+        false,
         Duration::from_millis(25),
         clock.clock(),
         updates_rx,
@@ -321,7 +527,7 @@ async fn the_scheduler_flips_active_on_an_edge_and_leaves_a_manual_switch_alone(
         },
     );
 
-    // Step 0, inside: the loop's first answer is on, the file says off, so the window wins
+    // Reading 0, inside: the loop's first answer is on, the file says off, so the window wins
     // from the first reading - and the engine and the file move with it.
     wait_parts(&mut parts, |s| s.alt_speed == Some(true)).await;
     assert_eq!(
@@ -335,33 +541,51 @@ async fn the_scheduler_flips_active_on_an_edge_and_leaves_a_manual_switch_alone(
     );
 
     // A hand moves mid-window. The loop's next reading still says inside - it already said
-    // inside, so it says nothing, and the hand stands.
+    // inside, so it says nothing, and the hand stands. Prove it had its two readings of 11:00,
+    // drain the queue with a save, and read the answer the drain leaves behind: an announcement
+    // for reading 1 would have moved the switch before that save's snapshot was published.
     assert!(commands.send(Command::SetAltSpeed(false)));
     wait_parts(&mut parts, |s| s.alt_speed == Some(false)).await;
-    assert_eq!(session_kib(&session), (0, 0));
     clock.advance();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let snap = Arc::clone(&parts.snapshots.borrow_and_update());
+    clock.wait_handover(1, 2).await;
+    save_normal(&commands, 640, 320);
+    let snap = wait_parts(
+        &mut parts,
+        |s| matches!(&s.settings, SettingsState::Loaded(view) if view.speed.download_kib == 640),
+    )
+    .await;
     assert_eq!(
         snap.alt_speed,
         Some(false),
         "still inside the window: the loop re-answers the same and a manual switch stands"
     );
+    assert_eq!(
+        session_kib(&session),
+        (640, 320),
+        "the engine is under the normal pair the drain save wrote, not under the alternative one"
+    );
     assert!(!saved_config(&lib.paths).alt_speed.active);
 
-    // Step 2, 17:30: outside. The loop's answer changes, so it speaks - onto the answer the
-    // hand already chose, so nothing visible moves, but its memory moved with it.
+    // Reading 2, 17:30: outside. The loop's answer changes, so it speaks - onto the answer the
+    // hand already chose, so nothing visible moves, but its memory moved with it. The drain
+    // save again proves the queue is empty and the answer is the hand's.
     clock.advance();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let snap = Arc::clone(&parts.snapshots.borrow_and_update());
+    clock.wait_handover(2, 2).await;
+    save_normal(&commands, 700, 350);
+    let snap = wait_parts(
+        &mut parts,
+        |s| matches!(&s.settings, SettingsState::Loaded(view) if view.speed.download_kib == 700),
+    )
+    .await;
     assert_eq!(
         snap.alt_speed,
         Some(false),
         "the window closed onto the same answer the hand had chosen"
     );
+    assert_eq!(session_kib(&session), (700, 350));
 
-    // Step 3, 14:00: back inside. The answer changed, so the loop speaks, and the window wins:
-    // leaving and re-entering is what turns the alternative pair back on.
+    // Reading 3, 14:00: back inside. The answer changed, so the loop speaks, and the window
+    // wins: leaving and re-entering is what turns the alternative pair back on.
     clock.advance();
     wait_parts(&mut parts, |s| s.alt_speed == Some(true)).await;
     assert_eq!(
@@ -387,11 +611,161 @@ async fn the_scheduler_flips_active_on_an_edge_and_leaves_a_manual_switch_alone(
         .expect("its last save reported no problem");
 }
 
+/// A schedule saved into a run whose clock it also holds takes the engine as soon as the next
+/// reading falls inside it.
+///
+/// The save hands the new window to the loop (the `updates` channel), and because the switch was
+/// off while this all-day Wednesday window is open right now, the window's answer differs from
+/// the last one and arrives as an edge: the switch, the engine and the file move to the
+/// alternative pair a tick later, without anybody touching the switch route. Without the save
+/// telling the loop, the run would sit on the schedule it started with and never ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_a_schedule_while_off_comes_under_it_at_the_next_tick() {
+    let lib = Library::new("alt_schedule_save_on");
+    let config = alt_config(&lib, 100, 50, false);
+    let wall = ScriptedClock::new(vec![(Day::Wed, clock(12, 0))]);
+    let (mut client, task, session) = lib
+        .start_with_clock(config.clone(), Duration::from_millis(25), wall.clock())
+        .await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    let snap = wait_for(&mut client, loaded).await;
+    assert_eq!(snap.alt_speed, Some(false));
+    assert_eq!(session_kib(&session), (0, 0));
+
+    // An all-Wednesday window - equal readings are the whole day - saved by the screen's path.
+    // This clock is Wednesday noon, so the window the file just got is open already.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::AltSpeed(AltSpeedConfig {
+            download_kib: 100,
+            upload_kib: 50,
+            active: false,
+            schedule: Schedule {
+                enabled: true,
+                from: clock(3, 0),
+                to: clock(3, 0),
+                days: vec![Day::Wed],
+            },
+        }),
+    ))));
+    let snap = wait_for(&mut client, |s| s.alt_speed == Some(true)).await;
+    assert_eq!(
+        session_kib(&session),
+        (100, 50),
+        "the open window's answer reaches the engine on its next reading"
+    );
+    let saved = saved_config(&lib.paths);
+    assert!(
+        saved.alt_speed.active && saved.alt_speed.schedule.enabled,
+        "and the file records the window's answer"
+    );
+    assert_eq!(saved.alt_speed.schedule.days, vec![Day::Wed]);
+    assert_eq!(
+        view_speed(&snap),
+        LiveLimits::from(config.limits),
+        "while the view's normal pair stays the normal pair"
+    );
+
+    shutdown(client, task).await;
+}
+
+/// Enabling a schedule applies that window's current answer at the next reading, the same way a
+/// start does - and a manual switch made while no schedule was asking anything does not survive
+/// an enabling whose window is closed.
+///
+/// While a schedule is disabled the loop computes nothing, so its memory goes stale with
+/// respect to the window the file is about to get. Re-seeding it from the switch at the moment a
+/// save enables the schedule is what lets the very next reading correct a hand that turned the
+/// pair on for no window at all. The mirror half below re-disables and enables again with the
+/// window open, and the open window takes the pair back on.
+#[tokio::test(flavor = "multi_thread")]
+async fn enabling_a_schedule_applies_its_answer_at_the_next_tick() {
+    let lib = Library::new("alt_enable_schedule");
+    let config = alt_config(&lib, 100, 50, false);
+    let wall = ScriptedClock::new(vec![(Day::Wed, clock(12, 0))]);
+    let (mut client, task, session) = lib
+        .start_with_clock(config, Duration::from_millis(25), wall.clock())
+        .await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    wait_for(&mut client, loaded).await;
+    assert_eq!(session_kib(&session), (0, 0));
+
+    // A hand turns the alternative pair on while no schedule is asking anything.
+    assert!(client.send(Command::SetAltSpeed(true)));
+    wait_for(&mut client, |s| s.alt_speed == Some(true)).await;
+    assert_eq!(session_kib(&session), (100, 50));
+
+    // Then a schedule is enabled whose window is closed right now: 14:00 to 16:00 on
+    // Wednesdays, and this clock is Wednesday noon. Enabling a schedule is exactly when the
+    // window's answer starts mattering, so the pair the hand turned on goes back off at once.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::AltSpeed(AltSpeedConfig {
+            download_kib: 100,
+            upload_kib: 50,
+            active: true,
+            schedule: Schedule {
+                enabled: true,
+                from: clock(14, 0),
+                to: clock(16, 0),
+                days: vec![Day::Wed],
+            },
+        }),
+    ))));
+    wait_for(&mut client, |s| s.alt_speed == Some(false)).await;
+    assert_eq!(
+        session_kib(&session),
+        (0, 0),
+        "the closed window's answer arrives on the very next reading"
+    );
+    assert!(!saved_config(&lib.paths).alt_speed.active);
+
+    // The mirror: put the schedule out of reach again (nothing moves while it is off), and then
+    // enable a window that is open - the all-Wednesday one. The switch is off, the window is
+    // on, and the next reading puts the engine under the alternative pair.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::AltSpeed(AltSpeedConfig {
+            download_kib: 100,
+            upload_kib: 50,
+            active: false,
+            schedule: Schedule::default(),
+        }),
+    ))));
+    wait_for(&mut client, |s| {
+        matches!(
+            &s.settings,
+            SettingsState::Loaded(view) if !view.alt_speed.schedule.enabled
+        )
+    })
+    .await;
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::AltSpeed(AltSpeedConfig {
+            download_kib: 100,
+            upload_kib: 50,
+            active: false,
+            schedule: Schedule {
+                enabled: true,
+                from: clock(3, 0),
+                to: clock(3, 0),
+                days: vec![Day::Wed],
+            },
+        }),
+    ))));
+    wait_for(&mut client, |s| s.alt_speed == Some(true)).await;
+    assert_eq!(
+        session_kib(&session),
+        (100, 50),
+        "the newly open window takes the engine, exactly as a start would"
+    );
+
+    shutdown(client, task).await;
+}
+
 /// A restarted run that lands inside an open window starts active, from its first look at the
 /// clock - and the next start reads that back from the file.
 ///
 /// The window is 03:00 to 03:00 on every day, which is the whole of every day (see
-/// [`fbtt_core::alt_speed::in_window`]), so no wall clock can be outside it and this test works
+/// [`fbtt_core::in_window`]), so no wall clock can be outside it and this test works
 /// at any hour of any day on any machine. The config starts with the switch off: the run's own
 /// loop must turn it on, write it, and hand the engine the alternative pair.
 #[tokio::test(flavor = "multi_thread")]
