@@ -1,5 +1,5 @@
-//! The server's own settings over the API: the running limits and the downloads section, saved to the
-//! server's `config.yaml` so they survive a restart.
+//! The server's own settings over the API: the normal speed limits, the alternative pair with its window
+//! and the downloads section, saved to the server's `config.yaml` so they survive a restart.
 //!
 //! These are the parts that only show up over http: which credential may reach the routes, what the
 //! answers say, and what lands in the file. What a change means for the engine and the downloads
@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
+use fbtt_core::config::Limits;
 use fbtt_core::scratch::ScratchDir;
 use fbtt_core::{
-    AuthConfig, Config, DeviceEntry, DownloadsConfig, LibraryLock, Paths, ProxySetting, ProxyType,
-    ServerConfig, UserEntry,
+    AltSpeedConfig, AuthConfig, ClockTime, Config, Day, DeviceEntry, DownloadsConfig, LibraryLock,
+    Paths, ProxySetting, ProxyType, Schedule, ServerConfig, UserEntry,
 };
 use fbtt_server::LOGIN_NAMESPACE;
 use fbtt_server::auth::password;
@@ -64,6 +65,11 @@ async fn within<T>(what: impl std::future::Future<Output = T>) -> T {
         .unwrap_or_else(|_| panic!("nothing happened within {} seconds", DEADLINE.as_secs()))
 }
 
+/// The wall a schedule test stands a server on: the tick the scheduler counts, and the readings it
+/// gets between them. A fn pointer - the fixed walls these tests use - so a restart can hand the next
+/// run the same wall as is (see [`Served::start_with_clock`] and [`Served::restart`]).
+type ScheduleWall = (Duration, fn() -> (Day, ClockTime));
+
 /// A server with a library of its own, on a scratch directory kept alive beside it.
 struct Served {
     /// The scratch library, removed when this goes down. Held for no other reason than that everything
@@ -72,6 +78,10 @@ struct Served {
     /// Where `config.yaml` and the state file are.
     paths: Paths,
     server: Server,
+    /// The scheduler tick and clock given to this server, `None` when it reads the machine's own wall:
+    /// held so [`restart`](Self::restart) hands the next run the same wall the first ran on, and no
+    /// schedule assertion here ever depends on the minute the test job started in.
+    clock: Option<ScheduleWall>,
 }
 
 impl Served {
@@ -94,7 +104,47 @@ impl Served {
         ))
         .await
         .expect("start the server");
-        Served { dir, paths, server }
+        Served {
+            dir,
+            paths,
+            server,
+            clock: None,
+        }
+    }
+
+    /// [`start`](Self::start) with the alt-speed scheduler's tick and wall handed to the server: what the
+    /// schedule tests need, so a window's answer comes from the test's own readings and a server with an
+    /// enabled schedule never reads the machine's clock (see [`Server::start_with_clock`]). The tick is not
+    /// production's minute either, so an edge lands on the next reading rather than the next real minute.
+    async fn start_with_clock(
+        tag: &str,
+        tick: Duration,
+        wall: fn() -> (Day, ClockTime),
+        base: impl FnOnce(&Path) -> Config,
+    ) -> Served {
+        let dir = ScratchDir::new(tag);
+        let paths = Paths {
+            config_dir: dir.path().join("config"),
+            data_dir: dir.path().join("data"),
+        };
+        let config = base(dir.path()).resolve(&paths);
+        let lock = LibraryLock::acquire(&paths.lock_file()).expect("lock the library");
+        let server = within(Server::start_with_clock(
+            loopback(&config),
+            config,
+            &paths,
+            lock,
+            tick,
+            wall,
+        ))
+        .await
+        .expect("start the server");
+        Served {
+            dir,
+            paths,
+            server,
+            clock: Some((tick, wall)),
+        }
     }
 
     /// The same, on the desktop app's engine: [`Server::start_desktop`] with [`LAUNCH_SECRET`] and no
@@ -122,7 +172,12 @@ impl Served {
         ))
         .await
         .expect("start the server");
-        Served { dir, paths, server }
+        Served {
+            dir,
+            paths,
+            server,
+            clock: None,
+        }
     }
 
     /// The address to send requests to.
@@ -143,22 +198,46 @@ impl Served {
     /// Stops serving, saves and releases the library, then starts again on the same library, with its
     /// config read back from the file - the restart that says a save survives.
     async fn restart(self) -> Served {
-        let Served { dir, paths, server } = self;
+        let Served {
+            dir,
+            paths,
+            server,
+            clock,
+        } = self;
         within(server.shutdown()).await.expect("the last save ran");
         let config = Config::load_for_edit(&paths.config_file())
             .expect("the config reads back")
             .expect("a file was written");
         let config = config.resolve(&paths);
         let lock = LibraryLock::acquire(&paths.lock_file()).expect("lock the library");
-        let server = within(Server::start_with_settings(
-            loopback(&config),
-            config,
-            &paths,
-            lock,
-        ))
-        .await
-        .expect("start the server again");
-        Served { dir, paths, server }
+        // The next run gets the wall the first one ran on: a schedule assertion survives a restart only
+        // if it does not depend on which minute the restart happens in.
+        let server = match clock {
+            Some((tick, wall)) => within(Server::start_with_clock(
+                loopback(&config),
+                config,
+                &paths,
+                lock,
+                tick,
+                wall,
+            ))
+            .await
+            .expect("start the server again"),
+            None => within(Server::start_with_settings(
+                loopback(&config),
+                config,
+                &paths,
+                lock,
+            ))
+            .await
+            .expect("start the server again"),
+        };
+        Served {
+            dir,
+            paths,
+            server,
+            clock,
+        }
     }
 
     /// Writes `config` to `config.yaml` as it stands, unresolved: what a person editing the file by hand
@@ -176,6 +255,20 @@ impl Served {
         within(server.shutdown()).await.expect("the last save ran");
         drop(dir);
     }
+}
+
+/// The wall the schedule tests stand the servers on: Wednesday noon, every reading. Equal answers
+/// make "this window is open right now" and "this one is closed" hold on every run whatever day and
+/// hour the test job starts in, and a fn pointer means a restart hands the same wall to the next run
+/// as is (see [`Served::start_with_clock`]).
+fn wednesday_noon() -> (Day, ClockTime) {
+    (
+        Day::Wed,
+        ClockTime {
+            hour: 12,
+            minute: 0,
+        },
+    )
 }
 
 /// The settings every engine here runs on: this config's, with the listening moved to loopback on a port
@@ -327,7 +420,7 @@ async fn error_of(response: Response) -> (StatusCode, String, String) {
     (status, code, message)
 }
 
-/// The `speed` half of a settings write: the running limits as a person states them, in KiB/s.
+/// The `speed` half of a settings write: the normal pair as a person states it, in KiB/s.
 fn speed(
     download_kib: u64,
     upload_kib: u64,
@@ -340,6 +433,59 @@ fn speed(
         "active_seeds": queue.1,
         "active_total": queue.2,
     })
+}
+
+/// [`with_alice`], plus the two rate pairs and the window a settings run leaves behind: the normal pair at
+/// `normal` KiB/s, the alternative pair at `alt` KiB/s, the switch as `active`, and the schedule as given.
+/// A test that hands [`Schedule::default()`] gets a server whose own schedule asks nothing of the clock,
+/// which is what keeps every rate assertion below about this run and not about the minute it runs in.
+fn alt_config(
+    normal: (u64, u64),
+    alt: (u64, u64),
+    active: bool,
+    schedule: Schedule,
+) -> impl FnOnce(&Path) -> Config {
+    move |scratch| Config {
+        limits: Limits {
+            download_kib: normal.0,
+            upload_kib: normal.1,
+            ..Limits::default()
+        },
+        alt_speed: AltSpeedConfig {
+            download_kib: alt.0,
+            upload_kib: alt.1,
+            active,
+            schedule,
+        },
+        ..with_alice(scratch)
+    }
+}
+
+/// The alternative pair as the API takes it: the two rates, the switch as the screen last read it (the
+/// rates route does not write it), and the window, with `days` as the array the request carries.
+fn alt_speed_body(
+    download_kib: u64,
+    upload_kib: u64,
+    active: bool,
+    enabled: bool,
+    from: &str,
+    to: &str,
+    days: Value,
+) -> Value {
+    json!({
+        "download_kib": download_kib,
+        "upload_kib": upload_kib,
+        "active": active,
+        "schedule": {"enabled": enabled, "from": from, "to": to, "days": days},
+    })
+}
+
+/// The alternative pair `config.yaml` holds now, as a run reads it.
+fn file_alt_speed(served: &Served) -> AltSpeedConfig {
+    Config::load_for_edit(&served.file())
+        .expect("the config reads back")
+        .expect("a file was written")
+        .alt_speed
 }
 
 /// The downloads section as the API takes it. `program` is the one key that may be absent: `None` leaves
@@ -475,6 +621,28 @@ async fn wait_until(count: &mut tokio::sync::watch::Receiver<u64>, want: u64) ->
     *count.borrow_and_update()
 }
 
+/// Repeats the bearer `GET` at `url` until the answer satisfies `is_done`, and returns that answer: what
+/// the schedule tests use to watch this server's own loop act, since the reading that produces the edge
+/// is the injected clock's next tick and not something a request can make happen. Bounded by the same
+/// [`DEADLINE`] every other wait here uses, so a server that never acts fails with a message.
+async fn get_until(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    is_done: impl Fn(&Value) -> bool,
+) -> Value {
+    within(async {
+        loop {
+            let answer = body(get_bearer(client, url, token).await).await;
+            if is_done(&answer) {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+}
+
 /// Opens the save hold when a test goes out of scope, including on the way out of a failed assertion: tokio
 /// waits for every blocking job when a runtime is dropped, and a parked save only stops waiting when somebody
 /// opens the hold. Releasing twice costs nothing.
@@ -490,11 +658,13 @@ impl Drop for ReleaseSaves<'_> {
 // What the settings screen reads
 // ---------------------------------------------------------------------------
 
-/// `GET /api/v1/settings` answers the limits the engine is *running* under, not the last thing asked for:
-/// the engine's own route sets them, and this one reads them back off the session. A screen that showed
-/// what it last sent would drift the moment anything else changed them.
+/// `GET /api/v1/settings` answers the normal pair as `config.yaml` holds it, never the pair the engine
+/// happens to be running under: the engine's own route changes what it runs without touching the file, and
+/// a screen that read the running rates under the heading that edits the normal ones would take them back
+/// as the normal ones on its next save. What the engine is *really* under is fbt-api's own `/api/v1/session`
+/// route's answer, which is why this test reads both and asks them different questions.
 #[tokio::test(flavor = "multi_thread")]
-async fn get_settings_reports_live_speed_and_downloads() {
+async fn get_settings_reports_the_normal_pair_and_downloads() {
     let served = Served::start("settings-get", with_alice).await;
     let client = http();
     let token = bearer(&served).await;
@@ -515,10 +685,16 @@ async fn get_settings_reports_live_speed_and_downloads() {
         response.status(),
     );
 
+    let session = body(get_bearer(&client, &served.url("/api/v1/session"), &token).await).await;
+    assert_eq!(
+        session["download_limit"],
+        100 * 1024,
+        "the engine route's own answer says what the engine is under: {session}",
+    );
     let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
     assert_eq!(
-        view["speed"]["download_kib"], 100,
-        "the running download limit is read back from the session, in KiB/s: {view}",
+        view["speed"]["download_kib"], 0,
+        "the settings view reports the file's pair, which this run started under and the engine route did not write: {view}",
     );
     assert_eq!(
         view["downloads"]["default_dir"],
@@ -626,6 +802,508 @@ async fn put_speed_applies_and_survives_restart() {
     assert_eq!(
         view["speed"]["upload_kib"], 32,
         "and the upload one: {view}",
+    );
+
+    served.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// Alternative limits: the second pair, its switch and its window
+// ---------------------------------------------------------------------------
+
+/// The window of the plan's example, `22:00` on Friday until `06:00`: it belongs to the day it starts
+/// on, and a file and a view that still hold it after a save and a restart are the point of the save.
+fn friday_window() -> Schedule {
+    Schedule {
+        enabled: true,
+        from: ClockTime {
+            hour: 22,
+            minute: 0,
+        },
+        to: ClockTime { hour: 6, minute: 0 },
+        days: vec![Day::Fri],
+    }
+}
+
+/// The seven day names, in the order the file writes them: what `days` holds when nobody chose, and
+/// what the view of a config without the section answers, part for part.
+const ALL_DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+/// `PUT /api/v1/settings/alt-speed` answers the pair it wrote and the window it wrote with it, leaves
+/// the normal pair and the switch alone, and the file then holds all three: the next start of this
+/// library reads the same pair and the same window out of the same file, which is the whole promise a
+/// settings save makes.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_alt_speed_saves_and_answers_the_view() {
+    // The normal pair at 7 KiB/s and no alternative pair at all, which is how a file from before this
+    // section reads: the rates the engine runs under are the normal ones, and the switch has nothing
+    // yet to say about them. The scheduler stands on the test's own clock and tick: the Friday window
+    // this test saves is closed at every reading this run will ever get, so every rate assertion below
+    // is about this run and not about the minute the test job happens to start in - on the machine's
+    // own wall a suite run on a Friday night would have had the window open on the server before the
+    // first assertion ran.
+    let served = Served::start_with_clock(
+        "settings-alt-save",
+        Duration::from_millis(25),
+        wednesday_noon,
+        alt_config((7, 4), (0, 0), false, Schedule::default()),
+    )
+    .await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    let session = body(get_bearer(&client, &served.url("/api/v1/session"), &token).await).await;
+    assert_eq!(
+        session["download_limit"],
+        7 * 1024,
+        "this run starts under the normal pair: {session}",
+    );
+
+    // Rates and window, with the body carrying `active: true` - a screen shows the switch it read, and
+    // a rates save that wrote its copy back would move a switch nobody touched.
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/alt-speed"),
+        &token,
+        alt_speed_body(30, 5, true, true, "22:00", "06:00", json!(["fri"])),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "an alternative save answers the settings it made",
+    );
+    let view = body(response).await;
+    assert_eq!(view["alt_speed"]["download_kib"], 30, "{view}");
+    assert_eq!(view["alt_speed"]["upload_kib"], 5, "{view}");
+    assert_eq!(
+        view["alt_speed"]["active"], false,
+        "the switch stays where the file had it: {view}",
+    );
+    assert_eq!(view["alt_speed"]["schedule"]["enabled"], true, "{view}");
+    assert_eq!(view["alt_speed"]["schedule"]["from"], "22:00", "{view}");
+    assert_eq!(view["alt_speed"]["schedule"]["to"], "06:00", "{view}");
+    assert_eq!(
+        view["alt_speed"]["schedule"]["days"],
+        json!(["fri"]),
+        "{view}"
+    );
+    assert_eq!(
+        view["speed"]["download_kib"], 7,
+        "the speed half shows the normal pair, not the pair just saved: {view}",
+    );
+
+    // The engine follows a rates save only while the alternative pair is in force, and here it is not:
+    // the rates this run is under are still the normal pair, and only the file changed. The window it
+    // just got is closed at every reading this clock will ever give, so no reading moves the switch
+    // under it either, and this assertion holds a tick later exactly as it holds now.
+    let session = body(get_bearer(&client, &served.url("/api/v1/session"), &token).await).await;
+    assert_eq!(
+        session["download_limit"],
+        7 * 1024,
+        "the alternative save left the running rates alone: {session}",
+    );
+
+    let stored = file_alt_speed(&served);
+    assert_eq!(
+        stored,
+        AltSpeedConfig {
+            download_kib: 30,
+            upload_kib: 5,
+            active: false,
+            schedule: friday_window(),
+        },
+        "the file holds the pair and the window, with the switch as the file had it",
+    );
+
+    // Stop and serve the same library again, the config read back from the file: the pair and the
+    // window are what the next run reads, part for part. That run gets the same Wednesday noon the
+    // first one stood on, so which pair it starts under - and stays under - is settled by the record
+    // and this clock together, not by the minute of the restart.
+    let served = served.restart().await;
+    let client = http();
+    let token = bearer(&served).await;
+    let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+    assert_eq!(view["alt_speed"]["download_kib"], 30, "{view}");
+    assert_eq!(view["alt_speed"]["upload_kib"], 5, "{view}");
+    assert_eq!(view["alt_speed"]["schedule"]["enabled"], true, "{view}");
+    assert_eq!(view["alt_speed"]["schedule"]["from"], "22:00", "{view}");
+    assert_eq!(
+        view["alt_speed"]["schedule"]["days"],
+        json!(["fri"]),
+        "{view}",
+    );
+    assert_eq!(view["speed"]["download_kib"], 7, "{view}");
+    // The window the file now holds is closed at every reading of this wall and the switch in it says
+    // off, so the next run starts - and, with no edge coming, keeps on running - under the normal pair.
+    let session = body(get_bearer(&client, &served.url("/api/v1/session"), &token).await).await;
+    assert_eq!(
+        session["download_limit"],
+        7 * 1024,
+        "the closed window answers off and the run starts under the normal pair: {session}"
+    );
+    assert_eq!(session["upload_limit"], 4 * 1024, "{session}");
+
+    served.stop().await;
+}
+
+/// The schedule half of an alternative save reaching the server's own loop: `PUT
+/// `/api/v1/settings/alt-speed`` hands the new window - and the switch as the file holds it - to the
+/// scheduler inside the same write that saved it, so the window the loop judges its next reading by is
+/// the one just written, and a server whose switch is off comes under an open window at that next
+/// reading with nobody touching the switch route. This wall is Wednesday noon and the saved window is
+/// every Wednesday from noon to noon - equal readings are the whole day - so the window is open the
+/// moment the loop hears of it, and the server's own file, switch and engine move to the alternative
+/// pair together. Without the save telling the loop, the run would sit on the schedule it started with
+/// and never ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_open_schedule_takes_the_server_on_its_next_reading() {
+    let served = Served::start_with_clock(
+        "settings-alt-schedule-on",
+        Duration::from_millis(25),
+        wednesday_noon,
+        alt_config((7, 4), (30, 5), false, Schedule::default()),
+    )
+    .await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    // Off, under the normal pair, before anybody saves a window.
+    let session = body(get_bearer(&client, &served.url("/api/v1/session"), &token).await).await;
+    assert_eq!(
+        session["download_limit"],
+        7 * 1024,
+        "this run starts with the switch off: {session}"
+    );
+
+    // The window, enabled and open right now on this wall, with the body carrying the screen's copy of
+    // the switch - the route keeps the file's off, and says so in its answer.
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/alt-speed"),
+        &token,
+        alt_speed_body(30, 5, false, true, "12:00", "12:00", json!(["wed"])),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a schedule save answers the settings it made",
+    );
+    let view = body(response).await;
+    assert_eq!(
+        view["alt_speed"]["active"], false,
+        "the save keeps the switch as the file has it: {view}"
+    );
+    assert_eq!(
+        view["alt_speed"]["schedule"]["days"],
+        json!(["wed"]),
+        "{view}"
+    );
+
+    // And then the server acts on its own: the loop's next reading falls inside the window it just
+    // got, the answer differs from the switch, and the switch route's whole write - file, switch and
+    // engine together - runs on the server for it. The view goes live first because the engine and the
+    // file move inside that write before its new state can be read from it, so the waits below end in
+    // the order the change lands, never beside it.
+    let moved = get_until(&client, &served.url("/api/v1/settings"), &token, |answer| {
+        answer["alt_speed"]["active"] == json!(true)
+    })
+    .await;
+    assert_eq!(
+        moved["alt_speed"]["schedule"]["days"],
+        json!(["wed"]),
+        "the switch moved under the window just saved: {moved}"
+    );
+    assert_eq!(
+        moved["speed"]["download_kib"], 7,
+        "and the normal pair in the view is still the normal pair: {moved}"
+    );
+    let session = get_until(&client, &served.url("/api/v1/session"), &token, |answer| {
+        answer["download_limit"] == json!(30 * 1024) && answer["upload_limit"] == json!(5 * 1024)
+    })
+    .await;
+    assert_eq!(
+        session["download_limit"],
+        30 * 1024,
+        "the engine is under the alternative pair the open window chose: {session}"
+    );
+    assert!(
+        file_alt_speed(&served).active,
+        "and the file records the window's answer"
+    );
+
+    served.stop().await;
+}
+
+/// The switch is the one state that decides which of the two pairs the engine runs under: on, the
+/// alternative pair; off, the normal pair exactly as the file holds it. A browser, the TUI and this
+/// server's own schedule all move it through this one route, and the file and the engine move with it
+/// inside the same write.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_alt_speed_active_switches() {
+    let served = Served::start(
+        "settings-alt-active",
+        alt_config((7, 4), (30, 5), false, Schedule::default()),
+    )
+    .await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    // On. The engine is put under the alternative pair inside the same write that recorded the switch,
+    // so a screen that reads the running rates next sees the pair the switch chose.
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/alt-speed/active"),
+        &token,
+        json!({"active": true}),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the switch answers the settings it made"
+    );
+    let view = body(response).await;
+    assert_eq!(view["alt_speed"]["active"], true, "{view}");
+    assert_eq!(
+        view["speed"]["download_kib"], 7,
+        "the speed half still shows the normal pair while the other one is in force: {view}",
+    );
+    let session = body(get_bearer(&client, &served.url("/api/v1/session"), &token).await).await;
+    assert_eq!(session["download_limit"], 30 * 1024, "{session}");
+    assert_eq!(session["upload_limit"], 5 * 1024, "{session}");
+    assert!(
+        file_alt_speed(&served).active,
+        "the file records the switch too"
+    );
+
+    // And off again: the engine comes back under the normal pair the file holds, not under whatever
+    // the alternative one was.
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/alt-speed/active"),
+        &token,
+        json!({"active": false}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let session = body(get_bearer(&client, &served.url("/api/v1/session"), &token).await).await;
+    assert_eq!(
+        session["download_limit"],
+        7 * 1024,
+        "switching off restores the normal pair: {session}",
+    );
+    assert_eq!(session["upload_limit"], 4 * 1024, "{session}");
+    assert!(
+        !file_alt_speed(&served).active,
+        "and the file records that too"
+    );
+
+    // The body is the switch and nothing else: a client that sends more than that has a wrong idea of
+    // this route, and a client that sends less has no answer to give.
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/alt-speed/active"),
+        &token,
+        json!({"active": true, "download_kib": 999}),
+    )
+    .await;
+    let (status, code, _) = error_of(response).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a switch body naming more than the switch"
+    );
+    assert_eq!(code, "invalid_request");
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/alt-speed/active"),
+        &token,
+        json!({}),
+    )
+    .await;
+    let (status, code, _) = error_of(response).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a switch body with no switch in it"
+    );
+    assert_eq!(code, "invalid_request");
+    assert!(
+        !file_alt_speed(&served).active,
+        "and neither refusal moved the switch"
+    );
+
+    // A save of the normal pair while the alternative is in force changes the file and the screen's
+    // numbers, not the rates the engine runs under: it keeps the alternative pair until the switch lets
+    // go, and it keeps the pair the file holds, not some rate copied along with it.
+    put_bearer(
+        &client,
+        &served.url("/api/v1/settings/alt-speed/active"),
+        &token,
+        json!({"active": true}),
+    )
+    .await;
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/speed"),
+        &token,
+        speed(11, 2, (None, None, None)),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a speed save while the alternative is on"
+    );
+    let view = body(response).await;
+    assert_eq!(
+        view["speed"]["download_kib"], 11,
+        "the speed half reports the pair the save wrote: {view}",
+    );
+    let session = body(get_bearer(&client, &served.url("/api/v1/session"), &token).await).await;
+    assert_eq!(
+        session["download_limit"],
+        30 * 1024,
+        "while the switch is on the engine keeps the alternative rates: {session}",
+    );
+    assert_eq!(session["upload_limit"], 5 * 1024, "{session}");
+
+    // A run that comes up with the file saying alternative reads the alternative pair out of the same
+    // file it reads the switch from, and starts under it: the engine's first rates are the switch's
+    // answer, before any request asks.
+    let served = served.restart().await;
+    let client = http();
+    let token = bearer(&served).await;
+    let session = body(get_bearer(&client, &served.url("/api/v1/session"), &token).await).await;
+    assert_eq!(
+        session["download_limit"],
+        30 * 1024,
+        "a run that starts with the switch on starts under the alternative pair: {session}",
+    );
+    let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+    assert_eq!(
+        view["speed"]["download_kib"], 11,
+        "and the speed half shows the normal pair the file holds: {view}",
+    );
+
+    served.stop().await;
+}
+
+/// A schedule with no days has a window that can never open, so the save that carries it is refused in
+/// the same words the file and the TUI use, and nothing about this run moves: not the file, not the
+/// rates the engine runs under.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_without_days_is_refused() {
+    let base = alt_config((7, 4), (30, 5), false, Schedule::default());
+    let served = Served::start("settings-alt-no-days", base).await;
+    // The file the run would have written, as a person leaves it, so "nothing changed" can be said of
+    // exact bytes and not of a file the refusal would be free to create.
+    served.save_config(&alt_config((7, 4), (30, 5), false, Schedule::default())(
+        served.dir.path(),
+    ));
+    let client = http();
+    let token = bearer(&served).await;
+    let before = bytes(&served.file());
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/alt-speed"),
+        &token,
+        alt_speed_body(120, 12, false, true, "22:00", "06:00", json!([])),
+    )
+    .await;
+    let (status, code, message) = error_of(response).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "no days is a refusal: {message}"
+    );
+    assert_eq!(code, "invalid_setting");
+    assert_eq!(message, "Choose at least one day.");
+
+    // The window's times are refused too, in the same words: a body whose time is not a minute of the
+    // day cannot even be read as a section, so it is refused as a badly shaped body that carries this
+    // server's own line about what a time is.
+    for from in ["24:00", "7:5", "ab:cd"] {
+        let response = put_bearer(
+            &client,
+            &served.url("/api/v1/settings/alt-speed"),
+            &token,
+            alt_speed_body(120, 12, false, true, from, "06:00", json!(["fri"])),
+        )
+        .await;
+        let (status, code, message) = error_of(response).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{from} is not a minute of the day: {message}"
+        );
+        assert_eq!(code, "invalid_request");
+        assert!(
+            message.contains("Write the time as HH:MM, from 00:00 to 23:59."),
+            "the refusal names the shape it wanted: {message}"
+        );
+    }
+
+    assert_eq!(bytes(&served.file()), before, "a refusal wrote nothing");
+    let session = body(get_bearer(&client, &served.url("/api/v1/session"), &token).await).await;
+    assert_eq!(
+        session["download_limit"],
+        7 * 1024,
+        "or applied anything: {session}",
+    );
+
+    served.stop().await;
+}
+
+/// A `config.yaml` from before this section existed is a config whose section is at its defaults, and
+/// the view says so in full: unlimited rates, the switch off, and the waking-hours window waiting
+/// unused. A screen reading an older server's answer without the key gets the same shape from
+/// `#[serde(default)]`, which is the other half of the same promise.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_view_from_a_config_without_alt_speed_has_the_defaults() {
+    let served = Served::start("settings-alt-absent", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+    assert_eq!(
+        view["alt_speed"],
+        json!({
+            "download_kib": 0,
+            "upload_kib": 0,
+            "active": false,
+            "schedule": {
+                "enabled": false,
+                "from": "08:00",
+                "to": "20:00",
+                "days": ALL_DAYS,
+            },
+        }),
+        "{view}",
+    );
+
+    // A save of the defaults is a save like any other, and the section stays out of the file because
+    // it says there exactly what it would say unread: a library that never asked for alternative
+    // limits keeps the exact shape it had before this feature.
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/alt-speed"),
+        &token,
+        alt_speed_body(0, 0, false, false, "08:00", "20:00", json!(ALL_DAYS)),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the defaults are a save like any other"
+    );
+    let text = String::from_utf8(bytes(&served.file())).expect("the config is text");
+    assert!(
+        !text.contains("alt_speed"),
+        "the default section stays out of the file: {text}"
     );
 
     served.stop().await;
@@ -1722,10 +2400,15 @@ async fn engine_routes_still_work_and_do_not_persist() {
         response.status(),
     );
 
+    let session = body(get_bearer(&client, &served.url("/api/v1/session"), &token).await).await;
+    assert_eq!(
+        session["download_limit"], 2048,
+        "the engine is running under the new limit: {session}",
+    );
     let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
     assert_eq!(
-        view["speed"]["download_kib"], 2,
-        "the engine is running under the new limit: {view}",
+        view["speed"]["download_kib"], 0,
+        "and the settings view keeps reporting the file's pair, which this route does not write: {view}",
     );
     assert_eq!(
         bytes(&served.file()),

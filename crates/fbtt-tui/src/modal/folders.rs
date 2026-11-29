@@ -382,6 +382,7 @@ mod tests {
             dirs,
             devices: None,
             settings: fbtt_core::SettingsState::NotLoaded,
+            alt_speed: None,
             proxy: fbtt_core::proxy::ProxyHealth::Off,
         }
     }

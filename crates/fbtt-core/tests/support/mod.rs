@@ -196,6 +196,33 @@ impl Library {
         .await
         .expect("start the backend")
     }
+
+    /// [`start_with_automation`](Self::start_with_automation) with the alt-speed scheduler's tick
+    /// and clock given to it as well: a test drives a window on a clock it moves, so a schedule
+    /// edge lands on the next reading rather than on the next real minute (see
+    /// [`fbtt_core::alt_speed::spawn`]; needs `fbtt-core`'s `test-support`).
+    pub async fn start_with_clock<C>(
+        &self,
+        config: Config,
+        tick: Duration,
+        clock: C,
+    ) -> (Client, JoinHandle<Result<(), String>>, fbt::Session)
+    where
+        C: Fn() -> (fbtt_core::Day, fbtt_core::ClockTime) + Send + 'static,
+    {
+        let lock = LibraryLock::acquire(&self.paths.lock_file()).expect("lock the library");
+        let (client, task, session, _) = within(LocalBackend::start_for_test_with_clock(
+            loopback(&config),
+            config,
+            &self.paths,
+            lock,
+            tick,
+            clock,
+        ))
+        .await
+        .expect("start the backend");
+        (client, task, session)
+    }
 }
 
 /// Waits for a snapshot matching `ready`, and fails if the backend stops first.

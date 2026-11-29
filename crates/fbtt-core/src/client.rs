@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
-use crate::config::Limits;
+use crate::config::{AltSpeedConfig, Limits};
 use crate::proxy::ProxyHealth;
 use crate::settings::{DownloadsChange, ProxyChange, SettingsView};
 
@@ -362,6 +362,13 @@ pub struct Snapshot {
     /// What the Settings screen shows, from the last [`SettingsCommand::Load`] or save; see
     /// [`SettingsState`].
     pub settings: SettingsState,
+    /// Whether the alternative pair is in force right now.
+    ///
+    /// `None` means the backend cannot answer: a remote backend's settings are not loaded yet, or
+    /// its server is from before this switch existed. A screen shows the switch only when it knows;
+    /// the settings view (`SettingsView.alt_speed.active`) is where a server that has the switch
+    /// says which way it is.
+    pub alt_speed: Option<bool>,
     /// How the proxy is doing, in the product's own words: `Off` without a proxy. A remote backend reads
     /// it from the server every few seconds, a local one from its own engine, and a screen only draws it.
     pub proxy: ProxyHealth,
@@ -382,6 +389,12 @@ pub enum SettingsCommand {
 pub enum SettingsChange {
     /// The running rates and queue counts.
     Speed(LiveLimits),
+    /// The alternative pair and its window. The stored `active` survives the save: the section a
+    /// surface submits carries the switch's value as it read it, and writing that back would let a
+    /// save of the two rates move a switch nobody touched (see
+    /// [`AltSpeedConfig::apply`](crate::AltSpeedConfig::apply) - the route and the backend both
+    /// apply it this way).
+    AltSpeed(AltSpeedConfig),
     /// The folders, the switch and (on a library run in this process only) the program to run.
     Downloads(DownloadsChange),
     /// The proxy every connection goes through, applied to the running engine at once. Its `Debug`
@@ -449,6 +462,11 @@ pub enum Command {
     },
     /// Change the running rates and queue counts, and save them.
     SetLimits(LiveLimits),
+    /// Turn the alternative speed limits on or off: the switch moves, the engine takes the pair
+    /// the switch names, and the file records the answer so the next run starts the same way
+    /// (see [`Snapshot::alt_speed`]). The schedule hears nothing about it - the loop's memory is
+    /// its own last answer, never the switch (see [`crate::alt_speed::spawn`]).
+    SetAltSpeed(bool),
     /// Which pane to keep fresh, or nothing.
     Watch(Option<(TorrentId, DetailTab)>),
     /// What folders may be named as a destination: the places to start from when `None`, otherwise the

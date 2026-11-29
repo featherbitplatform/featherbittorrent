@@ -29,7 +29,7 @@ use crate::client::{
     LiveLimits, Notice, PlaySource, SettingsChange, SettingsCommand, SettingsState, Snapshot,
     TorrentId, TorrentRow, Totals,
 };
-use crate::config::{Config, ConfigError, ConfigLoad, Limits};
+use crate::config::{Config, ConfigError, ConfigLoad, Limits, Schedule};
 use crate::downloads::{Automation, AutomationHandle};
 use crate::engine::{Engine, SAVE_EVERY, map, prefer_for_playback};
 use crate::fs_list;
@@ -37,8 +37,8 @@ use crate::lock::LibraryLock;
 use crate::paths::Paths;
 use crate::proxy::{apply_now, apply_to_settings, not_applied, not_rolled_back};
 use crate::settings::{
-    DownloadsChange, DownloadsView, OnCompleteView, PasswordStorage, ProxyChange, ProxyView,
-    SettingsView, validate_downloads,
+    AltSpeedView, DownloadsChange, DownloadsView, OnCompleteView, PasswordStorage, ProxyChange,
+    ProxyView, SettingsView, validate_alt_speed, validate_downloads,
 };
 use crate::stream::local::{Choice, LocalEndpoint, choose_file, local_source};
 
@@ -130,16 +130,38 @@ impl LocalBackend {
     > {
         spawn(settings, config, paths, lock).await
     }
+
+    /// [`start_for_test`](Self::start_for_test) with the alt-speed scheduler's tick and clock
+    /// given to it as well: what a schedule test needs in order to drive a window on a clock it
+    /// moves, so an edge lands on the next reading rather than on the next real minute (see
+    /// [`crate::alt_speed::spawn`]). Needs the `test-support` feature.
+    #[cfg(feature = "test-support")]
+    pub async fn start_for_test_with_clock<C>(
+        settings: Settings,
+        config: Config,
+        paths: &Paths,
+        lock: LibraryLock,
+        tick: Duration,
+        clock: C,
+    ) -> Result<
+        (
+            Client,
+            JoinHandle<Result<(), String>>,
+            Session,
+            AutomationHandle,
+        ),
+        SessionError,
+    >
+    where
+        C: Fn() -> (crate::Day, crate::ClockTime) + Send + 'static,
+    {
+        spawn_with_clock(settings, config, paths, lock, tick, clock).await
+    }
 }
 
-/// Starts the engine and the task that owns it, `paths` and `lock`.
-///
-/// The engine's own problems with the state file - what it could not read, what it kept aside,
-/// what it therefore refuses to write - come back with it as notices, one line each, and go out on
-/// the new client before its first snapshot is anything a screen could act on. The engine clone
-/// comes back with the client so a caller can drive the same session, and so does the handle on the
-/// downloads automation that starts beside the engine: the task owns its own handle and stops that
-/// before it stops the engine (see `crate::downloads`).
+/// Starts the engine and the task that owns it, `paths` and `lock`, with the production
+/// scheduler tick and clock: one minute, and the machine's own clock (see
+/// [`spawn_with_clock`], and [`crate::alt_speed`] for what the loop does with them).
 async fn spawn(
     settings: Settings,
     config: Config,
@@ -154,6 +176,45 @@ async fn spawn(
     ),
     SessionError,
 > {
+    spawn_with_clock(
+        settings,
+        config,
+        paths,
+        lock,
+        crate::alt_speed::SCHEDULER_TICK,
+        crate::alt_speed::clock_now,
+    )
+    .await
+}
+
+/// Starts the engine and the task that owns it, `paths` and `lock`, with the alt-speed
+/// scheduler's tick and clock given to it.
+///
+/// The engine's own problems with the state file - what it could not read, what it kept aside,
+/// what it therefore refuses to write - come back with it as notices, one line each, and go out on
+/// the new client before its first snapshot is anything a screen could act on. The engine clone
+/// comes back with the client so a caller can drive the same session, and so does the handle on the
+/// downloads automation that starts beside the engine: the task owns its own handle and stops that
+/// before it stops the engine (see `crate::downloads`).
+async fn spawn_with_clock<C>(
+    settings: Settings,
+    config: Config,
+    paths: &Paths,
+    lock: LibraryLock,
+    tick: Duration,
+    clock: C,
+) -> Result<
+    (
+        Client,
+        JoinHandle<Result<(), String>>,
+        Session,
+        AutomationHandle,
+    ),
+    SessionError,
+>
+where
+    C: Fn() -> (crate::Day, crate::ClockTime) + Send + 'static,
+{
     // Whatever the config file named for downloads, this run works on an absolute
     // directory (`Config::resolve`), so a snapshot's default folder, an add with no
     // folder typed in, and the fallback a save writes are all the same place.
@@ -180,6 +241,9 @@ async fn spawn(
         dirs: None,
         devices: None,
         settings: SettingsState::NotLoaded,
+        // The file's switch is the run's answer from the first snapshot: a local backend always
+        // knows its own library's state, whatever the schedule is doing underneath it.
+        alt_speed: Some(config.alt_speed.active),
         proxy: crate::proxy::health(engine.session()).redacted(config.proxy.as_ref()),
     });
     let (client, channels) = Client::paired(Arc::clone(&initial));
@@ -210,6 +274,24 @@ async fn spawn(
         channels.notices.clone(),
     );
 
+    // The alt-speed scheduler, beside the automation and stopped the same way - before the engine -
+    // for the same reason: whatever it does, it does to this session. It starts with the schedule as
+    // the config has it, and its news comes back to the task below as the very command a hand on the
+    // switch sends, because that task is the one writer of this library's `config.yaml`: an edge and
+    // a flip are one path, and file, switch and engine cannot drift apart across two writers. The
+    // channels are unbounded because the loop sends at most one edge a minute and a save one update,
+    // and this task reads everything it is given (see `crate::alt_speed`).
+    let (alt_edges_tx, alt_edges_rx) = mpsc::unbounded_channel();
+    let (alt_updates_tx, alt_updates_rx) = mpsc::unbounded_channel();
+    let alt_speed = crate::alt_speed::spawn(
+        config.alt_speed.schedule.clone(),
+        config.alt_speed.active,
+        tick,
+        clock,
+        alt_updates_rx,
+        crate::alt_speed::edge_sender(alt_edges_tx),
+    );
+
     let backend = Backend {
         engine,
         base_settings,
@@ -221,6 +303,9 @@ async fn spawn(
         stream: None,
         settings_loaded: false,
         automation: automation.clone(),
+        alt_speed,
+        alt_edges: alt_edges_rx,
+        alt_updates: Some(alt_updates_tx),
         published: initial,
         snapshot_tx: channels.snapshot,
         notices: channels.notices,
@@ -360,6 +445,19 @@ struct Backend {
     /// It reports on this task's notice queue, and it is stopped before the engine is: it should not be
     /// asking a session to move files while that session is being saved and closed.
     automation: AutomationHandle,
+    /// The alt-speed scheduler, started beside the engine and stopped before it for the same reason
+    /// (see [`crate::alt_speed`]). Aborted on the way out: a loop that flips limits must not get one
+    /// last flip in while the session is being saved and closed, and a start recomputes the window's
+    /// answer from the clock on its first reading anyway.
+    alt_speed: JoinHandle<()>,
+    /// Edges the scheduler computed, drained in [`run`](Self::run) and applied as the very command a
+    /// hand on the switch sends. When this closes the loop is gone, and the branch stops too.
+    alt_edges: mpsc::UnboundedReceiver<bool>,
+    /// Where a schedule that a save changed goes, together with the switch as the file has it, so
+    /// the loop judges its next reading by the window the file now has - and can re-seed itself
+    /// when a save enables the schedule (see [`crate::alt_speed::spawn`]). `None` from the moment
+    /// the run is stopping: dropping the sender is how the loop hears that, before the abort lands.
+    alt_updates: Option<mpsc::UnboundedSender<(Schedule, bool)>>,
     /// The snapshot the screen is looking at, so that only a change publishes.
     published: Arc<Snapshot>,
     /// Where snapshots go out.
@@ -393,6 +491,10 @@ impl Backend {
                 Command(Command),
                 Tick,
                 Save,
+                /// The schedule window opened (`true`) or closed (`false`): the scheduler's one
+                /// piece of news, and it takes the same path a hand on the switch takes (see
+                /// [`Backend::set_alt_speed`]).
+                AltSpeed(bool),
             }
             let wake = tokio::select! {
                 command = commands.recv() => match command {
@@ -401,6 +503,9 @@ impl Backend {
                     Some(command) => Wake::Command(command),
                     None => Wake::Command(Command::Shutdown),
                 },
+                // An edge from the scheduler. When the loop has stopped for good its sender is
+                // gone and this branch closes itself; nothing else ever sends here.
+                Some(active) = self.alt_edges.recv() => Wake::AltSpeed(active),
                 _ = tick.tick() => Wake::Tick,
                 _ = save.tick() => Wake::Save,
             };
@@ -416,12 +521,23 @@ impl Backend {
                     // session is being saved and closed. A pass already in flight is answered by the
                     // session's own "shut down", which the automation does not retry.
                     self.automation.shutdown();
+                    // The scheduler goes the same way and for the same reason - it flips the limits
+                    // of this session, so it must not get one last flip in while the session is
+                    // being saved and closed - and aborting it does not need its cooperation: an
+                    // edge it was about to send would only have asked for what the next run's first
+                    // reading of the clock asks for again anyway (see `crate::alt_speed::spawn`).
+                    // Dropping the updates sender is the same stop from the loop's side: its
+                    // `recv` answers `None`, it returns on its own, and the abort below catches any
+                    // tick that had already woken.
+                    self.alt_updates = None;
+                    self.alt_speed.abort();
                     if let Some(endpoint) = self.stream.take() {
                         endpoint.shutdown().await;
                     }
                     return self.engine.shutdown().await;
                 }
                 Wake::Command(command) => self.handle(command).await,
+                Wake::AltSpeed(active) => self.set_alt_speed(active).await,
                 Wake::Tick => {}
                 Wake::Save => {
                     if let Some(problem) = self.engine.save_periodic().await {
@@ -457,6 +573,10 @@ impl Backend {
             } else {
                 SettingsState::NotLoaded
             },
+            // The switch as this task last set or saved it. A local backend always knows its own
+            // library's state, so this is never the `None` a remote screen has to meet while its
+            // settings load or when its server predates the switch (see [`Snapshot::alt_speed`]).
+            alt_speed: Some(self.config.alt_speed.active),
             // Read off the engine at every tick: this is a field read, never the network, and the
             // reason loses the proxy's address and login before it reaches a screen.
             proxy: crate::proxy::health(self.engine.session()).redacted(self.config.proxy.as_ref()),
@@ -498,6 +618,11 @@ impl Backend {
             }
             Command::SetLimits(limits) => {
                 self.set_limits(limits).await;
+            }
+            // The alternative pair, on or off: one path with the scheduler's edges (see
+            // [`Backend::set_alt_speed`]).
+            Command::SetAltSpeed(active) => {
+                self.set_alt_speed(active).await;
             }
             Command::Settings(command) => self.settings(command).await,
             // The next publish brings this pane, so the answer is already on its way.
@@ -582,12 +707,20 @@ impl Backend {
 
     /// Changes the running rates and queue counts, then writes them to `config.yaml` so
     /// the next run starts under the same limits. True when the engine took them and the file has them.
+    ///
+    /// The rates this command names are the *normal* pair - the pair the settings screen shows and
+    /// edits, whatever the engine is under. While the alternative pair is in force the file takes the
+    /// new rates and the engine keeps the old ones, because the engine follows the switch and not the
+    /// form; the alternative pair's rates change only through its own section ([`Self::save_alt_speed`]).
+    /// The queue counts have no alternative pair, so they apply whenever the engine takes them.
     async fn set_limits(&mut self, limits: LiveLimits) -> bool {
         let session = self.engine.session();
-        session.set_rate_limit(RateLimit::new(
-            map::rate_bytes(limits.download_kib),
-            map::rate_bytes(limits.upload_kib),
-        ));
+        if !self.config.alt_speed.active {
+            session.set_rate_limit(RateLimit::new(
+                map::rate_bytes(limits.download_kib),
+                map::rate_bytes(limits.upload_kib),
+            ));
+        }
         let mut queue = session.queue_settings();
         queue.active_downloads = limits.active_downloads;
         queue.active_seeds = limits.active_seeds;
@@ -601,6 +734,44 @@ impl Backend {
             .save_config(move |config| config.limits = Limits::from(limits))
             .await;
         taken && written
+    }
+
+    /// Puts one of the two rate pairs in force, everywhere at once: the switch goes into the file
+    /// through the same write path a save uses, the engine takes the pair the switch names
+    /// ([`Config::engine_limits`], the same derivation the run started under), and the snapshot
+    /// carries the answer on the publish that follows this command.
+    ///
+    /// One path for both hands on it - a [`Command::SetAltSpeed`] from a screen and a window edge
+    /// from the scheduler - is the point: the file, the switch and the engine are kept together by
+    /// the one task that owns the file, and the scheduler never writes anything itself. The file is
+    /// written first, and one it refused moves neither this run's view nor its engine. `active` is
+    /// idempotent, so a scheduler that repeats an answer the file already has costs nothing; a save
+    /// of the schedule tells the loop about the new window through `alt_updates` instead (see
+    /// [`Self::save_alt_speed`]), and a manual switch needs no such telling - the loop's memory is
+    /// what *it* computed, never what the switch says now, which is the rule that keeps a switch
+    /// between two edges standing.
+    async fn set_alt_speed(&mut self, active: bool) {
+        if self.config.alt_speed.active == active {
+            return;
+        }
+        // The file first, and a switch it refused is not a switch at all: on a write that did
+        // not happen neither this run's view nor its engine moves, so file, switch and the pair
+        // in force stay one answer. A run that moved its engine onto a switch the file never got
+        // would tell the next start - and every other reader of that file - a pair the record
+        // knows nothing about, and the person's own edits would read an answer that was never
+        // kept.
+        if !self
+            .save_config(move |config| config.alt_speed.active = active)
+            .await
+        {
+            return;
+        }
+        self.config.alt_speed.active = active;
+        // The engine follows the file: the pair the switch names, in the derivation every other
+        // hand on these limits uses.
+        self.engine
+            .session()
+            .set_rate_limit(self.config.engine_limits());
     }
 
     /// One [`Command::Settings`] answered.
@@ -623,6 +794,12 @@ impl Backend {
             SettingsCommand::Save(SettingsChange::Proxy(change)) => {
                 self.settings_loaded = true;
                 if self.save_proxy(change).await {
+                    self.notify(Notice::Info(SAVED.to_owned()));
+                }
+            }
+            SettingsCommand::Save(SettingsChange::AltSpeed(change)) => {
+                self.settings_loaded = true;
+                if self.save_alt_speed(change).await {
                     self.notify(Notice::Info(SAVED.to_owned()));
                 }
             }
@@ -692,6 +869,60 @@ impl Backend {
         false
     }
 
+    /// An alternative-limits section saved: checked, then written, in that order, so a section the
+    /// file could not take changes nothing in this run. Rates and schedule only - `active` is not
+    /// this save's to move ([`crate::AltSpeedConfig::apply`]).
+    ///
+    /// The engine follows the switch, so it follows a save of the pair the switch is on: while the
+    /// alternative pair is in force the rates this save wrote *are* the rates in force, and they go
+    /// to the engine the moment the write lands; with the switch off the normal pair is what runs
+    /// and this save moves nothing the engine is under. That is the same rule the server's own
+    /// route runs, so a local run and a server answer a rates save alike.
+    ///
+    /// A schedule that differs from the one the file had is sent to the loop through `alt_updates`,
+    /// which is the one way the loop learns what the file says now (see [`crate::alt_speed::spawn`]):
+    /// an edit that moves an edge across now shows up as the loop's next reading, and the loop
+    /// judges by the new window because the update arrives before the tick it lands with. The
+    /// update carries the switch with it, which is what lets an update that enables a schedule
+    /// re-seed the loop's memory the way a start seeds it.
+    async fn save_alt_speed(&mut self, change: AltSpeedView) -> bool {
+        if let Err(problem) = validate_alt_speed(&change) {
+            self.notify(Notice::Error(problem.message().to_owned()));
+            return false;
+        }
+        let schedule_changed = change.schedule != self.config.alt_speed.schedule;
+        let mut section = self.config.alt_speed.clone();
+        section.apply(&change);
+        let written = {
+            let section = section.clone();
+            self.save_config(move |config| {
+                config.alt_speed.apply(&section);
+            })
+            .await
+        };
+        if !written {
+            return false;
+        }
+        self.config.alt_speed = section.clone();
+        if schedule_changed {
+            // A send only ever fails when the loop has stopped for good, which between here and
+            // the run's own stop means a scheduler that died of its own accord. Its replacement -
+            // if the run lives - starts from the file the same save just wrote (see
+            // [`crate::alt_speed::spawn`]'s start rule), so the window is not lost either way.
+            if let Some(updates) = &self.alt_updates {
+                let _ = updates.send((section.schedule, self.config.alt_speed.active));
+            }
+        }
+        if self.config.alt_speed.active {
+            // The switch is on, so the pair this save just wrote is the pair in force: the engine
+            // comes under it, through the derivation every other hand on these limits uses.
+            self.engine
+                .session()
+                .set_rate_limit(self.config.engine_limits());
+        }
+        true
+    }
+
     /// A downloads section saved: validated, then written, then applied, in that order, so a section the
     /// file could not take changes nothing in this run. A run driving its own engine serves no folders to
     /// anybody else, so it is confined to nothing (`roots` is `None`) and may name the program.
@@ -721,13 +952,19 @@ impl Backend {
         true
     }
 
-    /// The settings as a screen reads them: the engine's own limits, this run's downloads section and the
-    /// two complaints the automation last filed. The program is editable because the engine runs here.
+    /// The settings as a screen reads them: the normal pair as the file holds it, this run's
+    /// downloads section, the alternative pair with its window, and the two complaints the
+    /// automation last filed. The program is editable because the engine runs here.
+    ///
+    /// `speed` is the config's `limits:`, not whatever the engine is under: while the alternative
+    /// pair is in force the two differ, and a screen that read the engine would show the
+    /// alternative rates under a heading that edits the normal ones - and then submit them back as
+    /// if the person had meant them (see [`SettingsView::speed`]).
     fn settings_view(&self) -> SettingsView {
         let (watch_problem, on_complete_problem) = self.automation.problems();
         let downloads = &self.config.downloads;
         SettingsView {
-            speed: map::limits(self.engine.session()),
+            speed: self.config.limits.into(),
             downloads: DownloadsView {
                 default_dir: self.config.download_dir.clone(),
                 unfinished_dir: downloads.unfinished_dir.clone(),
@@ -742,6 +979,7 @@ impl Backend {
             },
             // The CLI keeps the proxy password in `config.yaml`; the view says only whether there is one.
             proxy: ProxyView::of(self.config.proxy.as_ref(), PasswordStorage::ConfigFile),
+            alt_speed: self.config.alt_speed.clone(),
         }
     }
 

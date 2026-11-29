@@ -204,6 +204,8 @@ impl RemoteBackend {
                     devices: None,
                     settings: SettingsState::NotLoaded,
                     settings_asked: false,
+                    settings_polled: None,
+                    alt_speed_known: true,
                     proxy: ProxyHealth::Off,
                     proxy_old: false,
                     proxy_polled: None,
@@ -264,6 +266,9 @@ fn blank(name: String, secure: bool, auth: String, state: LinkState) -> Snapshot
         dirs: None,
         devices: None,
         settings: SettingsState::NotLoaded,
+        // A connection that has not talked to its server has no answer about the switch to give,
+        // and neither has one whose server predates the settings routes (see [`Snapshot::alt_speed`]).
+        alt_speed: None,
         proxy: ProxyHealth::Off,
     }
 }
@@ -337,6 +342,16 @@ struct Backend {
     settings: SettingsState,
     /// Whether the read made on connecting has been tried, once, whatever it answered.
     settings_asked: bool,
+    /// When the settings were last re-read for the alternative pair, so the view's switch is at
+    /// most a [`SETTINGS_EVERY`](crate::remote::backend) old (see [`Backend::poll_alt_speed`]).
+    settings_polled: Option<Instant>,
+    /// Whether the server's settings view carries the `alt_speed` key at all. A server from
+    /// before the alternative pair answers its view without it; that answer records the fact
+    /// here, so the switch stays unknown rather than guessed off (`None`, not `Some(false)`,
+    /// until some server actually says) and the watch below has nothing to keep current (see
+    /// [`Backend::poll_alt_speed`] and [`crate::Snapshot::alt_speed`]). True until the first view
+    /// arrives, which settles it.
+    alt_speed_known: bool,
     /// The proxy health the server last reported, `Off` until it has, and for a server too old to say.
     proxy: ProxyHealth,
     /// Whether this server answered `404` to the proxy state route: it is an older release, and this

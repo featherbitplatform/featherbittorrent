@@ -26,10 +26,10 @@ use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use fbtt_core::scratch::ScratchDir;
 use fbtt_core::{
-    AddSource, AuthConfig, Client, Command, Config, Connection, DeviceCommand, DeviceEntry,
-    DirListing, LibraryLock, LinkState, LoginMethod, Notice, Paths, RemoteBackend, RemoteTarget,
-    RowState, Secret, ServerConfig, SettingsChange, SettingsCommand, SettingsState, TorrentId,
-    UserEntry,
+    AddSource, AltSpeedConfig, AuthConfig, Client, ClockTime, Command, Config, Connection, Day,
+    DeviceCommand, DeviceEntry, DirListing, LibraryLock, LinkState, LiveLimits, LoginMethod,
+    Notice, Paths, RemoteBackend, RemoteTarget, RowState, Schedule, Secret, ServerConfig,
+    SettingsChange, SettingsCommand, SettingsState, TorrentId, UserEntry,
 };
 use fbtt_server::Server;
 use fbtt_server::auth::password;
@@ -986,6 +986,12 @@ struct Fake {
     files_calls: AtomicUsize,
     /// The body the file list answers with: the two files the largest-file test hashed.
     files: Mutex<Vec<String>>,
+    /// How many times `/api/v1/settings` was asked for. The old-server fake counts it to answer
+    /// "did the client poll for the key it has never seen again?"; every other fake leaves it at 0.
+    settings_calls: AtomicUsize,
+    /// The speed pair the old-server fake's `PUT /api/v1/settings/speed` last stored, in KiB/s:
+    /// what a Speed save leaves behind, and what its settings answer then reports.
+    speed: Mutex<(u64, u64)>,
 }
 
 /// The credential a fake server insists on.
@@ -1025,6 +1031,8 @@ impl Fake {
             burst_written: AtomicBool::new(false),
             files_calls: AtomicUsize::new(0),
             files: Mutex::new(Vec::new()),
+            settings_calls: AtomicUsize::new(0),
+            speed: Mutex::new((0, 0)),
         })
     }
 
@@ -1376,6 +1384,202 @@ async fn counted_events(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Re
         "event: ready\ndata: {}\n\n",
     )
         .into_response()
+}
+
+// --------------------------------------------------------------------------------- old server fake
+
+/// The settings answer of a server from before the alternative pair: the whole view of that release -
+/// speed, downloads, and no `alt_speed` key at all, the way `config.yaml` from that release held no
+/// such section. The `proxy` key stays out for the same reason two releases up.
+fn old_server_view(fake: &Fake) -> Value {
+    let (download_kib, upload_kib) = *fake.speed.lock().expect("the test state");
+    json!({
+        "speed": {
+            "download_kib": download_kib,
+            "upload_kib": upload_kib,
+            "active_downloads": null,
+            "active_seeds": null,
+            "active_total": null,
+        },
+        "downloads": {
+            "default_dir": fake.root,
+            "unfinished_dir": null,
+            "start_paused": false,
+            "watch_dir": null,
+            "on_complete": {"program": null, "editable": false},
+            "watch_problem": null,
+            "on_complete_problem": null,
+        },
+    })
+}
+
+/// `GET /api/v1/settings` on that server, counted: the count is how a test answers "did this client
+/// keep polling a key the server has never heard of?".
+async fn old_settings_get(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Response {
+    fake.settings_calls.fetch_add(1, Ordering::SeqCst);
+    match fake.check(&headers) {
+        Ok(()) => Json(old_server_view(&fake)).into_response(),
+        Err(problem) => problem.into_response(),
+    }
+}
+
+/// `PUT /api/v1/settings/speed` on that server: it stores the pair and answers the whole view, as the
+/// release that has these routes does. The alt-speed routes beside it are not routed at all, so axum
+/// answers them 404 exactly as that release does.
+async fn old_settings_speed(
+    State(fake): State<Arc<Fake>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(problem) = fake.check(&headers) {
+        return problem.into_response();
+    }
+    let download_kib = body["download_kib"].as_u64().unwrap_or_default();
+    let upload_kib = body["upload_kib"].as_u64().unwrap_or_default();
+    *fake.speed.lock().expect("the test state") = (download_kib, upload_kib);
+    Json(old_server_view(&fake)).into_response()
+}
+
+/// The routes of that older server: the shared fake's table, session, queue and stream, plus its two
+/// settings routes. Nothing under `/api/v1/settings/alt-speed` is routed.
+fn old_server_routes(fake: &Arc<Fake>) -> Router {
+    api_routes(get(events))
+        .route("/api/v1/settings", get(old_settings_get))
+        .route("/api/v1/settings/speed", put(old_settings_speed))
+        .with_state(Arc::clone(fake))
+}
+
+/// A server whose settings view carries no `alt_speed` key is a server without the alternative pair,
+/// not a server whose switch is off: the snapshot says `None`, and the quiet 60 s watch that exists to
+/// follow a switch on a server that has one never asks that server again after the one read that
+/// learned this. The only settings read on such a connection is the load on connecting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_the_alt_speed_key_leaves_the_switch_unknown() {
+    let fake = Fake::plain();
+    let addr = serve(old_server_routes(&fake)).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+    let snap = client.snapshot();
+    assert!(
+        snap.alt_speed.is_none(),
+        "a view with no alternative pair leaves the switch unknown, not off: {snap:?}"
+    );
+
+    // Four table rounds or more: at the 1 s refresh a 60 s watch would have had its window open again
+    // inside them. The no-key view is what stops that watch before it starts, so the one read that
+    // learned it - the load on connecting - is the only one this server ever sees.
+    within(async {
+        while fake.torrents_calls.load(Ordering::SeqCst) < 4 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await;
+    let asked = fake.settings_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        asked, 1,
+        "the settings read ran again on a server that has no switch there to keep current: {asked}"
+    );
+
+    shutdown(&mut client).await;
+}
+
+/// The save the screen makes when somebody edits the alternative pair, on that same older server: the
+/// `404` is about that route and nothing else. The line is the usual "too old" one, the settings state
+/// stays exactly as it was - Speed, Downloads and Proxy all live on that server - and a save of the
+/// half it does have works afterwards as it always did.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_the_alternative_pair_on_an_old_server_changes_nothing_else() {
+    let fake = Fake::plain();
+    let addr = serve(old_server_routes(&fake)).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::AltSpeed(AltSpeedConfig {
+            download_kib: 120,
+            upload_kib: 12,
+            active: false,
+            schedule: Schedule {
+                enabled: true,
+                from: ClockTime {
+                    hour: 22,
+                    minute: 0
+                },
+                to: ClockTime { hour: 6, minute: 0 },
+                days: vec![Day::Fri],
+            },
+        }),
+    ))));
+    let problem = text(
+        notice_that(
+            &mut client,
+            |notice| matches!(notice, Notice::Error(line) if line.contains("too old")),
+        )
+        .await,
+    );
+    assert!(
+        problem.contains("too old"),
+        "the refused save says why in the usual words: {problem}"
+    );
+    let snap = client.snapshot();
+    assert!(
+        matches!(snap.settings, SettingsState::Loaded(_)),
+        "the 404 named the alternative pair's route, not the settings this server has: {snap:?}"
+    );
+    assert!(
+        snap.alt_speed.is_none(),
+        "and it changed no answer about the switch either: {snap:?}"
+    );
+    let asked = fake.settings_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        asked, 1,
+        "the refused save is the alternative pair's own route, not the settings read: {asked}"
+    );
+
+    // And the half that server does have saves afterwards, exactly as on its own release: the same
+    // command the screen sends, the same "Saved." answer, and the new numbers on the view.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Speed(LiveLimits {
+            download_kib: 256,
+            upload_kib: 128,
+            active_downloads: None,
+            active_seeds: None,
+            active_total: None,
+        }),
+    ))));
+    text(
+        notice_that(
+            &mut client,
+            |notice| matches!(notice, Notice::Info(line) if line == "Saved."),
+        )
+        .await,
+    );
+    let view = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) if view.speed.download_kib == 256 => Some(view.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(view.speed.upload_kib, 128, "{view:?}");
+    assert!(
+        view.alt_speed.download_kib == 0 && !view.alt_speed.active,
+        "the view's own alternative half stays the defaults this server never heard of: {view:?}"
+    );
+
+    shutdown(&mut client).await;
 }
 
 /// How many frames `burst_events` writes at once: thousands, so that a client which woke once per event

@@ -8,11 +8,12 @@
 //!
 //! Two things are worth being explicit about.
 //!
-//! The limits a screen sees are the ones the session is *running* under, read back off it rather than out
-//! of the last thing a client asked for: something else - fbt-api's own `/api/v1/session/limits`, a run's
-//! own startup - can change them, and a view built from the form would drift the moment it did. So `speed`
-//! comes off the session (the same reading `fbtt_core::engine::map::limits` makes for the TUI, which is not
-//! reachable from here) and only the *save* writes them down.
+//! The limits a screen sees are the normal pair as `config.yaml` holds it, not the pair the session is
+//! running under. The two come apart on purpose: with the alternative pair switched on, the engine is under
+//! rates the person did not put there and a view built off the session would show them under the heading
+//! that edits the normal ones - and take them back as the normal ones on the next save. So `speed` is the
+//! file's `limits:` and the alternative pair comes along under `alt_speed` with the switch that says which
+//! of the two is in force; what the engine is really under stays fbt-api's own `/api/v1/session/limits`.
 //!
 //! Every write is ordered the same way - validate, write `config.yaml`, apply - and a write that fails
 //! applies nothing. The file is the promise; a limit the file does not have must not take hold in a run that
@@ -50,9 +51,11 @@ use fbt::{RateLimit, Session};
 use fbtt_core::fs_list::inside_roots;
 use fbtt_core::proxy::ProxyHealth;
 use fbtt_core::{
-    Config, DownloadsChange, DownloadsView, LiveLimits, OnCompleteView, ProxyChange, ProxyProblem,
-    ProxySetting, ProxyType, ProxyView, SettingsProblem, SettingsView, validate_downloads,
+    AltSpeedConfig, Config, DownloadsChange, DownloadsView, LiveLimits, OnCompleteView,
+    ProxyChange, ProxyProblem, ProxySetting, ProxyType, ProxyView, SettingsProblem, SettingsView,
+    validate_alt_speed, validate_downloads,
 };
+use serde::Deserialize;
 
 use super::{RouteError, Shared, clean};
 use crate::auth::locked;
@@ -144,12 +147,13 @@ fn safe_health(health: ProxyHealth, proxy: Option<&ProxySetting>) -> ProxyHealth
     }
 }
 
-/// `PUT /api/v1/settings/speed`: the running rates and queue counts, saved to `config.yaml` so the next run
-/// starts under the same limits, answering the view the save left behind.
+/// `PUT /api/v1/settings/speed`: the normal pair's rates and the queue counts, saved to `config.yaml` so
+/// the next run starts under the same limits, answering the view the save left behind.
 ///
-/// The order is the point: the file is written first, and only then is the engine put under the limits. A
-/// save that could not be recorded - a config this server cannot read - is answered and applies nothing, so
-/// a run never comes up under limits the file does not hold.
+/// The order is the point: the file is written first, and only then is the engine put under the limits -
+/// and only when the alternative pair is not in force, which [`apply_speed`] decides from the switch as the
+/// write left it. A save that could not be recorded - a config this server cannot read - is answered and
+/// applies nothing, so a run never comes up under limits the file does not hold.
 pub(super) async fn put_speed(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
@@ -168,7 +172,7 @@ pub(super) async fn put_speed(
                 config.limits = limits.into();
                 Ok(())
             },
-            move |_config| apply_speed(&session, limits),
+            move |config| apply_speed(&session, limits, config.alt_speed.active),
         )
         .await
         .map_err(|error| error.named(CONFIG_UNREADABLE))?;
@@ -595,9 +599,9 @@ async fn folders_are_inside(
 /// its own `config_unwritable` ([`Shared::write_config`]).
 const CONFIG_UNREADABLE: &str = "config_unreadable";
 
-/// The view one request reads: the live limits and the downloads section, with `editable` answering about
-/// this request's own credential. A keychain that could not be asked whether it holds the proxy password
-/// is a `500`.
+/// The view one request reads: the normal pair as the file holds it, the downloads section and the
+/// alternative pair with its switch, with `editable` answering about this request's own credential. A
+/// keychain that could not be asked whether it holds the proxy password is a `500`.
 async fn view(
     shared: &Shared,
     config: &Config,
@@ -605,7 +609,7 @@ async fn view(
 ) -> Result<SettingsView, RouteError> {
     let (watch_problem, on_complete_problem) = shared.automation().problems();
     Ok(SettingsView {
-        speed: live_limits(shared.session()),
+        speed: config.limits.into(),
         downloads: DownloadsView {
             default_dir: config.download_dir.clone(),
             unfinished_dir: config.downloads.unfinished_dir.clone(),
@@ -619,7 +623,115 @@ async fn view(
             on_complete_problem,
         },
         proxy: proxy_view(shared, config).await?,
+        alt_speed: config.alt_speed.clone(),
     })
+}
+
+/// The body of `PUT /api/v1/settings/alt-speed/active`: the switch, and nothing else. A body naming
+/// anything beside it is refused rather than ignored, because the one field that is there is the whole
+/// answer and a client that meant more than that is a client with a wrong idea of this route.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AltSpeedActive {
+    /// Which of the server's two rate pairs this run is to be under.
+    pub(super) active: bool,
+}
+
+/// `PUT /api/v1/settings/alt-speed`: the alternative pair's rates and its window, saved to `config.yaml`
+/// and answered as the view the save left behind.
+///
+/// The switch is not this route's: the body carries the copy of it the screen loaded, and this write keeps
+/// whatever the file says, so a screen that shows a switch somebody else moved cannot write its stale copy
+/// over the truth on its way to saving a window. Rates and window go in; the engine follows only if the
+/// switch is on, because then the pair it runs under is the pair just edited. A schedule that moved is
+/// handed to this server's own scheduler together with the switch as the file has it, so the window that
+/// takes hold at the next reading is the window just written and not the one this run started on - and a
+/// save that *enables* a schedule lets the loop correct the switch at the next reading, the same way the
+/// server's own start would ([`fbtt_core::alt_speed::spawn`]).
+pub(super) async fn put_alt_speed(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    given: Result<Json<AltSpeedConfig>, JsonRejection>,
+) -> Result<Json<SettingsView>, RouteError> {
+    let Json(section) = given?;
+    // The same two refusals the file and the TUI make, in the same words: a schedule that names no days can
+    // never open, and a time that is not a minute of the day is not a window. Nothing is written for either.
+    if let Err(problem) = validate_alt_speed(&section) {
+        return Err(problem_error(problem));
+    }
+    // The engine and the scheduler are put under what the file now holds inside the same write the file
+    // was written under, so two saves racing cannot leave the run under the older window. The schedule goes
+    // over on every successful save, changed or not: it is what the loop judges its next reading by, and a
+    // schedule the loop already has changes nothing about the answer.
+    let updates = shared.alt_speed_updates();
+    let session = shared.session().clone();
+    let config = shared
+        .write_config(
+            move |config| {
+                // Rates and schedule, never the switch (see [`AltSpeedConfig::apply`]).
+                config.alt_speed.apply(&section);
+                Ok(())
+            },
+            move |config| {
+                let _ = updates.send((config.alt_speed.schedule.clone(), config.alt_speed.active));
+                // The rates the person just saved are the rates in force exactly while the switch is on;
+                // with it off this save changed no pair the engine is under, and the engine keeps whatever
+                // it is under (see [`apply_speed`]'s rule for the other route).
+                if config.alt_speed.active {
+                    session.set_rate_limit(config.engine_limits());
+                }
+            },
+        )
+        .await
+        .map_err(|error| error.named(CONFIG_UNREADABLE))?;
+    Ok(Json(view(&shared, &config, &headers).await?))
+}
+
+/// `PUT /api/v1/settings/alt-speed/active`: the switch that decides which of the two pairs this run is
+/// under, saved to `config.yaml` and put on the engine inside the same write, answered as the view the save
+/// left behind.
+///
+/// This is the one route a hand on the switch uses and the one the server's own scheduler reaches for when
+/// a window opens or closes, so a browser, the TUI and the schedule all move the same state through the same
+/// write ([`set_alt_speed_active`]) and file, switch and engine cannot drift apart.
+pub(super) async fn put_alt_speed_active(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    given: Result<Json<AltSpeedActive>, JsonRejection>,
+) -> Result<Json<SettingsView>, RouteError> {
+    let Json(AltSpeedActive { active }) = given?;
+    let config = set_alt_speed_active(&shared, active)
+        .await
+        .map_err(|error| error.named(CONFIG_UNREADABLE))?;
+    Ok(Json(view(&shared, &config, &headers).await?))
+}
+
+/// Puts the alternative pair in force, everywhere at once: the switch into `config.yaml` and the engine
+/// under the pair the switch names ([`Config::engine_limits`], the same derivation the run started under),
+/// inside the same write and the same lock every other change to this file goes through.
+///
+/// The one path for both hands on the switch - a request and an edge from this server's own scheduler
+/// ([`crate::Server`]) - which is what keeps the file, the switch and the engine together: an edge is not
+/// applied by the loop that computed it, it is applied here, by the same code a browser drives. Already
+/// there is no change to make or apply, and a scheduler that repeats an answer the file has costs a read of
+/// the file and nothing else.
+pub(crate) async fn set_alt_speed_active(
+    shared: &Arc<Shared>,
+    active: bool,
+) -> Result<Config, RouteError> {
+    if shared.current_config().alt_speed.active == active {
+        return Ok(shared.current_config());
+    }
+    let session = shared.session().clone();
+    shared
+        .write_config(
+            move |config| {
+                config.alt_speed.active = active;
+                Ok(())
+            },
+            move |config| session.set_rate_limit(config.engine_limits()),
+        )
+        .await
 }
 
 /// The proxy section of the view: whether a password is stored, never the password, and where it is kept.
@@ -653,32 +765,22 @@ fn keychain_error(problem: &str) -> RouteError {
     )
 }
 
-/// The limits the session is running under, in KiB/s. The engine counts bytes per second, so a limit that is
-/// not a whole KiB shows as the KiB below it. This is the same reading
-/// [`fbtt_core::engine::map::limits`] makes for the TUI; that one is `pub(crate)` to its own crate, so a
-/// server that needs it reads the session itself rather than reaching across.
-fn live_limits(session: &Session) -> LiveLimits {
-    let rate = session.rate_limit();
-    let queue = session.queue_settings();
-    LiveLimits {
-        download_kib: rate.download / KIB,
-        upload_kib: rate.upload / KIB,
-        active_downloads: queue.active_downloads,
-        active_seeds: queue.active_seeds,
-        active_total: queue.active_limit,
-    }
-}
-
-/// Puts the engine under `limits`, the step that follows a successful write.
+/// Puts the engine under `limits`, the step that follows a successful write of the normal pair.
 ///
-/// The rates go straight in; the queue counts the engine validates itself and answers about, and nothing in
-/// a request can wait on that answer, so a refusal is written where whoever runs this server reads such
+/// `alternative_is_on` is the switch's answer at the moment the write landed. The rates go in only with it
+/// off: while the alternative pair is in force the engine is under the other pair and stays there - the
+/// switch is the only thing that decides which pair runs, and a save of the normal one is the file's
+/// business until the switch lets go ([`fbtt_core::Config::engine_limits`]). The queue counts belong to
+/// neither pair, so they always go in. The engine validates them and answers about them, and nothing in a
+/// request can wait on that answer, so a refusal is written where whoever runs this server reads such
 /// things. `fbt::SessionError` is non-exhaustive, so it is reported rather than matched.
-fn apply_speed(session: &Session, limits: LiveLimits) {
-    session.set_rate_limit(RateLimit::new(
-        limits.download_kib.saturating_mul(KIB),
-        limits.upload_kib.saturating_mul(KIB),
-    ));
+fn apply_speed(session: &Session, limits: LiveLimits, alternative_is_on: bool) {
+    if !alternative_is_on {
+        session.set_rate_limit(RateLimit::new(
+            limits.download_kib.saturating_mul(KIB),
+            limits.upload_kib.saturating_mul(KIB),
+        ));
+    }
     let mut queue = session.queue_settings();
     queue.active_downloads = limits.active_downloads;
     queue.active_seeds = limits.active_seeds;

@@ -168,6 +168,16 @@ pub struct Server {
     stop: mpsc::Sender<()>,
     /// The task that owns the engine. Its answer is the last save's failure, if it had one.
     saving: JoinHandle<Result<(), String>>,
+    /// The loop that keeps the alternative pair to its window, started beside the engine
+    /// ([`fbtt_core::alt_speed`]). Aborted first in [`shutdown`](Self::shutdown): a flip must not land on a
+    /// session that is being written out, and the next start recomputes the window's answer from the clock
+    /// on its first reading anyway.
+    alt_speed: JoinHandle<()>,
+    /// The task that turns the loop's edges into writes ([`routes::set_alt_speed_active`]). Awaited after the
+    /// loop is aborted, because an edge already on its way has to finish writing before the engine is saved -
+    /// and it ends on its own once the loop's sender is gone, so this cannot wait on anything that is not
+    /// already running.
+    alt_edges: JoinHandle<()>,
 }
 
 impl Server {
@@ -217,6 +227,26 @@ impl Server {
         Self::build(settings, config, paths, lock, None).await
     }
 
+    /// [`start_with_settings`](Self::start_with_settings) with the alt-speed scheduler's tick and
+    /// clock given to it as well: what a schedule test needs in order to drive a window on a clock
+    /// it moves and never read the machine's own wall while that window is enabled. The engine's
+    /// settings, the config and everything else are exactly as the plain start has them. Only the
+    /// `test-support` feature compiles it in (see [`fbtt_core::alt_speed::spawn`]).
+    #[cfg(feature = "test-support")]
+    pub async fn start_with_clock<C>(
+        settings: Settings,
+        config: Config,
+        paths: &Paths,
+        lock: LibraryLock,
+        tick: Duration,
+        clock: C,
+    ) -> Result<Self, ServerError>
+    where
+        C: Fn() -> (fbtt_core::Day, fbtt_core::ClockTime) + Send + 'static,
+    {
+        Self::build_with_clock(settings, config, paths, lock, None, tick, clock).await
+    }
+
     /// The engine the desktop app starts for its own window: [`start_with_settings`](Self::start_with_settings)
     /// with the access [`DesktopAccess`] describes.
     ///
@@ -245,7 +275,9 @@ impl Server {
         Self::build(settings, config, paths, lock, Some(access)).await
     }
 
-    /// The three starts, which differ only in where the settings came from and in the desktop access.
+    /// The three starts, which differ only in where the settings came from and in the desktop
+    /// access - all of them with the production scheduler tick and clock, one minute and the
+    /// machine's own clock (see [`build_with_clock`]).
     async fn build(
         settings: Settings,
         config: Config,
@@ -253,6 +285,34 @@ impl Server {
         lock: LibraryLock,
         desktop: Option<DesktopAccess>,
     ) -> Result<Self, ServerError> {
+        Self::build_with_clock(
+            settings,
+            config,
+            paths,
+            lock,
+            desktop,
+            fbtt_core::alt_speed::SCHEDULER_TICK,
+            fbtt_core::alt_speed::clock_now,
+        )
+        .await
+    }
+
+    /// The three starts, plus the alt-speed scheduler's tick and clock: production hands in one
+    /// minute and [`fbtt_core::alt_speed::clock_now`], and the `test-support` constructor starts a
+    /// server on a test's short tick and moving clock, so schedule edges land on the next reading
+    /// rather than on the next real minute (see [`fbtt_core::alt_speed::spawn`]).
+    async fn build_with_clock<C>(
+        settings: Settings,
+        config: Config,
+        paths: &Paths,
+        lock: LibraryLock,
+        desktop: Option<DesktopAccess>,
+        tick: Duration,
+        clock: C,
+    ) -> Result<Self, ServerError>
+    where
+        C: Fn() -> (fbtt_core::Day, fbtt_core::ClockTime) + Send + 'static,
+    {
         // The section this server was started from. A config with none is not a contradiction: `serve`
         // only gets here once something chose to serve, but a caller that hands its own settings (a test,
         // or a run serving a library somewhere other than where its config points) may hand a config that
@@ -370,6 +430,25 @@ impl Server {
             reports,
         );
 
+        // The alternative pair's window, kept by a loop beside the engine: it reads the clock once a minute,
+        // and when the window's answer differs from the one it computed last it hands over the answer rather
+        // than acting on it itself. Both channels are unbounded because the loop sends at most one edge a
+        // minute and a settings save one window, and the task on the other end of each reads everything it
+        // is given (see [`fbtt_core::alt_speed`]). The loop starts from this run's own file: its window, and
+        // the switch as the file has it, so a run that comes up inside an open window is under the
+        // alternative pair from its first reading rather than a minute into it.
+        let (alt_edges_tx, alt_edges_rx) = mpsc::unbounded_channel();
+        let (alt_updates_tx, alt_updates_rx) = mpsc::unbounded_channel();
+        let alt_start = (config.alt_speed.schedule.clone(), config.alt_speed.active);
+        let alt_speed = fbtt_core::alt_speed::spawn(
+            alt_start.0,
+            alt_start.1,
+            tick,
+            clock,
+            alt_updates_rx,
+            fbtt_core::alt_speed::edge_sender(alt_edges_tx),
+        );
+
         // What the routes know, built on the library they answer about: the torrent routes - the one that
         // hands out an address to stream a file from included - read the same session fbt-api is handed
         // below, and every clone of a session is the same session. It comes after the engine for that
@@ -384,7 +463,28 @@ impl Server {
             launch,
             proxy_password,
             automation,
+            alt_updates_tx,
         ));
+
+        // An edge the window computed is applied by the same code a hand on the switch drives, through the
+        // same write: the loop never touches the file or the engine itself, so a schedule flip and a browser
+        // flipping the same switch cannot leave the file, the switch and the engine three different answers.
+        // This task ends by itself when the loop is gone, because the loop holds the only other handle on
+        // the queue it sends to.
+        let alt_edges = {
+            let shared = Arc::clone(&shared);
+            tokio::spawn(async move {
+                let mut edges = alt_edges_rx;
+                while let Some(active) = edges.recv().await {
+                    if let Err(problem) = routes::set_alt_speed_active(&shared, active).await {
+                        tracing::warn!(
+                            problem = ?problem,
+                            "the speed schedule could not change the limits"
+                        );
+                    }
+                }
+            })
+        };
 
         // What fbt-api is configured with: our bind address, our authenticator and the same folders this
         // server's own routes may name. `ApiConfig` is non-exhaustive, so its fields are set one by one
@@ -444,6 +544,8 @@ impl Server {
             shared,
             stop,
             saving,
+            alt_speed,
+            alt_edges,
         })
     }
 
@@ -558,17 +660,29 @@ impl Server {
     /// The downloads automation is told first, so it is not asking this session to move files while that
     /// session is being written out, and the API goes next, for the reason in this module's comment: no
     /// handler may still be answering a request from a session that is about to be written out. The
-    /// `Err` is the last save's own failure, one line about it; nothing here can fix that, and the library
-    /// on disk stays the one from before this run.
+    /// schedule goes after the API, because the one thing it changes is what a request changes too: with the
+    /// listener closed, the write it is running (or the one it is about to start) is the last one this run
+    /// makes, and awaiting the task that runs it waits for that write to land before the engine is saved.
+    /// The `Err` is the last save's own failure, one line about it; nothing here can fix that, and the
+    /// library on disk stays the one from before this run.
     pub async fn shutdown(self) -> Result<(), String> {
         let Server {
             api,
             shared,
             stop,
             saving,
+            alt_speed,
+            alt_edges,
         } = self;
         shared.automation().shutdown();
         api.shutdown().await;
+        // The loop goes first, and aborting it takes the only other handle on its edge queue with it: the
+        // task draining that queue sees the queue close, finishes the write it had taken, and stops. A flip
+        // that arrived after this point is not applied to a session being written out, and the next start
+        // asks the clock what the window says anyway.
+        alt_speed.abort();
+        let _ = alt_speed.await;
+        let _ = alt_edges.await;
         // The save task's cue to do the last one. A full queue means it has already been told, or the
         // task is gone; either way the send has nothing to wait for.
         let _ = stop.send(()).await;
