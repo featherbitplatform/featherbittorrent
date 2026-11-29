@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { act, cleanup, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import Header from './Header'
 import type { HeaderProps } from './Header'
+import { ApiError } from '../api/client'
 import { TitleBarSlotsContext } from './titleBarSlots'
 
 afterEach(cleanup)
@@ -124,4 +125,222 @@ it('inside_the_desktop_the_header_moves_into_the_title_bar', () => {
   expect(actions.textContent).toContain('Settings')
   lead.remove()
   actions.remove()
+})
+
+const ALT_SPEED = {
+  download_kib: 30,
+  upload_kib: 5,
+  active: false,
+  schedule: { enabled: true, from: '22:00', to: '06:00', days: ['mon'] },
+}
+
+const SETTINGS_BODY = {
+  speed: { download_kib: 1024, upload_kib: null, active_downloads: 3, active_seeds: 5, active_total: 500 },
+  downloads: {
+    default_dir: '/data',
+    unfinished_dir: null,
+    start_paused: false,
+    watch_dir: null,
+    on_complete: { program: null, editable: false },
+    watch_problem: null,
+    on_complete_problem: null,
+  },
+  alt_speed: ALT_SPEED,
+}
+
+/** The settings object, with its own mutable copy of the alt switch. */
+function altClient() {
+  const body = JSON.parse(JSON.stringify(SETTINGS_BODY)) as typeof SETTINGS_BODY
+  const settings = vi.fn(async () => body)
+  const setAltSpeedActive = vi.fn(async (active: boolean) => {
+    body.alt_speed.active = active
+    return body
+  })
+  const client = { settings, setAltSpeedActive } as unknown as import('../api/client').Api
+  return { client, settings, setAltSpeedActive, body }
+}
+
+/** Let the header's own async chain land. */
+async function flush(): Promise<void> {
+  await act(async () => {
+    for (let round = 0; round < 20; round += 1) await Promise.resolve()
+  })
+}
+
+const headerPropsAlt = (client: import('../api/client').Api): HeaderProps => headerProps({ client })
+
+it('the_header_toggle_switches_and_shows_its_state', async () => {
+  const { client, settings, setAltSpeedActive } = altClient()
+  vi.useFakeTimers()
+  try {
+    render(<Header {...headerPropsAlt(client)} />)
+    await flush()
+    const toggle = screen.getByRole('button', { name: 'Use alternative limits' })
+    expect(toggle.getAttribute('aria-pressed'), 'the toggle was not unpressed').toBe('false')
+    expect(screen.queryByText('Alternative limits on'), 'the on-line showed while the switch is off').toBeNull()
+
+    await act(async () => {
+      fireEvent.click(toggle)
+    })
+    await flush()
+    expect(setAltSpeedActive, 'the switch was not asked to move').toHaveBeenCalledWith(true)
+    expect(screen.getByText('Alternative limits on'), 'the on-line never appeared').toBeTruthy()
+    expect(toggle.getAttribute('aria-pressed'), 'the toggle stayed unpressed after the switch moved on').toBe('true')
+
+    // Every 60 seconds the settings are re-read, so a window that opened on the engine is seen.
+    const reads = settings.mock.calls.length
+    await act(async () => {
+      vi.advanceTimersByTime(60_000)
+    })
+    await flush()
+    expect(settings.mock.calls.length, 'the settings were not re-read after 60 seconds').toBeGreaterThan(reads)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('the_header_toggle_is_absent_on_an_old_server', async () => {
+  // A server that answers settings without the alt_speed key is a server without the pair.
+  const noAlt = {
+    settings: async () => ({ speed: SETTINGS_BODY.speed, downloads: SETTINGS_BODY.downloads }),
+  } as unknown as import('../api/client').Api
+  const { unmount } = render(<Header {...headerPropsAlt(noAlt)} />)
+  await flush()
+  expect(screen.queryByRole('button', { name: 'Use alternative limits' })).toBeNull()
+  unmount()
+
+  // A server that answers 404 to settings is the same absence by another route.
+  const rejecting = {
+    settings: async () => {
+      throw new ApiError(404, null, 'the server answered 404')
+    },
+  } as unknown as import('../api/client').Api
+  render(<Header {...headerPropsAlt(rejecting)} />)
+  await flush()
+  expect(screen.queryByRole('button', { name: 'Use alternative limits' })).toBeNull()
+})
+
+it('the_interval_stops_after_unmount', async () => {
+  const { client, settings } = altClient()
+  vi.useFakeTimers()
+  try {
+    const { unmount } = render(<Header {...headerPropsAlt(client)} />)
+    await flush()
+    const reads = settings.mock.calls.length
+    unmount()
+    await act(async () => {
+      vi.advanceTimersByTime(60_000)
+    })
+    await flush()
+    expect(settings.mock.calls.length, 'the interval kept reading after the header unmounted').toBe(reads)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('a_slow_read_does_not_overwrite_a_newer_answer', async () => {
+  const newer = JSON.parse(JSON.stringify(SETTINGS_BODY)) as typeof SETTINGS_BODY
+  newer.alt_speed.active = true
+  let resolveFirst: (body: unknown) => void = () => {}
+  const first = new Promise<unknown>((resolve) => {
+    resolveFirst = resolve
+  })
+  const settings = vi
+    .fn()
+    .mockImplementationOnce(() => first)
+    .mockResolvedValue(newer)
+  const client = { settings, setAltSpeedActive: vi.fn() } as unknown as import('../api/client').Api
+  vi.useFakeTimers()
+  try {
+    render(<Header {...headerPropsAlt(client)} />)
+    await flush()
+    // The mount read is still in flight; the interval read fires and lands.
+    await act(async () => {
+      vi.advanceTimersByTime(60_000)
+    })
+    await flush()
+    const toggle = screen.getByRole('button', { name: 'Use alternative limits' })
+    expect(toggle.getAttribute('aria-pressed'), 'the newer answer was not applied').toBe('true')
+    // The slow first read lands after the newer one: it must not overwrite the newer state.
+    await act(async () => {
+      resolveFirst(JSON.parse(JSON.stringify(SETTINGS_BODY)))
+    })
+    await flush()
+    expect(screen.getByRole('button', { name: 'Use alternative limits' }).getAttribute('aria-pressed')).toBe('true')
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('a_second_click_while_the_first_is_in_flight_sends_one_request', async () => {
+  let release: () => void = () => {}
+  const pending = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const settings = vi.fn(async () => JSON.parse(JSON.stringify(SETTINGS_BODY)))
+  const setAltSpeedActive = vi.fn(async () => {
+    await pending
+    return JSON.parse(JSON.stringify(SETTINGS_BODY))
+  })
+  const client = { settings, setAltSpeedActive } as unknown as import('../api/client').Api
+  render(<Header {...headerPropsAlt(client)} />)
+  await flush()
+  const toggle = screen.getByRole('button', { name: 'Use alternative limits' }) as HTMLButtonElement
+  fireEvent.click(toggle)
+  fireEvent.click(toggle)
+  expect(setAltSpeedActive, 'a second click in flight sent a second request').toHaveBeenCalledTimes(1)
+  expect(toggle.disabled, 'the button was disabled mid-click').toBe(false)
+  expect(toggle.getAttribute('aria-busy'), 'the button was not busy mid-click').toBe('true')
+  await act(async () => {
+    release()
+  })
+  await flush()
+})
+
+it('a_click_whose_request_fails_re_reads_the_settings_and_shows_what_the_server_says', async () => {
+  const body = JSON.parse(JSON.stringify(SETTINGS_BODY))
+  const settings = vi.fn(async () => body)
+  const setAltSpeedActive = vi.fn().mockRejectedValue(new ApiError(400, 'invalid_setting', 'the switch cannot be moved'))
+  const client = { settings, setAltSpeedActive } as unknown as import('../api/client').Api
+  render(<Header {...headerPropsAlt(client)} />)
+  await flush()
+  const toggle = screen.getByRole('button', { name: 'Use alternative limits' })
+  const reads = settings.mock.calls.length
+  fireEvent.click(toggle)
+  await flush()
+  expect(setAltSpeedActive).toHaveBeenCalledTimes(1)
+  expect(settings.mock.calls.length, 'the header did not re-read after a failed click').toBeGreaterThan(reads)
+  expect(toggle.getAttribute('aria-pressed'), 'the switch moved despite the refusal').toBe('false')
+  expect(screen.queryByText('Alternative limits on')).toBeNull()
+})
+
+it('a_failed_read_keeps_the_last_shown_state', async () => {
+  const body = JSON.parse(JSON.stringify(SETTINGS_BODY))
+  const settings = vi.fn(async () => body)
+  const client = { settings, setAltSpeedActive: vi.fn() } as unknown as import('../api/client').Api
+  vi.useFakeTimers()
+  try {
+    render(<Header {...headerPropsAlt(client)} />)
+    await flush()
+    const toggle = screen.getByRole('button', { name: 'Use alternative limits' })
+    expect(toggle.getAttribute('aria-pressed')).toBe('false')
+    // The re-read moves the switch on.
+    settings.mockResolvedValueOnce(
+      JSON.parse(JSON.stringify({ ...SETTINGS_BODY, alt_speed: { ...SETTINGS_BODY.alt_speed, active: true } })),
+    )
+    await act(async () => {
+      vi.advanceTimersByTime(60_000)
+    })
+    await flush()
+    expect(screen.getByRole('button', { name: 'Use alternative limits' }).getAttribute('aria-pressed')).toBe('true')
+    // A read that fails keeps the last shown state.
+    settings.mockRejectedValueOnce(new ApiError(500, null, 'the server is not answering'))
+    await act(async () => {
+      vi.advanceTimersByTime(60_000)
+    })
+    await flush()
+    expect(screen.getByRole('button', { name: 'Use alternative limits' }).getAttribute('aria-pressed')).toBe('true')
+  } finally {
+    vi.useRealTimers()
+  }
 })

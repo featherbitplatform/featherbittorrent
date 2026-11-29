@@ -58,6 +58,31 @@ export interface DirectoryListing {
   dirs: string[]
 }
 
+/**
+ * The schedule of the alternative speed limits, as `GET /api/v1/settings` answers it under
+ * `alt_speed.schedule` (this product's own route, not in the OpenAPI document). `from` and `to` are
+ * `HH:MM` in the local time of the machine the engine runs on, and `days` is a lower-case
+ * three-letter name per day.
+ */
+export interface AltSpeedSchedule {
+  enabled: boolean
+  from: string
+  to: string
+  days: string[]
+}
+
+/**
+ * The alternative speed limits, as `GET /api/v1/settings` answers them under `alt_speed`. The two
+ * rates are in KiB/s and 0 means unlimited (not `null`, unlike `speed`). The switch is a fact about
+ * the moment the answer was read: a save of the rates leaves it where the file has it.
+ */
+export interface AltSpeedSettings {
+  download_kib: number
+  upload_kib: number
+  active: boolean
+  schedule: AltSpeedSchedule
+}
+
 /** One paired device, as `GET /api/v1/auth/devices` lists it (this product's own route, not in the OpenAPI document). */
 export interface DeviceRow {
   name: string
@@ -148,6 +173,8 @@ export interface ProductSettings {
   speed: SpeedSettings
   downloads: DownloadsSettings
   proxy?: ProxySettings
+  /** The alternative pair and its window. A server older than this feature has no `alt_speed`. */
+  alt_speed?: AltSpeedSettings
 }
 
 /** The kind of track a file carries, as the media probe says it. */
@@ -286,6 +313,8 @@ export interface Api {
   settings(): Promise<ProductSettings>
   proxyState(): Promise<ProxyHealth>
   saveSpeed(speed: SpeedSettings): Promise<ProductSettings>
+  saveAltSpeed(altSpeed: AltSpeedSettings): Promise<ProductSettings>
+  setAltSpeedActive(active: boolean): Promise<ProductSettings>
   saveProxy(change: ProxyChange): Promise<ProductSettings>
   saveDownloads(downloads: DownloadsInput, options?: { onComplete?: OnCompleteChange }): Promise<ProductSettings>
   devices(): Promise<DeviceRow[]>
@@ -494,6 +523,32 @@ export function createClient(
           active_seeds: speed.active_seeds,
           active_total: speed.active_total,
         }),
+        'application/json',
+      ),
+    // The whole section, picked field by field, so nothing but the form's own fields goes out.
+    saveAltSpeed: (altSpeed) =>
+      json(
+        `${SETTINGS}/alt-speed`,
+        'PUT',
+        JSON.stringify({
+          download_kib: altSpeed.download_kib,
+          upload_kib: altSpeed.upload_kib,
+          active: altSpeed.active,
+          schedule: {
+            enabled: altSpeed.schedule.enabled,
+            from: altSpeed.schedule.from,
+            to: altSpeed.schedule.to,
+            days: altSpeed.schedule.days,
+          },
+        }),
+        'application/json',
+      ),
+    // The switch, and nothing else: the one route a hand on the switch uses.
+    setAltSpeedActive: (active) =>
+      json(
+        `${SETTINGS}/alt-speed/active`,
+        'PUT',
+        JSON.stringify({ active }),
         'application/json',
       ),
     // Picked field by field, so nothing but the form's own fields goes out.

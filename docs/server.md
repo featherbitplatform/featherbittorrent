@@ -78,6 +78,14 @@ keep the annotations somewhere else.
 | `downloads.start_paused` | `false` | Whether a new torrent starts paused: nothing arrives until you start it. |
 | `downloads.watch_dir` | none | A folder whose `.torrent` files are added as they appear. A relative value means below the library directory. It must be a different folder from `download_dir` and from `downloads.unfinished_dir`. |
 | `downloads.on_complete` | none | A program to start when a torrent finishes, named by its whole path: a relative value or a bare name is not started, refused with a warning line, because which file either one means depends on where the server was started. It is handed the torrent's name and its folder as two separate arguments, and the app does not wait for it. |
+| `alt_speed` | the whole section left out | The alternative speed limits: a second pair of rates, and the window that turns the switch on and off on its own. The whole section is left out of the file while it is the default (two unlimited rates, the switch off, and the default window), so a config from before this feature exists keeps its shape. |
+| `alt_speed.download_kib` | `0` | Alternative download rate in KiB/s; 0 is unlimited. |
+| `alt_speed.upload_kib` | `0` | Alternative upload rate in KiB/s; 0 is unlimited. |
+| `alt_speed.active` | `false` | Whether the alternative pair is in force right now; `limits:` is what the engine runs under while it is `false`. |
+| `alt_speed.schedule.enabled` | `false` | Whether the weekly window below moves the switch on and off on its own. Off is the same as never having a schedule. |
+| `alt_speed.schedule.from` | `08:00` | The first minute of the window, `HH:MM`. |
+| `alt_speed.schedule.to` | `20:00` | The minute the window stops at, `HH:MM`: the window includes `from` and stops before `to`. A window that ends before it starts belongs to the day it starts on; equal times cover the whole listed day. |
+| `alt_speed.schedule.days` | all seven days | The days the window applies on, named lower case and three letters: `["mon","tue","wed","thu","fri","sat","sun"]`. At least one is required: a schedule that names no days can never open. |
 | `proxy.type` | none | `http` or `socks5` to send every connection through a proxy, `none` (or no `proxy:` section) for none. While a proxy is set nothing connects directly: incoming connections, port forwarding and local peer discovery are off, and with an HTTP proxy the DHT, uTP and UDP trackers too. A `proxy:` section the app cannot use stops the run with one line saying what to fix, rather than starting without the proxy. Going back to a 0.4.x version removes the proxy: those versions ignore the key and connect directly. |
 | `proxy.host`, `proxy.port` | none | The proxy's host name or address and its port. |
 | `proxy.username`, `proxy.password` | none | The login, when the proxy wants one; a SOCKS5 login names both. The password is kept here in clear text, like the rest of this file's secrets, and the settings API never sends it back. |
@@ -90,6 +98,8 @@ keep the annotations somewhere else.
 | `server.web_ui` | on | Whether `serve` also serves the browser UI. Only `false` turns it off; a value the file does not name is on, and `FBTT_WEB_UI` in the environment replaces the file's answer when it holds a word the switch understands (`0`, `false`, `off`, `no`, or the on words `1`, `true`, `on`, `yes`). This key decides nothing in a headless build, which has no UI to serve: it accepts the key, ignores it, and logs one line when it is set. Which build you have is what `featherbittorrent --version` says. See [docs/web-ui.md](web-ui.md). |
 | `server.cookie_secure` | `auto` | When the browser session cookie carries the `Secure` flag. `auto` adds it when the request arrived over https (which behind a proxy means when the proxy sends `X-Forwarded-Proto: https`); `always` adds it whatever the request says. A proxy that terminates TLS but does not send `X-Forwarded-Proto` needs `always`. See [docs/web-ui.md](web-ui.md). |
 | `server.cors_origins` | empty | Origins of clients served from somewhere else that may call this API, answered by its CORS layer. This is for the featherbittorrent desktop app connecting to this server: list `tauri://localhost` (macOS and Linux) and `http://tauri.localhost` (Windows). Write each entry as a whole origin, scheme included. Listing an origin grants nothing by itself: a client from it still signs in with a password or a device key like any other, and the web UI's cookie session keeps its own origin rule. Empty means no cross-origin caller at all. |
+
+The schedule's times are the local time of the machine the engine runs on, not UTC and not the browser's time zone.
 
 ### What the `downloads:` keys do
 
