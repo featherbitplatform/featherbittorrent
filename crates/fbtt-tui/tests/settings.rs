@@ -243,7 +243,7 @@ fn switching_section_with_unsaved_changes_asks_and_save_goes_out() {
         )))]
     ));
     // The save is answered well: the section is saved and the one asked for opens.
-    model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
     assert!(
         Screen::new(&model, &snap, 100, 30)
             .text()
@@ -302,7 +302,7 @@ fn local_program_is_editable_and_sent() {
         panic!("not a downloads save: {actions:?}");
     };
     assert_eq!(change.on_complete, None);
-    model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
 
     // Typing a new program names it.
     let program = dir("tools").join("other");
@@ -390,7 +390,7 @@ fn a_refused_save_stays_on_screen_with_the_line() {
     let mut model = open_speed(&snap);
     replace_field(&mut model, &snap, "64");
     model.handle_key(ctrl_s(), &snap);
-    model.push_notice(
+    let _ = model.push_notice(
         Notice::Error("Choose a folder inside the server's allowed folders.".to_string()),
         Instant::now(),
     );
@@ -456,7 +456,7 @@ fn unsupported_set_limits_failure_is_shown_and_form_stays_dirty() {
     let mut model = open_speed(&snap);
     replace_field(&mut model, &snap, "64");
     model.handle_key(ctrl_s(), &snap);
-    model.push_notice(
+    let _ = model.push_notice(
         Notice::Error("the engine refused".to_string()),
         Instant::now(),
     );
@@ -489,7 +489,7 @@ fn typing_during_a_save_keeps_the_form_dirty() {
     replace_field(&mut model, &snap, "64");
     model.handle_key(ctrl_s(), &snap);
     replace_field(&mut model, &snap, "65");
-    model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
     assert!(
         is_dirty(&mut model, &snap),
         "an edit made during the save was marked saved"
@@ -502,12 +502,12 @@ fn an_unrelated_notice_does_not_answer_the_save() {
     let mut model = open_speed(&snap);
     replace_field(&mut model, &snap, "64");
     model.handle_key(ctrl_s(), &snap);
-    model.push_notice(Notice::Info("Torrent added".to_string()), Instant::now());
+    let _ = model.push_notice(Notice::Info("Torrent added".to_string()), Instant::now());
     assert!(
         is_dirty(&mut model, &snap),
         "another line answered the save"
     );
-    model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
     assert!(!is_dirty(&mut model, &snap));
 }
 
@@ -527,7 +527,7 @@ fn ctrl_s_while_saving_sends_once() {
             .contains("saving")
     );
     // A refusal frees the Save row again.
-    model.push_notice(Notice::Error("no".to_string()), Instant::now());
+    let _ = model.push_notice(Notice::Error("no".to_string()), Instant::now());
     assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
 }
 
@@ -540,7 +540,7 @@ fn refused_load_is_shown() {
             .text()
             .contains("Loading settings.")
     );
-    model.push_notice(
+    let _ = model.push_notice(
         Notice::Error("cannot read the settings".to_string()),
         Instant::now(),
     );
@@ -639,13 +639,13 @@ fn a_late_answer_to_a_discarded_save_is_ignored() {
     replace_field(&mut model, &snap, "66");
     assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
     // The first save's answer arrives now: it is not the second's.
-    model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
     assert!(
         is_dirty(&mut model, &snap),
         "a late answer completed a newer save"
     );
     // The second's own answer does.
-    model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
     assert!(!is_dirty(&mut model, &snap));
 }
 
@@ -689,7 +689,7 @@ fn s_while_a_save_is_out_waits_and_then_leaves() {
         "a second save went out"
     );
     assert!(model.settings.is_some());
-    model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
     assert!(model.settings.is_none(), "the leave was forgotten");
 
     // A refusal keeps the screen and shows the line.
@@ -698,7 +698,7 @@ fn s_while_a_save_is_out_waits_and_then_leaves() {
     model.handle_key(ctrl_s(), &snap);
     press(&mut model, &snap, KeyCode::Esc);
     model.handle_key(letter('s'), &snap);
-    model.push_notice(Notice::Error("refused".to_string()), Instant::now());
+    let _ = model.push_notice(Notice::Error("refused".to_string()), Instant::now());
     assert!(model.settings.is_some());
     assert!(
         Screen::new(&model, &snap, 120, 30)
@@ -737,7 +737,7 @@ fn a_timed_out_save_then_a_retry_is_confirmed() {
         "the retry did not go out"
     );
     // The retry is answered: that answer is the retry's, not a leftover of the timed-out send.
-    model.push_notice(
+    let _ = model.push_notice(
         Notice::Info("Saved.".to_string()),
         start + std::time::Duration::from_secs(12),
     );
@@ -760,7 +760,7 @@ fn a_discarded_save_answer_after_its_deadline_is_not_swallowed() {
     press(&mut model, &snap, KeyCode::Tab);
     replace_field(&mut model, &snap, "66");
     assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
-    model.push_notice(
+    let _ = model.push_notice(
         Notice::Info("Saved.".to_string()),
         start + std::time::Duration::from_secs(12),
     );
@@ -1023,7 +1023,7 @@ fn a_refused_proxy_save_is_shown_with_the_fields_kept() {
     down(&mut model, &snap, 3);
     replace_field(&mut model, &snap, "bob");
     model.handle_key(ctrl_s(), &snap);
-    model.push_notice(
+    let _ = model.push_notice(
         Notice::Error("The keychain did not save the   proxy password.\u{7}".to_string()),
         Instant::now(),
     );
@@ -1210,11 +1210,21 @@ fn speed_refused_alt_speed_is_not_sent() {
         actions.is_empty(),
         "the alternative change went out after a refused speed save: {actions:?}"
     );
-    let text = Screen::new(&model, &snap, 120, 30).text();
+    let screen = Screen::new(&model, &snap, 120, 30);
+    let text = screen.text();
     assert!(text.contains("the engine refused"), "{text}");
+    // The typed values are on their own lines, not merely somewhere on the screen.
+    let (_, speed_row) = screen.find("Download limit KiB/s").expect("the field");
     assert!(
-        text.contains("64") && text.contains("200"),
-        "the typed values were lost:\n{text}"
+        screen.lines()[speed_row].contains("64"),
+        "the normal value was lost:\n{text}"
+    );
+    let (_, alt_row) = screen
+        .find("Alternative download limit KiB/s")
+        .expect("the field");
+    assert!(
+        screen.lines()[alt_row].contains("200"),
+        "the alternative value was lost:\n{text}"
     );
 }
 
@@ -1259,5 +1269,244 @@ fn alternative_rows_are_hidden_when_the_state_is_unknown() {
             )))]
         ),
         "{actions:?}"
+    );
+}
+
+// The review fixes: scrolling, the switch, the cursor, the refusal paths and the unsupported server.
+
+#[test]
+fn the_speed_section_scrolls_the_cursor_row_into_view() {
+    let snap = alt_snapshot();
+    let mut model = open_speed(&snap);
+    // Move the cursor to Save: it is below the fold at 80x24.
+    for _ in 0..20 {
+        press(&mut model, &snap, KeyCode::Down);
+    }
+    let text = Screen::new(&model, &snap, 80, 24).text();
+    assert!(text.contains(" Save "), "Save is not drawn:\n{text}");
+    // Move back to the first row: the top is drawn again.
+    for _ in 0..20 {
+        press(&mut model, &snap, KeyCode::Up);
+    }
+    let text = Screen::new(&model, &snap, 80, 24).text();
+    assert!(
+        text.contains("Download limit KiB/s"),
+        "the first row is not drawn:\n{text}"
+    );
+}
+
+#[test]
+fn the_active_switch_follows_the_snapshot_when_the_form_is_dirty() {
+    let snap = alt_snapshot();
+    let mut model = open_speed(&snap);
+    down(&mut model, &snap, 5);
+    replace_field(&mut model, &snap, "200");
+    // Another hand on the switch - the schedule, a server - moves it while the form is dirty.
+    let mut newer = snap.clone();
+    if let SettingsState::Loaded(view) = &mut newer.settings {
+        view.alt_speed.active = false;
+    }
+    newer.alt_speed = Some(false);
+    model.sync_selection(&newer);
+    let actions = model.handle_key(ctrl_s(), &newer);
+    let [
+        Action::Command(Command::Settings(SettingsCommand::Save(SettingsChange::AltSpeed(config)))),
+    ] = actions.as_slice()
+    else {
+        panic!("expected one alt-speed save, got {actions:?}");
+    };
+    assert!(
+        !config.active,
+        "the saved section carried the switch the form was filled with: {config:?}"
+    );
+}
+
+#[test]
+fn the_cursor_follows_the_rows_when_the_alternative_half_hides() {
+    let snap = alt_snapshot();
+    let mut model = open_speed(&snap);
+    // Move the cursor onto an alternative row (Monday, row 10).
+    for _ in 0..10 {
+        press(&mut model, &snap, KeyCode::Down);
+    }
+    // The switch goes unknown in a new snapshot: the rows hide.
+    let mut hidden = snap.clone();
+    hidden.alt_speed = None;
+    press(&mut model, &hidden, KeyCode::Up);
+    // One Up from there lands on the last normal field.
+    let screen = Screen::new(&model, &hidden, 100, 30);
+    let (_, row) = screen.find("Active total").expect("the field");
+    assert!(
+        screen.lines()[row].contains("> "),
+        "the cursor is not on the last normal field:\n{}",
+        screen.text()
+    );
+}
+
+#[test]
+fn an_alt_speed_refusal_after_a_speed_success_is_shown_and_a_retry_sends_only_alt_speed() {
+    let snap = alt_snapshot();
+    let mut model = open_speed(&snap);
+    replace_field(&mut model, &snap, "64");
+    down(&mut model, &snap, 5);
+    replace_field(&mut model, &snap, "200");
+    model.handle_key(ctrl_s(), &snap);
+    // The speed save is answered well: the alternative change goes out.
+    let actions = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    // The alternative save is refused: the refusal shows and the normal half stays clean.
+    let actions = model.push_notice(
+        Notice::Error("the schedule is not what the file can take".to_string()),
+        Instant::now(),
+    );
+    assert!(actions.is_empty(), "{actions:?}");
+    let text = Screen::new(&model, &snap, 120, 30).text();
+    assert!(
+        text.contains("the schedule is not what the file can take"),
+        "{text}"
+    );
+    // A retry sends only the alternative change.
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [Action::Command(Command::Settings(SettingsCommand::Save(
+                SettingsChange::AltSpeed(_)
+            )))]
+        ),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn leaving_with_both_halves_dirty_closes_after_the_second_answer() {
+    let snap = alt_snapshot();
+    let mut model = open_speed(&snap);
+    replace_field(&mut model, &snap, "64");
+    down(&mut model, &snap, 5);
+    replace_field(&mut model, &snap, "200");
+    press(&mut model, &snap, KeyCode::Esc);
+    assert!(model.settings.is_some(), "Esc left without asking");
+    let actions = model.handle_key(letter('s'), &snap);
+    assert_eq!(actions.len(), 1, "the normal change went out: {actions:?}");
+    // The first answer sends the alternative change and leaves the screen up.
+    let actions = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    assert!(
+        model.settings.is_some(),
+        "the screen closed after the first answer"
+    );
+    // The second answer leaves the screen, once.
+    let actions = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    assert!(actions.is_empty(), "{actions:?}");
+    assert!(model.settings.is_none(), "the screen did not leave");
+}
+
+#[test]
+fn a_section_switch_with_both_halves_dirty_waits_for_the_second_answer() {
+    let snap = alt_snapshot();
+    let mut model = open_speed(&snap);
+    replace_field(&mut model, &snap, "64");
+    down(&mut model, &snap, 5);
+    replace_field(&mut model, &snap, "200");
+    press(&mut model, &snap, KeyCode::Tab);
+    press(&mut model, &snap, KeyCode::Up);
+    // The prompt asks; `s` saves the section.
+    let actions = model.handle_key(letter('s'), &snap);
+    assert_eq!(actions.len(), 1, "the normal change went out: {actions:?}");
+    let actions = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    assert!(
+        model.settings.is_some(),
+        "the section switched after the first answer"
+    );
+    let text = Screen::new(&model, &snap, 120, 30).text();
+    assert!(text.contains("Alternative limits"), "{text}");
+    // The second answer switches the section.
+    let actions = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    assert!(actions.is_empty(), "{actions:?}");
+    let text = Screen::new(&model, &snap, 120, 30).text();
+    assert!(text.contains("Default folder"), "{text}");
+}
+
+#[test]
+fn both_halves_dirty_with_a_bad_time_sends_nothing() {
+    let snap = alt_snapshot();
+    let mut model = open_speed(&snap);
+    replace_field(&mut model, &snap, "64");
+    down(&mut model, &snap, 8);
+    replace_field(&mut model, &snap, "8:00");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(actions.is_empty(), "something went out: {actions:?}");
+    let text = Screen::new(&model, &snap, 120, 30).text();
+    assert!(
+        text.contains("Write the time as HH:MM, from 00:00 to 23:59."),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_non_numeric_alternative_rate_marks_the_field_and_moves_the_cursor_to_it() {
+    let snap = alt_snapshot();
+    let mut model = open_speed(&snap);
+    down(&mut model, &snap, 5);
+    replace_field(&mut model, &snap, "abc");
+    // Leave the field before saving: the save has to find the bad rate again.
+    down(&mut model, &snap, 4);
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(actions.is_empty(), "something went out: {actions:?}");
+    let screen = Screen::new(&model, &snap, 120, 30);
+    let (_, row) = screen
+        .find("Alternative download limit KiB/s")
+        .expect("the field");
+    assert!(
+        screen.lines()[row].contains("> "),
+        "the cursor is not on the refused field:\n{}",
+        screen.text()
+    );
+    let (x, y) = screen.find("abc").expect("the field was not drawn");
+    assert_eq!(
+        screen.fg(x, y),
+        ratatui::style::Color::Rgb(0xed, 0x4a, 0x49),
+        "the field is not marked:\n{}",
+        screen.text()
+    );
+}
+
+#[test]
+fn an_unsupported_server_hides_the_alternative_rows_even_with_the_switch_known() {
+    let mut snap = unsupported();
+    snap.alt_speed = Some(false);
+    let mut model = open_speed(&snap);
+    let text = Screen::new(&model, &snap, 120, 30).text();
+    assert!(!text.contains("Alternative limits"), "{text}");
+    assert!(!text.contains("Schedule"), "{text}");
+    // The normal half saves as it always did: nothing alternative goes out.
+    replace_field(&mut model, &snap, "64");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(
+        matches!(actions.as_slice(), [Action::Command(Command::SetLimits(_))]),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn the_alternative_rows_align_with_the_normal_rows() {
+    let snap = alt_snapshot();
+    let model = open_speed(&snap);
+    let screen = Screen::new(&model, &snap, 80, 24);
+    let (_, y_normal) = screen
+        .find("Download limit KiB/s")
+        .expect("the normal field");
+    let normal_line = screen.lines()[y_normal].clone();
+    let x_normal = normal_line.find('0').expect("the normal field's value");
+    let (_, y_alt) = screen
+        .find("Alternative download limit KiB/s")
+        .expect("the alternative field");
+    let alt_line = screen.lines()[y_alt].clone();
+    let x_alt = alt_line.find("100").expect("the alternative field's value");
+    assert_eq!(
+        x_normal, x_alt,
+        "the fields are out of line:\n{normal_line}\n{alt_line}"
     );
 }

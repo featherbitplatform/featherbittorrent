@@ -226,6 +226,7 @@ impl Model {
     /// The settings screen answers a save with one command of its own when the normal change is
     /// answered well and the alternative half is still unsaved: the actions come back here so the
     /// runtime can send them, and the screen stays up until both halves are saved.
+    #[must_use = "the actions come back so the runtime can send what the settings screen owes"]
     pub fn push_notice(&mut self, notice: Notice, now: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
         // The settings screen is waiting on the answer to a save when one is out: a good answer

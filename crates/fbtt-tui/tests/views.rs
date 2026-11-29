@@ -1667,3 +1667,39 @@ fn the_toggle_key_is_inert_when_the_state_is_unknown() {
         "the key sent a command with no switch to switch"
     );
 }
+
+#[test]
+fn the_toggle_key_is_inert_in_the_filter_and_in_the_settings_screen() {
+    let mut snap = library();
+    snap.alt_speed = Some(false);
+    let mut model = model_of(&snap);
+    model.handle_key(letter('/'), &snap);
+    let actions = model.handle_key(letter('A'), &snap);
+    assert!(actions.is_empty(), "the filter owned the key: {actions:?}");
+
+    let mut model = model_of(&snap);
+    model.handle_key(letter('S'), &snap);
+    let actions = model.handle_key(letter('A'), &snap);
+    assert!(
+        actions.is_empty(),
+        "the settings screen owned the key: {actions:?}"
+    );
+}
+
+#[test]
+fn the_proxy_headline_is_drawn_before_the_alternative_text() {
+    // A narrow terminal: the proxy error must survive the clipping, with the alternative
+    // text after it.
+    let mut snap = library();
+    snap.alt_speed = Some(true);
+    snap.proxy = fbtt_core::proxy::ProxyHealth::Unreachable {
+        reason: "Connection refused".to_string(),
+    };
+    let model = model_of(&snap);
+    let screen = Screen::new(&model, &snap, 62, 30);
+    let text = screen.text();
+    assert!(
+        text.contains("Can't reach the proxy: Connection refused"),
+        "the headline was clipped:\n{text:?}"
+    );
+}

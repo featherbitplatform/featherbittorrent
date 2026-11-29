@@ -46,16 +46,6 @@ fn title_span() -> Span<'static> {
 /// while the client keeps trying. A person who cannot tell those apart reads a frozen figure as a slow one.
 fn connection_line(snap: &Snapshot) -> Line<'static> {
     let mut line = link_line(snap);
-    // The alternative limits, when they are in force, are said beside the connection: the
-    // header is where the engine's state is read, and a pair the limits are under is worth
-    // saying before anything else. The state comes from the snapshot and never from a guess.
-    if snap.alt_speed == Some(true) {
-        line.spans.push(Span::raw("  "));
-        line.spans.push(Span::styled(
-            "Alternative limits on",
-            Style::new().fg(theme::VIOLET_400),
-        ));
-    }
     // A proxy that cannot be reached is said here, in the error colour, whatever the link to the
     // server is doing: nothing is moving through it, which is worth more than the name of the server.
     // The reason came from the engine or a server, so it is drawn through `safe`.
@@ -67,6 +57,16 @@ fn connection_line(snap: &Snapshot) -> Line<'static> {
         ));
         line.spans
             .push(Span::styled("  S: Proxy", Style::new().fg(theme::INK_400)));
+    }
+    // The alternative limits, when they are in force, are said after the proxy: the header is
+    // where the engine's state is read, and a narrow terminal keeps the error the person has to
+    // act on. The state comes from the snapshot and never from a guess.
+    if snap.alt_speed == Some(true) {
+        line.spans.push(Span::raw("  "));
+        line.spans.push(Span::styled(
+            "Alternative limits on",
+            Style::new().fg(theme::VIOLET_400),
+        ));
     }
     line
 }

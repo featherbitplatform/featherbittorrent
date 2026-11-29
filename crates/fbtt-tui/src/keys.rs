@@ -233,7 +233,9 @@ fn stream_press(model: &mut Model, rows: &[&TorrentRow], snap: &Snapshot) -> Vec
         let Some(file) = file else {
             // Without a file list there is nothing to name; the state says why.
             if is_metadata {
-                model.push_notice(
+                // No screen is open here: the main screen owns the keyboard, so no command
+                // can be owed.
+                let _ = model.push_notice(
                     Notice::Error("the torrent has no metadata yet".to_string()),
                     Instant::now(),
                 );
@@ -250,7 +252,8 @@ fn stream_press(model: &mut Model, rows: &[&TorrentRow], snap: &Snapshot) -> Vec
         None => return Vec::new(),
     };
     if matches!(row.state, RowState::Metadata) {
-        model.push_notice(
+        // No screen is open here: the main screen owns the keyboard, so no command can be owed.
+        let _ = model.push_notice(
             Notice::Error("the torrent has no metadata yet".to_string()),
             Instant::now(),
         );

@@ -424,8 +424,9 @@ impl SpeedForm {
 
     /// The alternative section as a change, or the row it was refused on and the line to answer it
     /// with: the rates and the window are checked here, and the day list through the core's own
-    /// check, so the line a person reads is the same one the backend would answer with.
-    fn alt_config(&self) -> Result<AltSpeedConfig, (Option<SpeedRow>, Option<&'static str>)> {
+    /// check, so the line a person reads is the same one the backend would answer with. A refused
+    /// field is marked and the cursor is moved to it, the same way the five normal fields are.
+    fn alt_config(&mut self) -> Result<AltSpeedConfig, (Option<SpeedRow>, Option<&'static str>)> {
         let download = number(&self.alt_download.text);
         let upload = number(&self.alt_upload.text);
         if download.is_none() || upload.is_none() {
@@ -434,16 +435,18 @@ impl SpeedForm {
             } else {
                 SpeedRow::AltUpload
             };
+            self.mark(row);
             return Err((Some(row), None));
         }
-        let from = parse_clock_time(&self.from.text);
-        let to = parse_clock_time(&self.to.text);
+        let from = ClockTime::parse(&self.from.text);
+        let to = ClockTime::parse(&self.to.text);
         if from.is_none() || to.is_none() {
             let row = if from.is_none() {
                 SpeedRow::From
             } else {
                 SpeedRow::To
             };
+            self.mark(row);
             return Err((Some(row), Some(SettingsProblem::BadClockTime.message())));
         }
         let config = AltSpeedConfig {
@@ -457,8 +460,15 @@ impl SpeedForm {
                 days: days_from_bools(&self.days),
             },
         };
+        // The day list has no field to mark: the line says why and the cursor stays where it is.
         validate_alt_speed(&config).map_err(|problem| (None, Some(problem.message())))?;
         Ok(config)
+    }
+
+    /// Marks the row and moves the cursor to it, the way the five normal fields are marked.
+    fn mark(&mut self, row: SpeedRow) {
+        self.invalid = Some(row);
+        self.row = self.rows().iter().position(|r| *r == row).unwrap_or(0);
     }
 }
 
@@ -466,22 +476,6 @@ impl SpeedForm {
 /// way the core prints them.
 fn clock_time_text(time: ClockTime) -> String {
     format!("{:02}:{:02}", time.hour, time.minute)
-}
-
-/// Parses a `From` or `To` field the way the core parses `HH:MM`: two digits, a colon and two
-/// digits, an hour at most 23 and a minute at most 59. The core's own parser is private, so the
-/// field is parsed here in the same shape, and the range rule is the core's check.
-fn parse_clock_time(text: &str) -> Option<ClockTime> {
-    let (hour, minute) = text.split_once(':')?;
-    if hour.len() != 2 || minute.len() != 2 {
-        return None;
-    }
-    let hour: u8 = hour.parse().ok()?;
-    let minute: u8 = minute.parse().ok()?;
-    if hour > 23 || minute > 59 {
-        return None;
-    }
-    Some(ClockTime { hour, minute })
 }
 
 /// The days of a schedule as seven switches, Monday first.
@@ -956,9 +950,19 @@ impl SettingsScreen {
     /// Takes in a new snapshot: refreshes the settings, and fills Speed from the running limits when
     /// the server has no settings routes to read them from.
     pub(crate) fn sync(&mut self, snap: &Snapshot) {
-        // The alternative rows show only while the snapshot knows the switch; a snapshot that
-        // says nothing about it hides them, and Speed saves as it always did.
-        self.speed.alt_visible = snap.alt_speed.is_some();
+        // The alternative rows show only while the server has settings routes and the snapshot
+        // knows the switch; either way, Speed saves as it always did.
+        let unsupported = matches!(snap.settings, SettingsState::Unsupported);
+        let was_visible = self.speed.alt_visible;
+        self.speed.alt_visible = !unsupported && snap.alt_speed.is_some();
+        // A snapshot that hides the alternative rows leaves the cursor past the end of the rows
+        // that remain: pull it back, or Up moves nothing for several presses.
+        if was_visible != self.speed.alt_visible {
+            let last = self.speed.rows().len() - 1;
+            if self.speed.row > last {
+                self.speed.row = last;
+            }
+        }
         self.refresh(&snap.settings);
         self.health = snap.proxy.clone();
         if self.unsupported {
@@ -1040,6 +1044,11 @@ impl SettingsScreen {
                 alt_visible,
                 ..fresh
             };
+        }
+        // The switch is not a row: it is never typed, and the form carries the switch the
+        // snapshot says, not the one it was filled with.
+        if let Some(alt) = alt {
+            self.speed.active = alt.active;
         }
         self.speed_loaded = true;
         self.load_error = None;
@@ -1411,8 +1420,7 @@ impl SettingsScreen {
                 let alt = if self.speed.alt_dirty() {
                     match self.speed.alt_config() {
                         Ok(config) => Some((config, self.speed.alt_values())),
-                        Err((row, message)) => {
-                            self.speed.invalid = row;
+                        Err((_, message)) => {
                             if let Some(line) = message {
                                 self.error = Some(line.to_string());
                             }
@@ -1531,10 +1539,9 @@ impl SettingsScreen {
                     });
                     return NoticeAnswer::send(command);
                 }
-                Err((row, message)) => {
+                Err((_, message)) => {
                     // The field was edited while the save was out and is refused now: the
                     // alternative half stays as typed, and the line says why.
-                    self.speed.invalid = row;
                     if let Some(line) = message {
                         self.error = Some(line.to_string());
                     }

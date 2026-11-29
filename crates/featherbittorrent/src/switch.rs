@@ -71,13 +71,18 @@ const BUSY: &str = "Busy, try again";
 /// Sends what a notice gave the screen. The settings screen owes the backend one command of its
 /// own when the normal change is answered well and the alternative half is still unsaved; a full
 /// queue drops it and says so.
-fn send_actions(model: &mut Model, actions: Vec<Action>, commands: &fbtt_core::Commands) {
+pub(crate) fn send_actions(
+    model: &mut Model,
+    actions: Vec<Action>,
+    commands: &fbtt_core::Commands,
+) {
     for action in actions {
         if let Action::Command(command) = action
             && !commands.send(command)
             && !model.quit_requested()
         {
-            model.push_notice(Notice::Error(BUSY.to_string()), Instant::now());
+            // The BUSY line cannot owe a command: the screen consumes it as the save's answer.
+            let _ = model.push_notice(Notice::Error(BUSY.to_string()), Instant::now());
         }
     }
 }
@@ -592,12 +597,16 @@ pub async fn run_session<'a>(
                         backend = next;
                         login = next_login.map(|login| *login);
                         for notice in notices {
-                            screen.model.push_notice(notice, Instant::now());
+                            // The connect dialog owns the keyboard here: no screen is open, so
+                            // no command can be owed.
+                            let _ = screen.model.push_notice(notice, Instant::now());
                         }
                     }
                     Switched::Kept(current, notice) => {
                         backend = current;
-                        screen.model.push_notice(notice, Instant::now());
+                        // The connect dialog owns the keyboard here: no screen is open, so no
+                        // command can be owed.
+                        let _ = screen.model.push_notice(notice, Instant::now());
                     }
                 }
             }
@@ -694,7 +703,9 @@ async fn run_loop(
                             // this was the quit itself, which the `Saving...` screen answers.
                             Action::Command(command) => {
                                 if !parts.commands.send(command) && !model.quit_requested() {
-                                    model.push_notice(Notice::Error(BUSY.to_string()), Instant::now());
+                                    // The BUSY line cannot owe a command: the screen consumes
+                                    // it as the save's answer.
+                                    let _ = model.push_notice(Notice::Error(BUSY.to_string()), Instant::now());
                                 }
                             }
                             // Quitting is not a command to this backend: the `Saving...` screen
@@ -819,7 +830,8 @@ async fn run_loop(
                         // the address already in it, because this run chose that address and the person did
                         // not type it. Where a dialog is already up, that dialog keeps the keyboard: what a
                         // person is half-way through typing outranks our question about it.
-                        model.push_notice(Notice::Error(SAVED_PASSWORD_REFUSED.to_string()), Instant::now());
+                        let actions = model.push_notice(Notice::Error(SAVED_PASSWORD_REFUSED.to_string()), Instant::now());
+                        send_actions(model, actions, &parts.commands);
                         if model.modal.is_none() {
                             model.modal = Some(Modal::connect(Some(&target)));
                         }

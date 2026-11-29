@@ -363,7 +363,7 @@ fn unrelated_error_does_not_enter_add_dialog() {
     // read as itself, on the footer, not as a refusal of what is being typed.
     let mut model = model_of(&snap);
     model.handle_key(letter('a'), &snap);
-    model.push_notice(Notice::Error(elsewhere.to_string()), at);
+    let _ = model.push_notice(Notice::Error(elsewhere.to_string()), at);
     assert_eq!(
         add_form(&model).error,
         None,
@@ -373,7 +373,7 @@ fn unrelated_error_does_not_enter_add_dialog() {
 
     // Once a dialog has had its own answer, the next error is somebody else's news too.
     let (mut model, _) = submit(&snap, MAGNET_LINK);
-    model.push_notice(
+    let _ = model.push_notice(
         Notice::Error("torrent already in this library".to_string()),
         at,
     );
@@ -382,7 +382,7 @@ fn unrelated_error_does_not_enter_add_dialog() {
         Some("torrent already in this library"),
         "the answer to this dialog did not reach it"
     );
-    model.push_notice(
+    let _ = model.push_notice(
         Notice::Error(elsewhere.to_string()),
         at + Duration::from_secs(1),
     );
@@ -406,7 +406,7 @@ fn duplicate_error_shows_in_dialog() {
         "the dialog came down before its answer"
     );
 
-    model.push_notice(
+    let _ = model.push_notice(
         Notice::Error("torrent already in this library".to_string()),
         at,
     );
@@ -442,7 +442,7 @@ fn success_closes_dialog() {
         "the dialog came down before its answer"
     );
 
-    model.push_notice(Notice::Info("Added demo".to_string()), at);
+    let _ = model.push_notice(Notice::Info("Added demo".to_string()), at);
     assert!(
         model.modal.is_none(),
         "the dialog stayed open after the add worked"
@@ -785,7 +785,7 @@ fn notice_expires_after_5s() {
     let mut model = model_of(&snap);
     let at = Instant::now();
 
-    model.push_notice(Notice::Error("the torrent was refused".to_string()), at);
+    let _ = model.push_notice(Notice::Error("the torrent was refused".to_string()), at);
     let screen = Screen::new(&model, &snap, 100, 30);
     let (x, y) = screen
         .find("the torrent was refused")
@@ -815,7 +815,7 @@ fn notice_expires_after_5s() {
     // somebody else's news: it stays on the footer rather than reading as a refused magnet.
     let mut model = model_of(&snap);
     model.handle_key(letter('a'), &snap);
-    model.push_notice(
+    let _ = model.push_notice(
         Notice::Error("the session state could not be written".to_string()),
         at,
     );
@@ -830,7 +830,7 @@ fn notice_expires_after_5s() {
     );
 
     // Something that worked still goes on the footer even with the dialog up.
-    model.push_notice(Notice::Info("added".to_string()), at);
+    let _ = model.push_notice(Notice::Info("added".to_string()), at);
     assert_eq!(model.notice(), Some(&Notice::Info("added".to_string())));
 }
 
