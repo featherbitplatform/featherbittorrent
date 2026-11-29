@@ -676,8 +676,12 @@ async fn saving_a_schedule_while_off_comes_under_it_at_the_next_tick() {
 /// While a schedule is disabled the loop computes nothing, so its memory goes stale with
 /// respect to the window the file is about to get. Re-seeding it from the switch at the moment a
 /// save enables the schedule is what lets the very next reading correct a hand that turned the
-/// pair on for no window at all. The mirror half below re-disables and enables again with the
-/// window open, and the open window takes the pair back on.
+/// pair on for no window at all - and turned it off for one that is open. Each half below
+/// arranges memory and file to disagree in one direction and then enables a window whose answer
+/// is the file's side: half 1 starts from the memory a fresh seed gives, a no against a hand
+/// that said yes; the mirror first has an open window talk the memory into saying yes, then a
+/// hand says no, and re-enables that same open window. A re-seed that only moved the memory one
+/// way would leave the other half silent.
 #[tokio::test(flavor = "multi_thread")]
 async fn enabling_a_schedule_applies_its_answer_at_the_next_tick() {
     let lib = Library::new("alt_enable_schedule");
@@ -720,24 +724,10 @@ async fn enabling_a_schedule_applies_its_answer_at_the_next_tick() {
     );
     assert!(!saved_config(&lib.paths).alt_speed.active);
 
-    // The mirror: put the schedule out of reach again (nothing moves while it is off), and then
-    // enable a window that is open - the all-Wednesday one. The switch is off, the window is
-    // on, and the next reading puts the engine under the alternative pair.
-    assert!(client.send(Command::Settings(SettingsCommand::Save(
-        SettingsChange::AltSpeed(AltSpeedConfig {
-            download_kib: 100,
-            upload_kib: 50,
-            active: false,
-            schedule: Schedule::default(),
-        }),
-    ))));
-    wait_for(&mut client, |s| {
-        matches!(
-            &s.settings,
-            SettingsState::Loaded(view) if !view.alt_speed.schedule.enabled
-        )
-    })
-    .await;
+    // The mirror's first move: an open window enabled now answers the switch's own off, so it
+    // announces on by itself, re-seed or not - that is not what the mirror is for. What it is
+    // for is what this step leaves behind: the loop's memory now says yes, holding the open
+    // window's answer while the file agrees, and the hand is about to disagree.
     assert!(client.send(Command::Settings(SettingsCommand::Save(
         SettingsChange::AltSpeed(AltSpeedConfig {
             download_kib: 100,
@@ -755,8 +745,60 @@ async fn enabling_a_schedule_applies_its_answer_at_the_next_tick() {
     assert_eq!(
         session_kib(&session),
         (100, 50),
-        "the newly open window takes the engine, exactly as a start would"
+        "the open window's yes arrived, and the loop's memory moved with it"
     );
+
+    // Then the mirror's setup: the schedule out of reach again - nothing computes while it is
+    // off, so the memory keeps saying yes to a window the file no longer has - and a hand
+    // turning the switch off in that silence. Memory and file now disagree in exactly the way
+    // half 1 set up, from the other side.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::AltSpeed(AltSpeedConfig {
+            download_kib: 100,
+            upload_kib: 50,
+            active: true,
+            schedule: Schedule::default(),
+        }),
+    ))));
+    wait_for(&mut client, |s| {
+        matches!(
+            &s.settings,
+            SettingsState::Loaded(view) if !view.alt_speed.schedule.enabled
+        )
+    })
+    .await;
+    assert!(client.send(Command::SetAltSpeed(false)));
+    wait_for(&mut client, |s| s.alt_speed == Some(false)).await;
+    assert_eq!(
+        session_kib(&session),
+        (0, 0),
+        "and the engine came back with the hand"
+    );
+
+    // Enable the same open window again. The memory says yes, the hand just said no; only a
+    // loop that re-seeds from the hand can hear the difference. Without it the first answer to
+    // the new window equals the one already held - silence, and the switch would sit off under
+    // a window that has been open the whole time.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::AltSpeed(AltSpeedConfig {
+            download_kib: 100,
+            upload_kib: 50,
+            active: false,
+            schedule: Schedule {
+                enabled: true,
+                from: clock(3, 0),
+                to: clock(3, 0),
+                days: vec![Day::Wed],
+            },
+        }),
+    ))));
+    wait_for(&mut client, |s| s.alt_speed == Some(true)).await;
+    assert_eq!(
+        session_kib(&session),
+        (100, 50),
+        "the re-seeded loop hears the open window refuse its own stale yes"
+    );
+    assert!(saved_config(&lib.paths).alt_speed.active);
 
     shutdown(client, task).await;
 }
