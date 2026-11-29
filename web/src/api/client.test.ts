@@ -618,3 +618,25 @@ it('save_downloads_sends_on_complete_only_when_asked_for_explicitly', async () =
   await plain.client.saveDownloads(input, {})
   expect('on_complete' in JSON.parse(String(plain.seen[0].body))).toBe(false)
 })
+
+it('save_alt_speed_puts_the_whole_section', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  const alt = {
+    download_kib: 30,
+    upload_kib: 5,
+    active: false,
+    schedule: { enabled: true, from: '22:00', to: '06:00', days: ['mon', 'fri'] },
+  }
+  await client.saveAltSpeed(alt)
+  expect([seen[0].method, seen[0].url]).toEqual(['PUT', '/api/v1/settings/alt-speed'])
+  expect(JSON.parse(String(seen[0].body))).toEqual(alt)
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+})
+
+it('set_alt_speed_active_sends_the_switch_only', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  await client.setAltSpeedActive(true)
+  expect([seen[0].method, seen[0].url]).toEqual(['PUT', '/api/v1/settings/alt-speed/active'])
+  expect(JSON.parse(String(seen[0].body))).toEqual({ active: true })
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+})

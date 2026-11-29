@@ -289,6 +289,18 @@ are there again the next time it starts. A server older than this page answers w
 section then says `This server is too old to change its settings here. Update it to change them.` and
 still saves the same five numbers through the engine's own routes.
 
+Under `Queue`, a server that has them carries a second pair of limits, under `Alternative limits`:
+`Alternative download limit KiB/s` and `Alternative upload limit KiB/s`, in KiB/s with 0 or an empty field
+meaning unlimited. Under `Schedule`, `Switch on a schedule` decides whether the window below it moves the
+switch on its own, and the window is `From` and `To` (times of day, `HH:MM`) and the seven day checkboxes,
+`Mon` to `Sun`. The times are the local time of the machine the engine runs on, and a window that ends
+before it starts belongs to the day it starts on; equal times cover the whole listed day. `Save` sends only
+what changed: the speed request when the normal half changed, the alternative request when the alternative
+half changed, the speed request first when both changed. The switch itself is not in the form: it is the
+header's `Use alternative limits` button, which shows `Alternative limits on` while the alternative pair is
+in force, and it is re-read every 60 seconds and after a click. A server without the alternative limits has
+no `Alternative limits` and no `Schedule` block, and no toggle in the header; saving Speed works as before.
+
 ### Proxy
 
 `Proxy type` is `None`, `HTTP` or `SOCKS5`. With a proxy, `Host`, `Port`, an optional `User name` and `Password` follow; with `None`

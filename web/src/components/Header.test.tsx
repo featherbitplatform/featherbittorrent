@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { act, cleanup, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import Header from './Header'
 import type { HeaderProps } from './Header'
+import { ApiError } from '../api/client'
 import { TitleBarSlotsContext } from './titleBarSlots'
 
 afterEach(cleanup)
@@ -124,4 +125,97 @@ it('inside_the_desktop_the_header_moves_into_the_title_bar', () => {
   expect(actions.textContent).toContain('Settings')
   lead.remove()
   actions.remove()
+})
+
+const ALT_SPEED = {
+  download_kib: 30,
+  upload_kib: 5,
+  active: false,
+  schedule: { enabled: true, from: '22:00', to: '06:00', days: ['mon'] },
+}
+
+const SETTINGS_BODY = {
+  speed: { download_kib: 1024, upload_kib: null, active_downloads: 3, active_seeds: 5, active_total: 500 },
+  downloads: {
+    default_dir: '/data',
+    unfinished_dir: null,
+    start_paused: false,
+    watch_dir: null,
+    on_complete: { program: null, editable: false },
+    watch_problem: null,
+    on_complete_problem: null,
+  },
+  alt_speed: ALT_SPEED,
+}
+
+/** The settings object, with its own mutable copy of the alt switch. */
+function altClient() {
+  const body = JSON.parse(JSON.stringify(SETTINGS_BODY)) as typeof SETTINGS_BODY
+  const settings = vi.fn(async () => body)
+  const setAltSpeedActive = vi.fn(async (active: boolean) => {
+    body.alt_speed.active = active
+    return body
+  })
+  const client = { settings, setAltSpeedActive } as unknown as import('../api/client').Api
+  return { client, settings, setAltSpeedActive, body }
+}
+
+/** Let the header's own async chain land. */
+async function flush(): Promise<void> {
+  await act(async () => {
+    for (let round = 0; round < 20; round += 1) await Promise.resolve()
+  })
+}
+
+const headerPropsAlt = (client: import('../api/client').Api): HeaderProps => headerProps({ client })
+
+it('the_header_toggle_switches_and_shows_its_state', async () => {
+  const { client, settings, setAltSpeedActive } = altClient()
+  vi.useFakeTimers()
+  try {
+    render(<Header {...headerPropsAlt(client)} />)
+    await flush()
+    const toggle = screen.getByRole('button', { name: 'Use alternative limits' })
+    expect(toggle.getAttribute('aria-pressed'), 'the toggle was not unpressed').toBe('false')
+    expect(screen.queryByText('Alternative limits on'), 'the on-line showed while the switch is off').toBeNull()
+
+    await act(async () => {
+      fireEvent.click(toggle)
+    })
+    await flush()
+    expect(setAltSpeedActive, 'the switch was not asked to move').toHaveBeenCalledWith(true)
+    expect(screen.getByText('Alternative limits on'), 'the on-line never appeared').toBeTruthy()
+    expect(toggle.getAttribute('aria-pressed'), 'the toggle stayed unpressed after the switch moved on').toBe('true')
+
+    // Every 60 seconds the settings are re-read, so a window that opened on the engine is seen.
+    const reads = settings.mock.calls.length
+    await act(async () => {
+      vi.advanceTimersByTime(60_000)
+    })
+    await flush()
+    expect(settings.mock.calls.length, 'the settings were not re-read after 60 seconds').toBeGreaterThan(reads)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('the_header_toggle_is_absent_on_an_old_server', async () => {
+  // A server that answers settings without the alt_speed key is a server without the pair.
+  const noAlt = {
+    settings: async () => ({ speed: SETTINGS_BODY.speed, downloads: SETTINGS_BODY.downloads }),
+  } as unknown as import('../api/client').Api
+  const { unmount } = render(<Header {...headerPropsAlt(noAlt)} />)
+  await flush()
+  expect(screen.queryByRole('button', { name: 'Use alternative limits' })).toBeNull()
+  unmount()
+
+  // A server that answers 404 to settings is the same absence by another route.
+  const rejecting = {
+    settings: async () => {
+      throw new ApiError(404, null, 'the server answered 404')
+    },
+  } as unknown as import('../api/client').Api
+  render(<Header {...headerPropsAlt(rejecting)} />)
+  await flush()
+  expect(screen.queryByRole('button', { name: 'Use alternative limits' })).toBeNull()
 })

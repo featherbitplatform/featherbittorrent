@@ -443,6 +443,7 @@ export default function Torrents({
         dhtNodes={sessionInfo?.dht_nodes ?? null}
         signedIn={signedIn}
         onSignOut={onSignOut}
+        client={client}
         onSettings={() => {
           onSettings()
         }}

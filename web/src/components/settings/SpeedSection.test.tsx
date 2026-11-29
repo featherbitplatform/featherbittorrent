@@ -104,6 +104,7 @@ describe('on a server with the settings routes', () => {
     const { client, calls } = serverClient()
     render(<SpeedSection client={client} />)
     await screen.findByDisplayValue('3')
+    type('Active seeds', '9')
     const form = field('Active seeds').closest('form') as HTMLFormElement
     fireEvent.submit(form)
     fireEvent.submit(form)
@@ -215,5 +216,109 @@ describe('on a server that is too old', () => {
     const alert = await screen.findByRole('alert')
     expect(alert.textContent).toContain('The speed limits were applied; the queue counts were not')
     expect(setSessionLimits).toHaveBeenCalledTimes(1)
+  })
+})
+
+const ALT_SPEED = {
+  download_kib: 30,
+  upload_kib: 5,
+  active: false,
+  schedule: { enabled: true, from: '22:00', to: '06:00', days: ['mon', 'fri'] },
+}
+
+/** The real client over a fake fetch that answers the alt-speed routes the way A3 does. */
+function altServer(alt = ALT_SPEED, speed = SPEED) {
+  const calls: Call[] = []
+  const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const call = { method: init?.method ?? 'GET', url: String(input), body: init?.body ? JSON.parse(String(init.body)) : undefined }
+    calls.push(call)
+    if (call.method === 'PUT' && call.url === '/api/v1/settings/alt-speed') {
+      return new Response(JSON.stringify({ speed, downloads: DOWNLOADS, alt_speed: call.body }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    const answered = call.method === 'PUT' ? (call.body as typeof SPEED) : speed
+    return new Response(JSON.stringify({ speed: answered, downloads: DOWNLOADS, alt_speed: alt }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }) as typeof fetch
+  return { calls, client: createClient(fetchFn, () => 'tok', () => 0, () => {}) }
+}
+
+describe('the alternative limits', () => {
+  it('speed_section_shows_and_saves_alternative_limits', async () => {
+    const { client, calls } = altServer()
+    render(<SpeedSection client={client} />)
+    await screen.findByDisplayValue('30')
+
+    expect(screen.getByRole('heading', { name: 'Alternative limits' })).toBeTruthy()
+    expect(field('Alternative download limit KiB/s').value).toBe('30')
+    expect(field('Alternative upload limit KiB/s').value).toBe('5')
+    expect(screen.getByRole('heading', { name: 'Schedule' })).toBeTruthy()
+    expect((screen.getByLabelText('Switch on a schedule') as HTMLInputElement).checked).toBe(true)
+    expect(field('From').value).toBe('22:00')
+    expect(field('To').value).toBe('06:00')
+    expect((screen.getByLabelText('Mon') as HTMLInputElement).checked).toBe(true)
+    expect((screen.getByLabelText('Fri') as HTMLInputElement).checked).toBe(true)
+    expect((screen.getByLabelText('Tue') as HTMLInputElement).checked).toBe(false)
+
+    // Only the alternative half changed: one PUT, to the alt-speed route, with nothing else sent.
+    type('Alternative download limit KiB/s', '40')
+    save()
+    await screen.findByText('Saved.')
+    let puts = calls.filter((c) => c.method === 'PUT')
+    expect(puts).toHaveLength(1)
+    expect(puts[0].url).toBe('/api/v1/settings/alt-speed')
+    expect(puts[0].body).toEqual({
+      download_kib: 40,
+      upload_kib: 5,
+      active: false,
+      schedule: { enabled: true, from: '22:00', to: '06:00', days: ['mon', 'fri'] },
+    })
+
+    // Both halves changed: the speed route first, then the alt-speed route.
+    type('Download limit KiB/s', '64')
+    type('Alternative upload limit KiB/s', '7')
+    save()
+    await waitFor(() => expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(3))
+    puts = calls.filter((c) => c.method === 'PUT').slice(-2)
+    expect(puts[0].url).toBe('/api/v1/settings/speed')
+    expect(puts[1].url).toBe('/api/v1/settings/alt-speed')
+    expect(puts[1].body).toEqual({
+      download_kib: 40,
+      upload_kib: 7,
+      active: false,
+      schedule: { enabled: true, from: '22:00', to: '06:00', days: ['mon', 'fri'] },
+    })
+  })
+
+  it('a_schedule_without_days_shows_the_refusal', async () => {
+    const client = {
+      settings: () => Promise.resolve({ speed: SPEED, downloads: DOWNLOADS, alt_speed: ALT_SPEED }),
+      saveSpeed: () => Promise.reject(new Error('speed must not be sent')),
+      saveAltSpeed: () => Promise.reject(new ApiError(400, 'invalid_setting', 'Choose at least one day.')),
+    } as unknown as Api
+    render(<SpeedSection client={client} />)
+    await screen.findByDisplayValue('30')
+    fireEvent.click(screen.getByLabelText('Mon'))
+    fireEvent.click(screen.getByLabelText('Fri'))
+    save()
+    expect((await screen.findByRole('alert')).textContent).toBe('Choose at least one day.')
+  })
+
+  it('an_old_server_without_alt_speed_hides_the_alternative_fields_and_speed_still_saves', async () => {
+    const { client, calls } = serverClient()
+    render(<SpeedSection client={client} />)
+    await screen.findByDisplayValue('3')
+    expect(screen.queryByRole('heading', { name: 'Alternative limits' })).toBeNull()
+    expect(screen.queryByRole('heading', { name: 'Schedule' })).toBeNull()
+    type('Download limit KiB/s', '64')
+    save()
+    await screen.findByText('Saved.')
+    const puts = calls.filter((c) => c.method === 'PUT')
+    expect(puts).toHaveLength(1)
+    expect(puts[0].url).toBe('/api/v1/settings/speed')
   })
 })

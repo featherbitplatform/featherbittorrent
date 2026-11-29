@@ -23,10 +23,11 @@
  *
  * @module components/Header
  */
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { LogOut, Plus, Settings } from 'lucide-react'
+import type { Api, AltSpeedSettings } from '../api/client'
 import { formatRate } from '../format'
 import type { LinkState } from '../live'
 import Button from './Button'
@@ -53,6 +54,8 @@ export interface HeaderProps {
   inert?: boolean
   /** The proxy warning, when the screen has one to show: it sits beside the connection pill, in the desktop app's title bar too. */
   proxyBanner?: ReactNode
+  /** The client the header reads the alternative limits through. No client, no toggle. */
+  client?: Api
 }
 
 /** The pill's words while a retry pause is running: it counts down once per second and, when the pause is spent, says the retry is happening rather than showing a frozen number. The header keys it on the loop's failure count rather than on the pause, because the top of the ladder repeats: two 30-second pauses in a row are two failures, and the second one starts its count over instead of inheriting the first one's spent zero. */
@@ -82,10 +85,52 @@ export default function Header({
   onAdd,
   inert = false,
   proxyBanner = null,
+  client,
 }: HeaderProps) {
   const lost = link.phase === 'lost'
   const slots = useTitleBarSlots()
   const desktop = slots !== null
+  // The alternative limits, as the settings last said them: null until the answer lands, or on a
+  // server that has no `alt_speed` at all (which is then not shown).
+  const [alt, setAlt] = useState<AltSpeedSettings | null>(null)
+  const [altBusy, setAltBusy] = useState(false)
+
+  const refresh = useCallback(async () => {
+    if (client === undefined) return
+    try {
+      const all = await client.settings()
+      // An answer without the alternative pair is not the pair: the toggle stays off.
+      if (typeof all?.alt_speed === 'object' && all.alt_speed !== null) setAlt(all.alt_speed)
+    } catch {
+      // A read that failed keeps whatever was last shown.
+    }
+  }, [client])
+
+  useEffect(() => {
+    if (client === undefined) return
+    const read = (): void => {
+      Promise.resolve().then(() => refresh())
+    }
+    void read()
+    const timer = setInterval(read, 60_000)
+    return () => {
+      clearInterval(timer)
+    }
+  }, [client, refresh])
+
+  async function toggleAlt(): Promise<void> {
+    if (client === undefined || alt === null || altBusy) return
+    setAltBusy(true)
+    try {
+      await client.setAltSpeedActive(!alt.active)
+    } catch {
+      // The re-read below shows the truth, whatever the server did.
+    } finally {
+      setAltBusy(false)
+    }
+    // After a click the header re-reads the settings, the same way it reads them every 60 s.
+    await refresh()
+  }
   const brand = (
     <div className="flex items-center gap-2.5">
       <img className={`${desktop ? 'h-5' : 'h-6.5'} w-auto object-contain`} src="/favicon.png" alt="" />
@@ -122,8 +167,26 @@ export default function Header({
     </div>
   )
   const size = desktop ? 'sm' : 'md'
+  const toggle = alt !== null && (
+    <div className="flex items-center gap-2">
+      <Button
+        size={size}
+        variant="secondary"
+        aria-pressed={alt.active}
+        disabled={altBusy}
+        className="aria-pressed:border-accent-light aria-pressed:text-strong"
+        onClick={() => {
+          void toggleAlt()
+        }}
+      >
+        Use alternative limits
+      </Button>
+      {alt.active && <span className="text-[13px] text-muted">Alternative limits on</span>}
+    </div>
+  )
   const buttons = (
     <div className="flex items-center gap-2">
+      {toggle}
       <Button size={size} onClick={onAdd}>
         <Plus className="h-4 w-4" aria-hidden="true" />
         Add torrent
