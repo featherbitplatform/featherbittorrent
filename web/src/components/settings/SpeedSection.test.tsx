@@ -6,7 +6,7 @@
  *
  * @module components/settings/SpeedSection.test
  */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import SpeedSection, { TOO_OLD } from './SpeedSection'
 import { ApiError, createClient } from '../../api/client'
@@ -320,5 +320,92 @@ describe('the alternative limits', () => {
     const puts = calls.filter((c) => c.method === 'PUT')
     expect(puts).toHaveLength(1)
     expect(puts[0].url).toBe('/api/v1/settings/speed')
+  })
+})
+
+describe('the save round', () => {
+  it('a_failed_speed_save_does_not_send_the_alt_save', async () => {
+    const saveSpeed = vi.fn().mockRejectedValue(new ApiError(400, 'invalid_setting', 'Active total must be at least Active downloads.'))
+    const saveAltSpeed = vi.fn()
+    const client = {
+      settings: () => Promise.resolve({ speed: SPEED, downloads: DOWNLOADS, alt_speed: ALT_SPEED }),
+      saveSpeed,
+      saveAltSpeed,
+    } as unknown as Api
+    render(<SpeedSection client={client} />)
+    await screen.findByDisplayValue('30')
+    type('Download limit KiB/s', '64')
+    type('Alternative download limit KiB/s', '40')
+    save()
+    expect((await screen.findByRole('alert')).textContent).toBe('Active total must be at least Active downloads.')
+    expect(saveSpeed, 'the speed save was not sent').toHaveBeenCalledTimes(1)
+    expect(saveAltSpeed, 'the alt save went out although the first one failed').not.toHaveBeenCalled()
+  })
+
+  it('a_failed_alt_save_shows_partial_success_and_the_retry_sends_only_the_alt_half', async () => {
+    const applied = { speed: { download_kib: 64, upload_kib: null, active_downloads: 3, active_seeds: 5, active_total: 500 }, downloads: DOWNLOADS, alt_speed: ALT_SPEED }
+    const saveSpeed = vi.fn().mockResolvedValue(applied)
+    const saveAltSpeed = vi.fn().mockRejectedValueOnce(new ApiError(400, 'invalid_setting', 'Choose at least one day.'))
+    const client = {
+      settings: () => Promise.resolve({ speed: SPEED, downloads: DOWNLOADS, alt_speed: ALT_SPEED }),
+      saveSpeed,
+      saveAltSpeed,
+    } as unknown as Api
+    render(<SpeedSection client={client} />)
+    await screen.findByDisplayValue('30')
+    type('Download limit KiB/s', '64')
+    type('Alternative download limit KiB/s', '40')
+    save()
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      'The speed limits were applied; the alternative limits were not: Choose at least one day.',
+    )
+    expect(saveSpeed).toHaveBeenCalledTimes(1)
+    expect(saveAltSpeed).toHaveBeenCalledTimes(1)
+    // The speed half was applied, so the retry sends only the alt half.
+    save()
+    await screen.findByText('Saved.')
+    expect(saveSpeed, 'the retry sent the speed half again').toHaveBeenCalledTimes(1)
+    expect(saveAltSpeed, 'the retry did not send the alt half').toHaveBeenCalledTimes(2)
+  })
+
+  it('a_save_on_an_untouched_form_sends_nothing_and_shows_no_saved', async () => {
+    const { client, calls } = serverClient()
+    render(<SpeedSection client={client} />)
+    await screen.findByDisplayValue('3')
+    save()
+    await act(async () => {
+      for (let round = 0; round < 20; round += 1) await Promise.resolve()
+    })
+    expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(0)
+    expect(screen.queryByText('Saved.')).toBeNull()
+  })
+
+  it('an_emptied_from_is_sent_as_is_and_the_server_refusal_is_shown', async () => {
+    const saveAltSpeed = vi.fn().mockRejectedValue(new ApiError(400, 'invalid_setting', 'Write the time as HH:MM, from 00:00 to 23:59.'))
+    const client = {
+      settings: () => Promise.resolve({ speed: SPEED, downloads: DOWNLOADS, alt_speed: ALT_SPEED }),
+      saveAltSpeed,
+    } as unknown as Api
+    render(<SpeedSection client={client} />)
+    await screen.findByDisplayValue('30')
+    type('From', '')
+    save()
+    expect((await screen.findByRole('alert')).textContent).toBe('Write the time as HH:MM, from 00:00 to 23:59.')
+    expect(saveAltSpeed.mock.calls[0][0].schedule.from).toBe('')
+  })
+
+  it('days_clicked_as_sun_then_mon_are_sent_in_canonical_order', async () => {
+    const { client, calls } = altServer()
+    render(<SpeedSection client={client} />)
+    await screen.findByDisplayValue('30')
+    fireEvent.click(screen.getByLabelText('Mon'))
+    fireEvent.click(screen.getByLabelText('Fri'))
+    fireEvent.click(screen.getByLabelText('Sun'))
+    fireEvent.click(screen.getByLabelText('Mon'))
+    save()
+    await screen.findByText('Saved.')
+    const put = calls.find((c) => c.method === 'PUT' && c.url === '/api/v1/settings/alt-speed')
+    expect(put, 'the alt save was not sent').toBeDefined()
+    expect((put!.body as { schedule: { days: string[] } }).schedule.days).toEqual(['mon', 'sun'])
   })
 })

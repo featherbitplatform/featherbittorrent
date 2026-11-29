@@ -84,7 +84,7 @@ keep the annotations somewhere else.
 | `alt_speed.active` | `false` | Whether the alternative pair is in force right now; `limits:` is what the engine runs under while it is `false`. |
 | `alt_speed.schedule.enabled` | `false` | Whether the weekly window below moves the switch on and off on its own. Off is the same as never having a schedule. |
 | `alt_speed.schedule.from` | `08:00` | The first minute of the window, `HH:MM`. |
-| `alt_speed.schedule.to` | `20:00` | The minute the window stops at, `HH:MM`: the window covers `from` and refuses `to`. A window that ends before it starts belongs to the day it starts on; equal times cover the whole listed day. |
+| `alt_speed.schedule.to` | `20:00` | The minute the window stops at, `HH:MM`: the window includes `from` and stops before `to`. A window that ends before it starts belongs to the day it starts on; equal times cover the whole listed day. |
 | `alt_speed.schedule.days` | all seven days | The days the window applies on, named lower case and three letters: `["mon","tue","wed","thu","fri","sat","sun"]`. At least one is required: a schedule that names no days can never open. |
 | `proxy.type` | none | `http` or `socks5` to send every connection through a proxy, `none` (or no `proxy:` section) for none. While a proxy is set nothing connects directly: incoming connections, port forwarding and local peer discovery are off, and with an HTTP proxy the DHT, uTP and UDP trackers too. A `proxy:` section the app cannot use stops the run with one line saying what to fix, rather than starting without the proxy. Going back to a 0.4.x version removes the proxy: those versions ignore the key and connect directly. |
 | `proxy.host`, `proxy.port` | none | The proxy's host name or address and its port. |
@@ -99,9 +99,7 @@ keep the annotations somewhere else.
 | `server.cookie_secure` | `auto` | When the browser session cookie carries the `Secure` flag. `auto` adds it when the request arrived over https (which behind a proxy means when the proxy sends `X-Forwarded-Proto: https`); `always` adds it whatever the request says. A proxy that terminates TLS but does not send `X-Forwarded-Proto` needs `always`. See [docs/web-ui.md](web-ui.md). |
 | `server.cors_origins` | empty | Origins of clients served from somewhere else that may call this API, answered by its CORS layer. This is for the featherbittorrent desktop app connecting to this server: list `tauri://localhost` (macOS and Linux) and `http://tauri.localhost` (Windows). Write each entry as a whole origin, scheme included. Listing an origin grants nothing by itself: a client from it still signs in with a password or a device key like any other, and the web UI's cookie session keeps its own origin rule. Empty means no cross-origin caller at all. |
 
-The schedule's times are the local time of the machine the engine runs on: the window means when the
-machine is awake, not an absolute hour, and a machine that moves between zones keeps the clock reading
-and not the absolute hour.
+The schedule's times are the local time of the machine the engine runs on, not UTC and not the browser's time zone.
 
 ### What the `downloads:` keys do
 

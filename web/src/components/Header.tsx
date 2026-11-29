@@ -23,7 +23,7 @@
  *
  * @module components/Header
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { LogOut, Plus, Settings } from 'lucide-react'
@@ -94,11 +94,18 @@ export default function Header({
   // server that has no `alt_speed` at all (which is then not shown).
   const [alt, setAlt] = useState<AltSpeedSettings | null>(null)
   const [altBusy, setAltBusy] = useState(false)
+  // The mounted flag: a read that lands after the header left the screen does nothing. The id:
+  // only the answer to the latest read is applied, so a slow read never overwrites a newer one.
+  const mounted = useRef(false)
+  const requestId = useRef(0)
+  const busy = useRef(false)
 
   const refresh = useCallback(async () => {
     if (client === undefined) return
+    const id = ++requestId.current
     try {
       const all = await client.settings()
+      if (!mounted.current || id !== requestId.current) return
       // An answer without the alternative pair is not the pair: the toggle stays off.
       if (typeof all?.alt_speed === 'object' && all.alt_speed !== null) setAlt(all.alt_speed)
     } catch {
@@ -108,26 +115,32 @@ export default function Header({
 
   useEffect(() => {
     if (client === undefined) return
-    const read = (): void => {
-      Promise.resolve().then(() => refresh())
-    }
-    void read()
-    const timer = setInterval(read, 60_000)
+    mounted.current = true
+    // refresh is async: the state it sets lands after the read, not in the effect body.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void refresh()
+    const timer = setInterval(() => {
+      void refresh()
+    }, 60_000)
     return () => {
+      mounted.current = false
       clearInterval(timer)
     }
   }, [client, refresh])
 
   async function toggleAlt(): Promise<void> {
-    if (client === undefined || alt === null || altBusy) return
+    if (client === undefined || alt === null || busy.current) return
+    busy.current = true
     setAltBusy(true)
     try {
       await client.setAltSpeedActive(!alt.active)
     } catch {
       // The re-read below shows the truth, whatever the server did.
     } finally {
-      setAltBusy(false)
+      busy.current = false
+      if (mounted.current) setAltBusy(false)
     }
+    if (!mounted.current) return
     // After a click the header re-reads the settings, the same way it reads them every 60 s.
     await refresh()
   }
@@ -173,7 +186,7 @@ export default function Header({
         size={size}
         variant="secondary"
         aria-pressed={alt.active}
-        disabled={altBusy}
+        aria-busy={altBusy}
         className="aria-pressed:border-accent-light aria-pressed:text-strong"
         onClick={() => {
           void toggleAlt()

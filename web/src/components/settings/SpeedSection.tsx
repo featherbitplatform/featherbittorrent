@@ -234,6 +234,7 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
     savingRef.current = true
     setBusy(true)
     let limitsApplied = false
+    let sent = false
     try {
       if (legacy === null) {
         // The normal half first, then the alternative half, one request each for what changed.
@@ -248,6 +249,7 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
           setBase(fromSettings(answer.speed))
           setValues(fromSettings(answer.speed))
           limitsApplied = true
+          sent = true
         }
         if (altChanged && alt !== null) {
           const answer = await client.saveAltSpeed({
@@ -266,6 +268,7 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
             setAltBase(fromAlt(answer.alt_speed))
             setAltActive(answer.alt_speed.active)
           }
+          sent = true
         }
       } else {
         // A rate still showing the text it was filled with goes back as the exact bytes, never the
@@ -282,13 +285,15 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
         }
         await client.setSessionLimits(down, up)
         limitsApplied = true
+        sent = true
         setLegacy({ queue: legacy.queue, down: down ?? 0, up: up ?? 0 })
         setBase({ ...base, down: values.down, up: values.up })
         await client.setQueueSettings(queue)
         setLegacy({ queue, down: down ?? 0, up: up ?? 0 })
         setBase(values)
       }
-      setSaved(true)
+      // An untouched form sends nothing and shows nothing.
+      if (sent) setSaved(true)
       return true
     } catch (cause) {
       const reason = errorMessage(cause)
@@ -383,24 +388,28 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
             Switch on a schedule
           </label>
           <div className="flex gap-3">
-            <TextField
-              label="From"
-              type="time"
-              value={alt.from}
-              onChange={(event) => {
-                setAlt({ ...alt, from: event.target.value })
-                setSaved(false)
-              }}
-            />
-            <TextField
-              label="To"
-              type="time"
-              value={alt.to}
-              onChange={(event) => {
-                setAlt({ ...alt, to: event.target.value })
-                setSaved(false)
-              }}
-            />
+            <div className="min-w-0 flex-1">
+              <TextField
+                label="From"
+                type="time"
+                value={alt.from}
+                onChange={(event) => {
+                  setAlt({ ...alt, from: event.target.value })
+                  setSaved(false)
+                }}
+              />
+            </div>
+            <div className="min-w-0 flex-1">
+              <TextField
+                label="To"
+                type="time"
+                value={alt.to}
+                onChange={(event) => {
+                  setAlt({ ...alt, to: event.target.value })
+                  setSaved(false)
+                }}
+              />
+            </div>
           </div>
           <fieldset className="flex flex-wrap gap-2">
             <legend className="sr-only">Days</legend>
