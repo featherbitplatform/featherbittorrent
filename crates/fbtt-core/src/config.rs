@@ -281,7 +281,7 @@ pub struct ClockTime {
 impl ClockTime {
     /// Parses exactly `HH:MM`: two digits, a colon and two digits. Anything else, including a
     /// one-digit hour, an hour past 23 or a minute past 59, is refused.
-    fn parse(s: &str) -> Option<ClockTime> {
+    pub fn parse(s: &str) -> Option<ClockTime> {
         let (hour, minute) = s.split_once(':')?;
         if hour.len() != 2 || minute.len() != 2 {
             return None;

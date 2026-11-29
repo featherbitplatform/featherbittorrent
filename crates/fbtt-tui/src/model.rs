@@ -222,14 +222,24 @@ impl Model {
     /// file that would not write, a limit the engine refused - from reading as a refused magnet
     /// while somebody has the box open. `now` is a parameter rather than a clock reading so that
     /// a test can say when a notice arrived instead of waiting for one.
-    pub fn push_notice(&mut self, notice: Notice, now: Instant) {
+    ///
+    /// The settings screen answers a save with one command of its own when the normal change is
+    /// answered well and the alternative half is still unsaved: the actions come back here so the
+    /// runtime can send them, and the screen stays up until both halves are saved.
+    #[must_use = "the actions come back so the runtime can send what the settings screen owes"]
+    pub fn push_notice(&mut self, notice: Notice, now: Instant) -> Vec<Action> {
+        let mut actions = Vec::new();
         // The settings screen is waiting on the answer to a save when one is out: a good answer
         // marks the section saved, a refusal is shown inside the screen, and a save asked for on the
         // way out finishes leaving.
-        if let Some(screen) = self.settings.as_mut()
-            && screen.on_notice(&notice, now)
-        {
-            self.settings = None;
+        if let Some(screen) = self.settings.as_mut() {
+            let answer = screen.on_notice(&notice, now);
+            if answer.close {
+                self.settings = None;
+            }
+            if let Some(command) = answer.command {
+                actions.push(Action::Command(command));
+            }
         }
         match self.modal.take() {
             // This dialog asked the question this notice answers.
@@ -241,7 +251,7 @@ impl Model {
                     // The answer arrived, whatever it was: a later notice is about something else.
                     form.awaiting_answer = false;
                     self.modal = Some(Modal::Add(form));
-                    return;
+                    return actions;
                 }
                 // Success: the dialog has done its job and comes down. The line still goes on
                 // the footer, where the rest of the screen's news lands.
@@ -253,6 +263,7 @@ impl Model {
             other => self.modal = other,
         }
         self.notice = Some((notice, now));
+        actions
     }
 
     /// Drops a notice that has been on the footer for `NOTICE_TTL`. The binary calls this with

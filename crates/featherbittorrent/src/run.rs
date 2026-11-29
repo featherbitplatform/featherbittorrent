@@ -220,10 +220,12 @@ pub async fn run() -> ExitCode {
 
     let mut model = Model::new();
     if let Some(notice) = first_notice {
-        model.push_notice(notice, Instant::now());
+        // A fresh model: no screen is open, so no command can be owed.
+        let _ = model.push_notice(notice, Instant::now());
     }
     if let Some(problem) = notice {
-        model.push_notice(Notice::Error(problem), Instant::now());
+        // A fresh model: no screen is open, so no command can be owed.
+        let _ = model.push_notice(Notice::Error(problem), Instant::now());
     }
     if let Some(target) = &ask {
         model.modal = Some(Modal::connect(Some(target)));

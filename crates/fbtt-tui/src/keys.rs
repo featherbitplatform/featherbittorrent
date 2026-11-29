@@ -40,6 +40,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("a", "add"),
     ("d", "delete"),
     ("S", "settings"),
+    ("A", "Use alternative limits"),
     ("c", "connect"),
     ("K", "devices"),
     ("?", "help"),
@@ -136,6 +137,14 @@ pub(crate) fn handle(model: &mut Model, key: KeyEvent, snap: &Snapshot) -> Vec<A
         code => {
             // Any other key answers the pending confirmation by not confirming it.
             model.cancel_quit();
+            // The alternative limits: the switch the `A` key owns. It is inert while the
+            // backend cannot answer for it, which is what an old server says.
+            if code == KeyCode::Char('A') {
+                return match snap.alt_speed {
+                    Some(current) => vec![Action::Command(Command::SetAltSpeed(!current))],
+                    None => Vec::new(),
+                };
+            }
             if model.files_focused {
                 return file_list_keys(model, code, snap);
             }
@@ -224,7 +233,9 @@ fn stream_press(model: &mut Model, rows: &[&TorrentRow], snap: &Snapshot) -> Vec
         let Some(file) = file else {
             // Without a file list there is nothing to name; the state says why.
             if is_metadata {
-                model.push_notice(
+                // No screen is open here: the main screen owns the keyboard, so no command
+                // can be owed.
+                let _ = model.push_notice(
                     Notice::Error("the torrent has no metadata yet".to_string()),
                     Instant::now(),
                 );
@@ -241,7 +252,8 @@ fn stream_press(model: &mut Model, rows: &[&TorrentRow], snap: &Snapshot) -> Vec
         None => return Vec::new(),
     };
     if matches!(row.state, RowState::Metadata) {
-        model.push_notice(
+        // No screen is open here: the main screen owns the keyboard, so no command can be owed.
+        let _ = model.push_notice(
             Notice::Error("the torrent has no metadata yet".to_string()),
             Instant::now(),
         );

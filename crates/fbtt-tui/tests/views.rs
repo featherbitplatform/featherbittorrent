@@ -1613,3 +1613,93 @@ fn one_row_header_has_no_logo() {
     );
     assert!(text.contains("MiB/s"), "the rates are still there");
 }
+
+#[test]
+fn the_toggle_key_sends_the_command() {
+    let mut snap = library();
+    snap.alt_speed = Some(false);
+    let mut model = model_of(&snap);
+    let actions = model.handle_key(letter('A'), &snap);
+    assert_eq!(actions, vec![Action::Command(Command::SetAltSpeed(true))]);
+
+    let mut snap = library();
+    snap.alt_speed = Some(true);
+    let mut model = model_of(&snap);
+    let actions = model.handle_key(letter('A'), &snap);
+    assert_eq!(actions, vec![Action::Command(Command::SetAltSpeed(false))]);
+}
+
+#[test]
+fn the_status_line_says_when_alternative_limits_are_on() {
+    let mut snap = library();
+    snap.alt_speed = Some(true);
+    let model = model_of(&snap);
+    let screen = Screen::new(&model, &snap, 120, 30);
+    let text = screen.text();
+    assert!(
+        text.contains("Alternative limits on"),
+        "the header says nothing:\n{text:?}"
+    );
+    let (x, y) = screen
+        .find("Alternative limits on")
+        .expect("the line is drawn");
+    assert_eq!(
+        screen.fg(x, y),
+        theme::VIOLET_400,
+        "the state is not in the accent light:\n{text:?}"
+    );
+
+    // Off, and unknown, say nothing.
+    let mut off = library();
+    off.alt_speed = Some(false);
+    let text = Screen::new(&model_of(&off), &off, 120, 30).text();
+    assert!(!text.contains("Alternative limits on"), "{text:?}");
+    let text = Screen::new(&model_of(&library()), &library(), 120, 30).text();
+    assert!(!text.contains("Alternative limits on"), "{text:?}");
+}
+
+#[test]
+fn the_toggle_key_is_inert_when_the_state_is_unknown() {
+    let snap = library();
+    let mut model = model_of(&snap);
+    assert!(
+        model.handle_key(letter('A'), &snap).is_empty(),
+        "the key sent a command with no switch to switch"
+    );
+}
+
+#[test]
+fn the_toggle_key_is_inert_in_the_filter_and_in_the_settings_screen() {
+    let mut snap = library();
+    snap.alt_speed = Some(false);
+    let mut model = model_of(&snap);
+    model.handle_key(letter('/'), &snap);
+    let actions = model.handle_key(letter('A'), &snap);
+    assert!(actions.is_empty(), "the filter owned the key: {actions:?}");
+
+    let mut model = model_of(&snap);
+    model.handle_key(letter('S'), &snap);
+    let actions = model.handle_key(letter('A'), &snap);
+    assert!(
+        actions.is_empty(),
+        "the settings screen owned the key: {actions:?}"
+    );
+}
+
+#[test]
+fn the_proxy_headline_is_drawn_before_the_alternative_text() {
+    // A narrow terminal: the proxy error must survive the clipping, with the alternative
+    // text after it.
+    let mut snap = library();
+    snap.alt_speed = Some(true);
+    snap.proxy = fbtt_core::proxy::ProxyHealth::Unreachable {
+        reason: "Connection refused".to_string(),
+    };
+    let model = model_of(&snap);
+    let screen = Screen::new(&model, &snap, 62, 30);
+    let text = screen.text();
+    assert!(
+        text.contains("Can't reach the proxy: Connection refused"),
+        "the headline was clipped:\n{text:?}"
+    );
+}

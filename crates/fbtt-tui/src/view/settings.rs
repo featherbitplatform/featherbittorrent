@@ -16,15 +16,15 @@ use crate::format;
 use crate::modal::{Input, Masked, keys_hint};
 use crate::model::Model;
 use crate::settings::{
-    DownloadsRow, Focus, HTTP_HELP, NEW_ADDRESS, PROXY_HELP, ProxyRow, SECTIONS, SET_IN_CONFIG,
-    SPEED_SAVE_ROW, SettingsScreen, TOO_OLD, TuiSection, UDP_LINE,
+    DAY_NAMES, DownloadsRow, Focus, HTTP_HELP, NEW_ADDRESS, PROXY_HELP, ProxyRow, SECTIONS,
+    SET_IN_CONFIG, SettingsScreen, SpeedRow, TOO_OLD, TuiSection, UDP_LINE, normal_row,
 };
 use crate::theme;
 
 /// Columns the section list takes, with its rule.
 const LIST_WIDTH: u16 = 20;
 /// Cells a label is padded to, which is the longest one.
-const LABEL_WIDTH: usize = 28;
+const LABEL_WIDTH: usize = 32;
 
 /// Draws the settings view over the whole of `area`.
 pub(crate) fn draw(frame: &mut Frame, area: Rect, model: &Model, screen: &SettingsScreen) {
@@ -61,10 +61,16 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, model: &Model, screen: &Settin
         area.width - LIST_WIDTH - 3,
         body_height,
     );
-    frame.render_widget(
-        Paragraph::new(section_lines(screen, usize::from(content.width))),
-        content,
-    );
+    let (lines, cursor_line) = section_lines(screen, usize::from(content.width));
+    // The cursor's row is always in view: scroll only as far as needed, and never at all
+    // when everything fits.
+    let body = usize::from(content.height);
+    let offset = if cursor_line >= body {
+        u16::try_from(cursor_line + 1 - body).unwrap_or(u16::MAX)
+    } else {
+        0
+    };
+    frame.render_widget(Paragraph::new(lines).scroll((offset, 0)), content);
 
     // The line above the keys: what the last save was refused with, or what it said.
     let status = Rect::new(area.x + 1, area.y + area.height - 2, area.width - 1, 1);
@@ -275,10 +281,12 @@ fn problem(text: &str) -> Line<'static> {
     ])
 }
 
-fn section_lines(screen: &SettingsScreen, width: usize) -> Vec<Line<'static>> {
+fn section_lines(screen: &SettingsScreen, width: usize) -> (Vec<Line<'static>>, usize) {
     // Cells a field's value may take: what is left of the row after the marker, the label and the gap.
     let room = width.saturating_sub(2 + LABEL_WIDTH + 2);
     let mut lines = vec![heading(screen.section.title()), Line::default()];
+    // The line the cursor stands on, which is what the scroll is measured against.
+    let mut cursor_line = 0;
     if !screen.section_ready() {
         let text = if screen.unsupported && screen.section != TuiSection::Speed {
             TOO_OLD
@@ -295,7 +303,7 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> Vec<Line<'static>> {
         } else {
             muted(text)
         });
-        return lines;
+        return (lines, cursor_line);
     }
     let fields = screen.focus == Focus::Fields;
     let editing = screen.editing;
@@ -305,6 +313,9 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> Vec<Line<'static>> {
             let rows = form.rows();
             let at = rows[form.row.min(rows.len() - 1)];
             let on = |row: DownloadsRow| fields && at == row;
+            if at == DownloadsRow::Default {
+                cursor_line = lines.len();
+            }
             lines.push(field(
                 "Default folder",
                 &form.default_dir,
@@ -313,6 +324,9 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> Vec<Line<'static>> {
                 false,
                 room,
             ));
+            if at == DownloadsRow::Unfinished {
+                cursor_line = lines.len();
+            }
             lines.push(field(
                 "Unfinished folder",
                 &form.unfinished_dir,
@@ -321,11 +335,17 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> Vec<Line<'static>> {
                 false,
                 room,
             ));
+            if at == DownloadsRow::Paused {
+                cursor_line = lines.len();
+            }
             lines.push(switch(
                 "Start torrents paused",
                 form.paused,
                 on(DownloadsRow::Paused),
             ));
+            if at == DownloadsRow::Watch {
+                cursor_line = lines.len();
+            }
             lines.push(field(
                 "Watch folder",
                 &form.watch_dir,
@@ -338,6 +358,9 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> Vec<Line<'static>> {
                 lines.push(problem(text));
             }
             if form.editable {
+                if at == DownloadsRow::Program {
+                    cursor_line = lines.len();
+                }
                 lines.push(field(
                     "Run a program on completion",
                     &form.program,
@@ -347,6 +370,9 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> Vec<Line<'static>> {
                     room,
                 ));
             } else {
+                if at == DownloadsRow::Program {
+                    cursor_line = lines.len();
+                }
                 let mut spans = label("Run a program on completion", false);
                 let shown = if form.program.text.is_empty() {
                     "none".to_string()
@@ -364,11 +390,15 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> Vec<Line<'static>> {
                 lines.push(problem(text));
             }
             lines.push(Line::default());
+            if at == DownloadsRow::Save {
+                cursor_line = lines.len();
+            }
             lines.push(save_row(on(DownloadsRow::Save), screen.saving()));
         }
         TuiSection::Speed => {
             let form = &screen.speed;
-            let on = |row: usize| fields && form.row == row;
+            let at = form.current();
+            let on = |row: SpeedRow| fields && at == row;
             let names = [
                 "Download limit KiB/s",
                 "Upload limit KiB/s",
@@ -377,26 +407,98 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> Vec<Line<'static>> {
                 "Active total",
             ];
             for (index, name) in names.iter().enumerate() {
+                let row = normal_row(index);
                 if index == 2 {
                     lines.push(Line::default());
                     lines.push(heading("Queue"));
                 }
+                if at == row {
+                    cursor_line = lines.len();
+                }
                 lines.push(field(
                     name,
                     &form.fields[index],
-                    on(index),
+                    on(row),
                     editing,
-                    form.invalid == Some(index),
+                    form.invalid == Some(row),
                     room,
                 ));
             }
             lines.push(muted("  0 or nothing means unlimited"));
+            if form.alt_visible {
+                lines.push(Line::default());
+                lines.push(heading("Alternative limits"));
+                if at == SpeedRow::AltDownload {
+                    cursor_line = lines.len();
+                }
+                lines.push(field(
+                    "Alternative download limit KiB/s",
+                    &form.alt_download,
+                    on(SpeedRow::AltDownload),
+                    editing,
+                    form.invalid == Some(SpeedRow::AltDownload),
+                    room,
+                ));
+                if at == SpeedRow::AltUpload {
+                    cursor_line = lines.len();
+                }
+                lines.push(field(
+                    "Alternative upload limit KiB/s",
+                    &form.alt_upload,
+                    on(SpeedRow::AltUpload),
+                    editing,
+                    form.invalid == Some(SpeedRow::AltUpload),
+                    room,
+                ));
+                lines.push(Line::default());
+                lines.push(heading("Schedule"));
+                if at == SpeedRow::ScheduleEnabled {
+                    cursor_line = lines.len();
+                }
+                lines.push(switch(
+                    "Switch on a schedule",
+                    form.schedule_enabled,
+                    on(SpeedRow::ScheduleEnabled),
+                ));
+                if at == SpeedRow::From {
+                    cursor_line = lines.len();
+                }
+                lines.push(field(
+                    "From",
+                    &form.from,
+                    on(SpeedRow::From),
+                    editing,
+                    form.invalid == Some(SpeedRow::From),
+                    room,
+                ));
+                if at == SpeedRow::To {
+                    cursor_line = lines.len();
+                }
+                lines.push(field(
+                    "To",
+                    &form.to,
+                    on(SpeedRow::To),
+                    editing,
+                    form.invalid == Some(SpeedRow::To),
+                    room,
+                ));
+                for (index, name) in DAY_NAMES.iter().enumerate() {
+                    let row = SpeedRow::Day(index);
+                    if at == row {
+                        cursor_line = lines.len();
+                    }
+                    lines.push(switch(name, form.days[index], on(row)));
+                }
+            }
             lines.push(Line::default());
-            lines.push(save_row(on(SPEED_SAVE_ROW), screen.saving()));
+            if at == SpeedRow::Save {
+                cursor_line = lines.len();
+            }
+            lines.push(save_row(on(SpeedRow::Save), screen.saving()));
         }
-        TuiSection::Proxy => proxy_lines(&mut lines, screen, width, room),
+        TuiSection::Proxy => proxy_lines(&mut lines, screen, width, room, &mut cursor_line),
     }
-    lines
+    (lines, cursor_line)
 }
 
 /// `text` broken into muted lines no wider than `width`, each indented two cells.
@@ -465,7 +567,13 @@ fn password_row(form: &Masked, saved: bool, on_row: bool, editing: bool) -> Line
     Line::from(spans)
 }
 
-fn proxy_lines(lines: &mut Vec<Line<'static>>, screen: &SettingsScreen, width: usize, room: usize) {
+fn proxy_lines(
+    lines: &mut Vec<Line<'static>>,
+    screen: &SettingsScreen,
+    width: usize,
+    room: usize,
+    cursor_line: &mut usize,
+) {
     let form = &screen.proxy;
     let fields = screen.focus == Focus::Fields;
     let editing = screen.editing;
@@ -491,8 +599,14 @@ fn proxy_lines(lines: &mut Vec<Line<'static>>, screen: &SettingsScreen, width: u
         ProxyType::Socks5 => "SOCKS5",
         _ => "None",
     };
+    if at == ProxyRow::Type {
+        *cursor_line = lines.len();
+    }
     lines.push(choice_row("Proxy type", kind, on(ProxyRow::Type)));
     if set {
+        if at == ProxyRow::Host {
+            *cursor_line = lines.len();
+        }
         lines.push(field(
             "Host",
             &form.host,
@@ -501,6 +615,9 @@ fn proxy_lines(lines: &mut Vec<Line<'static>>, screen: &SettingsScreen, width: u
             form.invalid == Some(ProxyRow::Host),
             room,
         ));
+        if at == ProxyRow::Port {
+            *cursor_line = lines.len();
+        }
         lines.push(field(
             "Port",
             &form.port,
@@ -509,6 +626,9 @@ fn proxy_lines(lines: &mut Vec<Line<'static>>, screen: &SettingsScreen, width: u
             form.invalid == Some(ProxyRow::Port),
             room,
         ));
+        if at == ProxyRow::User {
+            *cursor_line = lines.len();
+        }
         lines.push(field(
             "User name",
             &form.username,
@@ -517,6 +637,9 @@ fn proxy_lines(lines: &mut Vec<Line<'static>>, screen: &SettingsScreen, width: u
             false,
             room,
         ));
+        if at == ProxyRow::Password {
+            *cursor_line = lines.len();
+        }
         lines.push(password_row(
             &form.password,
             form.shows_saved(),
@@ -537,6 +660,9 @@ fn proxy_lines(lines: &mut Vec<Line<'static>>, screen: &SettingsScreen, width: u
             lines.extend(wrapped(explanation, width, theme::INK_400));
         }
         if rows.contains(&ProxyRow::ClearPassword) {
+            if at == ProxyRow::ClearPassword {
+                *cursor_line = lines.len();
+            }
             let style = if on(ProxyRow::ClearPassword) {
                 Style::new().fg(theme::INK_950).bg(theme::INK_50)
             } else {
@@ -554,6 +680,9 @@ fn proxy_lines(lines: &mut Vec<Line<'static>>, screen: &SettingsScreen, width: u
         }
     }
     lines.push(Line::default());
+    if at == ProxyRow::Save {
+        *cursor_line = lines.len();
+    }
     let mut save = save_row(on(ProxyRow::Save), screen.saving());
     if form.needs_password() {
         // Save is off until the password is typed or cleared.

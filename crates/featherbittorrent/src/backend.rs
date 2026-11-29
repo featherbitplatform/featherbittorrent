@@ -23,6 +23,8 @@ use fbtt_core::{
     Snapshot,
 };
 use fbtt_tui::{ConnectTarget, Model};
+
+use crate::switch::send_actions;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
@@ -136,7 +138,9 @@ impl Backend {
         parts.commands.send(Command::Shutdown);
         show(model);
         while let Ok(notice) = parts.notices.try_recv() {
-            model.push_notice(notice, Instant::now());
+            // The settings screen may owe the backend one command while it is stopping: send it.
+            let actions = model.push_notice(notice, Instant::now());
+            send_actions(model, actions, &parts.commands);
             show(model);
         }
         // Every channel gone is the same as `Shutdown` to a backend that never got one.

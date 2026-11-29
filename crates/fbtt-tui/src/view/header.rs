@@ -58,6 +58,16 @@ fn connection_line(snap: &Snapshot) -> Line<'static> {
         line.spans
             .push(Span::styled("  S: Proxy", Style::new().fg(theme::INK_400)));
     }
+    // The alternative limits, when they are in force, are said after the proxy: the header is
+    // where the engine's state is read, and a narrow terminal keeps the error the person has to
+    // act on. The state comes from the snapshot and never from a guess.
+    if snap.alt_speed == Some(true) {
+        line.spans.push(Span::raw("  "));
+        line.spans.push(Span::styled(
+            "Alternative limits on",
+            Style::new().fg(theme::VIOLET_400),
+        ));
+    }
     line
 }
 

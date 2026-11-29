@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fbtt_core::proxy::ProxyHealth;
 use fbtt_core::{
-    Command, DownloadsChange, DownloadsView, LiveLimits, Notice, OnCompleteSet, PasswordChange,
-    PasswordStorage, ProxyChange, ProxyType, ProxyView, SettingsChange, SettingsCommand,
-    SettingsState, SettingsView, Snapshot,
+    AltSpeedConfig, ClockTime, Command, Day, DownloadsChange, DownloadsView, LiveLimits, Notice,
+    OnCompleteSet, PasswordChange, PasswordStorage, ProxyChange, ProxyType, ProxyView, Schedule,
+    SettingsChange, SettingsCommand, SettingsProblem, SettingsState, SettingsView, Snapshot,
+    validate_alt_speed,
 };
 
 use crate::modal::{Input, Masked, type_into, type_into_masked};
@@ -107,10 +108,46 @@ enum SentValues {
     /// The five speed texts, and the limits themselves when they went out through `SetLimits`, which
     /// the backend does not acknowledge: the next snapshot that carries them is the answer.
     Speed([String; 5], Option<LiveLimits>),
+    /// The alternative half's values, the same way a Speed save carries the five.
+    AltSpeed(AltValues),
     /// The downloads texts and the switch.
     Downloads([String; 4], bool),
     /// The proxy's texts, and what was done with the password. Never the password itself.
     Proxy(ProxyBase, PasswordSent),
+}
+
+/// What a notice did to the screen: whether the screen should close, and the command it owes
+/// the backend. The command is the alternative change, sent once the normal change has been
+/// answered well.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NoticeAnswer {
+    /// The screen is closed.
+    pub close: bool,
+    /// The command the screen owes the backend.
+    pub command: Option<Command>,
+}
+
+impl NoticeAnswer {
+    fn stay() -> NoticeAnswer {
+        NoticeAnswer {
+            close: false,
+            command: None,
+        }
+    }
+
+    fn close() -> NoticeAnswer {
+        NoticeAnswer {
+            close: true,
+            command: None,
+        }
+    }
+
+    fn send(command: Command) -> NoticeAnswer {
+        NoticeAnswer {
+            close: false,
+            command: Some(command),
+        }
+    }
 }
 
 /// What a proxy save did with the password, without holding it.
@@ -152,24 +189,96 @@ pub(crate) enum DownloadsRow {
     Save,
 }
 
-/// The rates and queue counts, as five fields.
+/// One row of the Speed section a cursor can stand on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpeedRow {
+    /// The five running-rate and queue-count fields.
+    Download,
+    Upload,
+    ActiveDownloads,
+    ActiveSeeds,
+    ActiveTotal,
+    /// The alternative pair, only when the snapshot knows the switch.
+    AltDownload,
+    AltUpload,
+    /// The schedule's switch.
+    ScheduleEnabled,
+    /// The window's start, typed as `HH:MM`.
+    From,
+    /// The window's end, typed as `HH:MM`.
+    To,
+    /// A day, 0 is Monday to 6 is Sunday.
+    Day(usize),
+    Save,
+}
+
+/// The row of the five normal fields `index` holds.
+pub(crate) fn normal_row(index: usize) -> SpeedRow {
+    match index {
+        0 => SpeedRow::Download,
+        1 => SpeedRow::Upload,
+        2 => SpeedRow::ActiveDownloads,
+        3 => SpeedRow::ActiveSeeds,
+        _ => SpeedRow::ActiveTotal,
+    }
+}
+
+/// The seven days, Monday first, as the rows name them.
+pub(crate) const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+/// The seven days, Monday first, as the config names them.
+const DAYS: [Day; 7] = [
+    Day::Mon,
+    Day::Tue,
+    Day::Wed,
+    Day::Thu,
+    Day::Fri,
+    Day::Sat,
+    Day::Sun,
+];
+
+/// The values of the alternative half as a form was filled with them, and as a save carried them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AltValues {
+    download: String,
+    upload: String,
+    enabled: bool,
+    from: String,
+    to: String,
+    days: [bool; 7],
+}
+
+/// The rates and queue counts, and the alternative pair and its schedule, as fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SpeedForm {
     /// Download, upload, active downloads, active seeds, active total.
     pub(crate) fields: [Input; 5],
-    /// The texts the fields were filled with.
+    /// The alternative rates, typed like the normal pair.
+    pub(crate) alt_download: Input,
+    pub(crate) alt_upload: Input,
+    /// The schedule's switch.
+    pub(crate) schedule_enabled: bool,
+    /// The window's start, typed as `HH:MM`.
+    pub(crate) from: Input,
+    /// The window's end, typed as `HH:MM`.
+    pub(crate) to: Input,
+    /// The days the window covers, Monday first.
+    pub(crate) days: [bool; 7],
+    /// The switch the form was filled with: the saved section carries it.
+    pub(crate) active: bool,
+    /// Whether the alternative rows are shown: the snapshot knows the switch.
+    pub(crate) alt_visible: bool,
+    /// The texts the normal fields were filled with.
     base: [String; 5],
-    /// The field refused last, drawn red.
-    pub(crate) invalid: Option<usize>,
-    /// The row the cursor is on: the five fields, then `Save`.
+    /// The alternative values the form was filled with.
+    alt_base: AltValues,
+    /// The row refused last, drawn red.
+    pub(crate) invalid: Option<SpeedRow>,
+    /// The row the cursor is on, as an index into [`SpeedForm::rows`].
     pub(crate) row: usize,
 }
 
-/// Which row of the speed section is `Save`.
-pub(crate) const SPEED_SAVE_ROW: usize = 5;
-
 impl SpeedForm {
-    fn new(limits: &LiveLimits) -> SpeedForm {
+    fn new(limits: &LiveLimits, alt: Option<&AltSpeedConfig>) -> SpeedForm {
         let count = |count: Option<usize>| count.map_or(String::new(), |count| count.to_string());
         let texts = [
             limits.download_kib.to_string(),
@@ -178,11 +287,76 @@ impl SpeedForm {
             count(limits.active_seeds),
             count(limits.active_total),
         ];
+        let default_alt = AltSpeedConfig::default();
+        let alt = alt.unwrap_or(&default_alt);
+        let from = clock_time_text(alt.schedule.from);
+        let to = clock_time_text(alt.schedule.to);
+        let days = days_to_bools(&alt.schedule.days);
         SpeedForm {
             fields: texts.clone().map(Input::new),
+            alt_download: Input::new(alt.download_kib.to_string()),
+            alt_upload: Input::new(alt.upload_kib.to_string()),
+            schedule_enabled: alt.schedule.enabled,
+            from: Input::new(from.clone()),
+            to: Input::new(to.clone()),
+            days,
+            active: alt.active,
+            alt_visible: false,
             base: texts,
+            alt_base: AltValues {
+                download: alt.download_kib.to_string(),
+                upload: alt.upload_kib.to_string(),
+                enabled: alt.schedule.enabled,
+                from,
+                to,
+                days,
+            },
             invalid: None,
             row: 0,
+        }
+    }
+
+    /// The rows the cursor visits: the five normal fields, the alternative fields when the
+    /// snapshot knows the switch, then `Save`.
+    pub(crate) fn rows(&self) -> Vec<SpeedRow> {
+        let mut rows = vec![
+            SpeedRow::Download,
+            SpeedRow::Upload,
+            SpeedRow::ActiveDownloads,
+            SpeedRow::ActiveSeeds,
+            SpeedRow::ActiveTotal,
+        ];
+        if self.alt_visible {
+            rows.push(SpeedRow::AltDownload);
+            rows.push(SpeedRow::AltUpload);
+            rows.push(SpeedRow::ScheduleEnabled);
+            rows.push(SpeedRow::From);
+            rows.push(SpeedRow::To);
+            for day in 0..7 {
+                rows.push(SpeedRow::Day(day));
+            }
+        }
+        rows.push(SpeedRow::Save);
+        rows
+    }
+
+    pub(crate) fn current(&self) -> SpeedRow {
+        let rows = self.rows();
+        rows[self.row.min(rows.len() - 1)]
+    }
+
+    fn input_mut(&mut self, row: SpeedRow) -> Option<&mut Input> {
+        match row {
+            SpeedRow::Download => Some(&mut self.fields[0]),
+            SpeedRow::Upload => Some(&mut self.fields[1]),
+            SpeedRow::ActiveDownloads => Some(&mut self.fields[2]),
+            SpeedRow::ActiveSeeds => Some(&mut self.fields[3]),
+            SpeedRow::ActiveTotal => Some(&mut self.fields[4]),
+            SpeedRow::AltDownload => Some(&mut self.alt_download),
+            SpeedRow::AltUpload => Some(&mut self.alt_upload),
+            SpeedRow::From => Some(&mut self.from),
+            SpeedRow::To => Some(&mut self.to),
+            _ => None,
         }
     }
 
@@ -190,8 +364,27 @@ impl SpeedForm {
         self.fields.clone().map(|field| field.text)
     }
 
-    fn dirty(&self) -> bool {
+    fn alt_values(&self) -> AltValues {
+        AltValues {
+            download: self.alt_download.text.clone(),
+            upload: self.alt_upload.text.clone(),
+            enabled: self.schedule_enabled,
+            from: self.from.text.clone(),
+            to: self.to.text.clone(),
+            days: self.days,
+        }
+    }
+
+    fn normal_dirty(&self) -> bool {
         self.values() != self.base
+    }
+
+    fn alt_dirty(&self) -> bool {
+        self.alt_visible && self.alt_values() != self.alt_base
+    }
+
+    fn dirty(&self) -> bool {
+        self.normal_dirty() || self.alt_dirty()
     }
 
     fn discard(&mut self) {
@@ -199,6 +392,12 @@ impl SpeedForm {
         for (field, base) in self.fields.iter_mut().zip(&self.base) {
             *field = Input::new(base.clone());
         }
+        self.alt_download = Input::new(self.alt_base.download.clone());
+        self.alt_upload = Input::new(self.alt_base.upload.clone());
+        self.schedule_enabled = self.alt_base.enabled;
+        self.from = Input::new(self.alt_base.from.clone());
+        self.to = Input::new(self.alt_base.to.clone());
+        self.days = self.alt_base.days;
         self.invalid = None;
         self.row = row;
     }
@@ -208,7 +407,7 @@ impl SpeedForm {
         let mut values = [0u64; 5];
         for (index, field) in self.fields.iter().enumerate() {
             let Some(value) = number(&field.text) else {
-                self.invalid = Some(index);
+                self.invalid = Some(normal_row(index));
                 self.row = index;
                 return None;
             };
@@ -222,6 +421,81 @@ impl SpeedForm {
             active_total: queue_count(values[4]),
         })
     }
+
+    /// The alternative section as a change, or the row it was refused on and the line to answer it
+    /// with: the rates and the window are checked here, and the day list through the core's own
+    /// check, so the line a person reads is the same one the backend would answer with. A refused
+    /// field is marked and the cursor is moved to it, the same way the five normal fields are.
+    fn alt_config(&mut self) -> Result<AltSpeedConfig, (Option<SpeedRow>, Option<&'static str>)> {
+        let download = number(&self.alt_download.text);
+        let upload = number(&self.alt_upload.text);
+        if download.is_none() || upload.is_none() {
+            let row = if download.is_none() {
+                SpeedRow::AltDownload
+            } else {
+                SpeedRow::AltUpload
+            };
+            self.mark(row);
+            return Err((Some(row), None));
+        }
+        let from = ClockTime::parse(&self.from.text);
+        let to = ClockTime::parse(&self.to.text);
+        if from.is_none() || to.is_none() {
+            let row = if from.is_none() {
+                SpeedRow::From
+            } else {
+                SpeedRow::To
+            };
+            self.mark(row);
+            return Err((Some(row), Some(SettingsProblem::BadClockTime.message())));
+        }
+        let config = AltSpeedConfig {
+            download_kib: download.unwrap(),
+            upload_kib: upload.unwrap(),
+            active: self.active,
+            schedule: Schedule {
+                enabled: self.schedule_enabled,
+                from: from.unwrap(),
+                to: to.unwrap(),
+                days: days_from_bools(&self.days),
+            },
+        };
+        // The day list has no field to mark: the line says why and the cursor stays where it is.
+        validate_alt_speed(&config).map_err(|problem| (None, Some(problem.message())))?;
+        Ok(config)
+    }
+
+    /// Marks the row and moves the cursor to it, the way the five normal fields are marked.
+    fn mark(&mut self, row: SpeedRow) {
+        self.invalid = Some(row);
+        self.row = self.rows().iter().position(|r| *r == row).unwrap_or(0);
+    }
+}
+
+/// The window's times, as the text fields hold them: two digits, a colon and two digits, the
+/// way the core prints them.
+fn clock_time_text(time: ClockTime) -> String {
+    format!("{:02}:{:02}", time.hour, time.minute)
+}
+
+/// The days of a schedule as seven switches, Monday first.
+fn days_to_bools(days: &[Day]) -> [bool; 7] {
+    let mut bools = [false; 7];
+    for &day in days {
+        if let Some(index) = DAYS.iter().position(|d| *d == day) {
+            bools[index] = true;
+        }
+    }
+    bools
+}
+
+/// The seven switches as a day list, Monday to Sunday, whatever order they were switched in.
+fn days_from_bools(bools: &[bool; 7]) -> Vec<Day> {
+    DAYS.iter()
+        .zip(bools)
+        .filter(|(_, on)| **on)
+        .map(|(day, _)| *day)
+        .collect()
 }
 
 /// The downloads section: three folders, a switch and a program.
@@ -640,7 +914,7 @@ impl SettingsScreen {
         let mut screen = SettingsScreen {
             section: TuiSection::Downloads,
             focus: Focus::List,
-            speed: SpeedForm::new(&zero_limits()),
+            speed: SpeedForm::new(&zero_limits(), None),
             downloads: DownloadsForm::new(&empty_downloads()),
             proxy: ProxyForm::new(&empty_proxy()),
             health: ProxyHealth::Off,
@@ -676,6 +950,19 @@ impl SettingsScreen {
     /// Takes in a new snapshot: refreshes the settings, and fills Speed from the running limits when
     /// the server has no settings routes to read them from.
     pub(crate) fn sync(&mut self, snap: &Snapshot) {
+        // The alternative rows show only while the server has settings routes and the snapshot
+        // knows the switch; either way, Speed saves as it always did.
+        let unsupported = matches!(snap.settings, SettingsState::Unsupported);
+        let was_visible = self.speed.alt_visible;
+        self.speed.alt_visible = !unsupported && snap.alt_speed.is_some();
+        // A snapshot that hides the alternative rows leaves the cursor past the end of the rows
+        // that remain: pull it back, or Up moves nothing for several presses.
+        if was_visible != self.speed.alt_visible {
+            let last = self.speed.rows().len() - 1;
+            if self.speed.row > last {
+                self.speed.row = last;
+            }
+        }
         self.refresh(&snap.settings);
         self.health = snap.proxy.clone();
         if self.unsupported {
@@ -685,11 +972,11 @@ impl SettingsScreen {
                 ..
             }) = &self.in_flight
                 && *limits == snap.limits
-                && self.complete_save()
+                && self.complete_save().close
             {
                 self.close_requested = true;
             }
-            self.fill_speed(&snap.limits);
+            self.fill_speed(&snap.limits, None);
         }
     }
 
@@ -712,7 +999,7 @@ impl SettingsScreen {
     }
 
     fn fill(&mut self, view: &SettingsView) {
-        self.fill_speed(&view.speed);
+        self.fill_speed(&view.speed, Some(&view.alt_speed));
         let fresh = DownloadsForm::new(&view.downloads);
         // Unchanged values leave the form alone, so a snapshot every second does not move the cursor
         // out from under somebody typing.
@@ -743,13 +1030,25 @@ impl SettingsScreen {
         self.load_error = None;
     }
 
-    fn fill_speed(&mut self, limits: &LiveLimits) {
-        let fresh = SpeedForm::new(limits);
-        if !self.speed.dirty() && (!self.speed_loaded || fresh.base != self.speed.base) {
+    fn fill_speed(&mut self, limits: &LiveLimits, alt: Option<&AltSpeedConfig>) {
+        let fresh = SpeedForm::new(limits, alt);
+        if !self.speed.dirty()
+            && (!self.speed_loaded
+                || fresh.base != self.speed.base
+                || fresh.alt_base != self.speed.alt_base)
+        {
+            let row = self.speed.row;
+            let alt_visible = self.speed.alt_visible;
             self.speed = SpeedForm {
-                row: self.speed.row,
+                row,
+                alt_visible,
                 ..fresh
             };
+        }
+        // The switch is not a row: it is never typed, and the form carries the switch the
+        // snapshot says, not the one it was filled with.
+        if let Some(alt) = alt {
+            self.speed.active = alt.active;
         }
         self.speed_loaded = true;
         self.load_error = None;
@@ -913,7 +1212,7 @@ impl SettingsScreen {
     fn row_count(&self) -> usize {
         match self.section {
             TuiSection::Downloads => self.downloads.rows().len(),
-            TuiSection::Speed => SPEED_SAVE_ROW + 1,
+            TuiSection::Speed => self.speed.rows().len(),
             TuiSection::Proxy => self.proxy.rows().len(),
         }
     }
@@ -983,6 +1282,20 @@ impl SettingsScreen {
         {
             self.downloads.paused = !self.downloads.paused;
             self.error = None;
+            return;
+        }
+        if self.section == TuiSection::Speed {
+            match self.speed.current() {
+                SpeedRow::ScheduleEnabled => {
+                    self.speed.schedule_enabled = !self.speed.schedule_enabled;
+                    self.error = None;
+                }
+                SpeedRow::Day(day) => {
+                    self.speed.days[day] = !self.speed.days[day];
+                    self.error = None;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1001,12 +1314,11 @@ impl SettingsScreen {
                 DownloadsRow::Paused => self.toggle(),
                 _ => self.editing = true,
             },
-            TuiSection::Speed => {
-                if self.speed.row == SPEED_SAVE_ROW {
-                    return self.save(None);
-                }
-                self.editing = true;
-            }
+            TuiSection::Speed => match self.speed.current() {
+                SpeedRow::Save => return self.save(None),
+                SpeedRow::ScheduleEnabled | SpeedRow::Day(_) => self.toggle(),
+                _ => self.editing = true,
+            },
             TuiSection::Proxy => match self.proxy.current() {
                 ProxyRow::Save => return self.save(None),
                 ProxyRow::Type | ProxyRow::ClearPassword => self.toggle(),
@@ -1033,13 +1345,12 @@ impl SettingsScreen {
                             .is_some_and(|field| type_into(field, key))
                     }
                     TuiSection::Speed => {
-                        let at = self.speed.row;
+                        let row = self.speed.current();
                         let typed = self
                             .speed
-                            .fields
-                            .get_mut(at)
+                            .input_mut(row)
                             .is_some_and(|field| type_into(field, key));
-                        if typed && self.speed.invalid == Some(at) {
+                        if typed && self.speed.invalid == Some(row) {
                             self.speed.invalid = None;
                         }
                         typed
@@ -1103,17 +1414,56 @@ impl SettingsScreen {
                 let Some(limits) = self.speed.limits() else {
                     return ScreenAnswer::Stay;
                 };
-                if self.unsupported {
-                    // A server with no settings routes takes its limits the way it always did.
+                // The alternative half is checked here, before anything goes out: a rate that is
+                // not a number, a time that is not `HH:MM`, or a day list with nothing in it
+                // sends nothing and marks the field.
+                let alt = if self.speed.alt_dirty() {
+                    match self.speed.alt_config() {
+                        Ok(config) => Some((config, self.speed.alt_values())),
+                        Err((_, message)) => {
+                            if let Some(line) = message {
+                                self.error = Some(line.to_string());
+                            }
+                            return ScreenAnswer::Stay;
+                        }
+                    }
+                } else {
+                    None
+                };
+                if self.speed.normal_dirty() {
+                    // The normal half goes first; the alternative half, when it is dirty, goes
+                    // out after this save is answered well.
+                    if self.unsupported {
+                        // A server with no settings routes takes its limits the way it always did.
+                        (
+                            Command::SetLimits(limits),
+                            SentValues::Speed(self.speed.values(), Some(limits)),
+                        )
+                    } else {
+                        (
+                            Command::Settings(SettingsCommand::Save(SettingsChange::Speed(limits))),
+                            SentValues::Speed(self.speed.values(), None),
+                        )
+                    }
+                } else if let Some((config, values)) = alt {
+                    // Only the alternative half changed: it goes out as its own change.
                     (
-                        Command::SetLimits(limits),
-                        SentValues::Speed(self.speed.values(), Some(limits)),
+                        Command::Settings(SettingsCommand::Save(SettingsChange::AltSpeed(config))),
+                        SentValues::AltSpeed(values),
                     )
                 } else {
-                    (
-                        Command::Settings(SettingsCommand::Save(SettingsChange::Speed(limits))),
-                        SentValues::Speed(self.speed.values(), None),
-                    )
+                    // Nothing changed: as before, the normal change goes out.
+                    if self.unsupported {
+                        (
+                            Command::SetLimits(limits),
+                            SentValues::Speed(self.speed.values(), Some(limits)),
+                        )
+                    } else {
+                        (
+                            Command::Settings(SettingsCommand::Save(SettingsChange::Speed(limits))),
+                            SentValues::Speed(self.speed.values(), None),
+                        )
+                    }
                 }
             }
             TuiSection::Proxy => {
@@ -1146,13 +1496,17 @@ impl SettingsScreen {
     }
 
     /// A save was answered well: what it carried is what the section has saved now, and the form stays
-    /// dirty if it was edited since. Returns whether the screen should close.
-    fn complete_save(&mut self) -> bool {
+    /// dirty if it was edited since. The alternative change waits for the normal change's answer, and
+    /// the screen closes only once nothing is left unsaved.
+    fn complete_save(&mut self) -> NoticeAnswer {
         let Some(flight) = self.in_flight.take() else {
-            return false;
+            return NoticeAnswer::stay();
         };
+        let pending = flight.pending;
+        let was_speed = matches!(flight.sent, SentValues::Speed(..));
         match flight.sent {
             SentValues::Speed(values, _) => self.speed.base = values,
+            SentValues::AltSpeed(values) => self.speed.alt_base = values,
             SentValues::Downloads(texts, paused) => self.downloads.base = (texts, paused),
             SentValues::Proxy(base, password) => {
                 self.proxy.base = base;
@@ -1170,6 +1524,31 @@ impl SettingsScreen {
                 }
             }
         }
+        // The normal half was answered well: the alternative half, if it is still dirty, goes out
+        // now, and the screen does not close until it has been answered too.
+        if was_speed && self.speed.alt_visible && self.speed.alt_dirty() {
+            match self.speed.alt_config() {
+                Ok(config) => {
+                    let command =
+                        Command::Settings(SettingsCommand::Save(SettingsChange::AltSpeed(config)));
+                    self.in_flight = Some(InFlight {
+                        section: TuiSection::Speed,
+                        sent: SentValues::AltSpeed(self.speed.alt_values()),
+                        pending,
+                        started: None,
+                    });
+                    return NoticeAnswer::send(command);
+                }
+                Err((_, message)) => {
+                    // The field was edited while the save was out and is refused now: the
+                    // alternative half stays as typed, and the line says why.
+                    if let Some(line) = message {
+                        self.error = Some(line.to_string());
+                    }
+                    return NoticeAnswer::stay();
+                }
+            }
+        }
         // Edited since: the section still has unsaved changes, so the question that was waiting on
         // this save is asked again rather than answered.
         let clean = match flight.section {
@@ -1177,14 +1556,14 @@ impl SettingsScreen {
             TuiSection::Speed => !self.speed.dirty(),
             TuiSection::Proxy => !self.proxy.dirty(),
         };
-        match flight.pending {
-            Some(Pending::Leave) if clean => return true,
+        match pending {
+            Some(Pending::Leave) if clean => return NoticeAnswer::close(),
             Some(Pending::Section(section)) if clean => {
                 self.proceed(Pending::Section(section));
             }
             _ => {}
         }
-        false
+        NoticeAnswer::stay()
     }
 
     /// Counts the time a save has been waiting. After [`SAVE_TIMEOUT`] without an answer the screen
@@ -1206,19 +1585,19 @@ impl SettingsScreen {
         std::mem::take(&mut self.close_requested)
     }
 
-    /// What the backend said. True when the screen should close.
+    /// What the backend said: whether the screen should close, and the command it owes.
     ///
     /// While a save is out, the first `Saved.` or the first error is its answer and nothing else is:
     /// a line about another torrent is not about this form. A refused Load is shown where the loading
     /// line was.
-    pub(crate) fn on_notice(&mut self, notice: &Notice, now: Instant) -> bool {
+    pub(crate) fn on_notice(&mut self, notice: &Notice, now: Instant) -> NoticeAnswer {
         // An answer to a send that was given up on is not about the one that is out now.
         let answer = matches!(notice, Notice::Error(_) | Notice::SignInRefused(_))
             || matches!(notice, Notice::Info(text) if text == SAVED);
         self.settle_abandoned(now);
         if answer && !self.abandoned.is_empty() {
             self.abandoned.remove(0);
-            return false;
+            return NoticeAnswer::stay();
         }
         if self.in_flight.is_none() {
             if let Notice::Error(text) = notice
@@ -1229,17 +1608,17 @@ impl SettingsScreen {
             {
                 self.load_error = Some(text.clone());
             }
-            return false;
+            return NoticeAnswer::stay();
         }
         match notice {
-            Notice::Info(text) if text == SAVED => return self.complete_save(),
+            Notice::Info(text) if text == SAVED => self.complete_save(),
             Notice::Error(text) | Notice::SignInRefused(text) => {
                 self.in_flight = None;
                 self.error = Some(text.clone());
+                NoticeAnswer::stay()
             }
-            Notice::Info(_) | Notice::Play(_) => {}
+            Notice::Info(_) | Notice::Play(_) => NoticeAnswer::stay(),
         }
-        false
     }
 
     /// The unsaved-changes question's text, when it is being asked.
