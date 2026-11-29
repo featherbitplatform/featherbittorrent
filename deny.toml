@@ -53,6 +53,13 @@ ignore = [
     # the limb - which on the same machine is somebody who can read the key file anyway - so this is the
     # part of the notice this product does not act on. Revisit it when `ssh-key` can take 0.7.6.
     "RUSTSEC-2026-0387", # `crypto-bigint`: ES256 gateway logins sign with a P-256 key on this machine.
+    # The engine's copy (through `ed25519-dalek` 3) is on the fixed 5.1.0. What is left is 4.1.3, which
+    # the same pinned `ssh-key` 0.6 brings in through `ed25519-dalek` 2, and the 4.x line has no fixed
+    # release. The notice is about the AVX-512 backend, and in 4.0.0 to 4.1.3 that backend exists only
+    # when the crate is built with a nightly compiler: every build of this product is on stable
+    # (`rust-toolchain.toml`), so the affected code is not compiled in. Revisit it when `ssh-key` can
+    # take `ed25519-dalek` 3.
+    "RUSTSEC-2026-0620", # `curve25519-dalek` 4.1.3: its AVX-512 backend needs nightly; we build on stable.
 ]
 
 [bans]
