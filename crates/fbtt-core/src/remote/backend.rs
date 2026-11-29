@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::client::{
-    Command, Connection, Detail, DetailTab, LinkState, Notice, SettingsCommand, Snapshot,
-    TorrentId, Totals,
+    Command, Connection, Detail, DetailTab, LinkState, Notice, SettingsCommand, SettingsState,
+    Snapshot, TorrentId, Totals,
 };
 use crate::engine::map::clean;
 use crate::proxy::ProxyHealth;
@@ -23,6 +23,12 @@ use crate::remote::{BACKOFF, Backend, Gate, REFRESH, SLOW_REFRESH, map};
 
 /// How often a connected backend asks the server for its proxy health.
 const PROXY_EVERY: Duration = Duration::from_secs(5);
+
+/// How often a connected backend re-reads the settings for the one setting on a server that moves
+/// by itself - the alternative pair, which its schedule flips on the server's own clock. A minute
+/// is the finest spacing a schedule can have (see [`crate::alt_speed::SCHEDULER_TICK`]), so a
+/// minute is enough for a watcher to be a minute late at worst, and the read costs one request.
+const SETTINGS_EVERY: Duration = Duration::from_secs(60);
 
 impl Backend {
     /// Answers commands and keeps the snapshot fresh until asked to stop, or until nobody is watching any
@@ -224,6 +230,10 @@ impl Backend {
         }
 
         self.poll_proxy(Instant::now()).await;
+        // The alternative pair, on its own quiet clock: it is the one setting on this server that
+        // can change by itself, and the view is the only route that carries its answer (see
+        // [`Self::poll_alt_speed`]).
+        self.poll_alt_speed(Instant::now()).await;
 
         let (torrents, totals) = map::rows(&torrents, &mut self.stalled, Instant::now());
         self.torrents = torrents;
@@ -239,6 +249,29 @@ impl Backend {
             None => None,
         };
         Ok(())
+    }
+
+    /// Asks the server for its settings, at most once in [`SETTINGS_EVERY`], and only from a round
+    /// that has just read the table, so it is only ever asked while the link is up.
+    ///
+    /// The alternative pair is the one setting on a server that changes on its own: a schedule the
+    /// server's own clock runs moves the switch while this client just watches, and the settings
+    /// view is the only route that carries its answer. The proxy gets the same treatment from its
+    /// own little route; this one has none, so the question is the settings read itself - asked
+    /// `quiet`, because nobody asked it: it refreshes a field, and a server that cannot answer it
+    /// (one from before the settings routes) says nothing about it either. An error keeps the last
+    /// answer, and a `404` marks the server [`Unsupported`](crate::SettingsState::Unsupported),
+    /// which stops the asking: there is nothing on that server to keep current.
+    pub(crate) async fn poll_alt_speed(&mut self, now: Instant) {
+        if matches!(self.settings, SettingsState::Unsupported)
+            || self
+                .settings_polled
+                .is_some_and(|at| now.duration_since(at) < SETTINGS_EVERY)
+        {
+            return;
+        }
+        self.settings_polled = Some(now);
+        self.settings_round(SettingsCommand::Load, true).await;
     }
 
     /// Asks the server how its proxy is doing, at most once in [`PROXY_EVERY`], and only from a round that
@@ -342,6 +375,13 @@ impl Backend {
             dirs: self.dirs.clone(),
             devices: self.devices.clone(),
             settings: self.settings.clone(),
+            // The switch, read off the settings this connection last got: `Some` with a view,
+            // `None` while it has not loaded or on a server that has no settings routes at all
+            // (see [`Snapshot::alt_speed`]).
+            alt_speed: match &self.settings {
+                SettingsState::Loaded(view) => Some(view.alt_speed.active),
+                SettingsState::NotLoaded | SettingsState::Unsupported => None,
+            },
             proxy: self.proxy.clone(),
         });
         if next == self.published {
@@ -417,6 +457,7 @@ mod tests {
             devices: None,
             settings: SettingsState::NotLoaded,
             settings_asked: false,
+            settings_polled: None,
             proxy: ProxyHealth::Off,
             proxy_old: false,
             proxy_polled: None,
@@ -568,6 +609,7 @@ mod tests {
             devices: None,
             settings: SettingsState::NotLoaded,
             settings_asked: false,
+            settings_polled: None,
             proxy: ProxyHealth::Off,
             proxy_old: false,
             proxy_polled: None,

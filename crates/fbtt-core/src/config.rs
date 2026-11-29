@@ -49,6 +49,10 @@ const TEMP_FILE_SUFFIX: &str = ".tmp";
 /// One KiB and one MiB, in the bytes per second and bytes the engine counts in.
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
+/// The refusal a time that is not in that shape earns, in the file and in a settings change.
+pub(crate) const BAD_CLOCK_TIME: &str = "Write the time as HH:MM, from 00:00 to 23:59.";
+/// The refusal a schedule with no days earns.
+pub(crate) const NO_DAYS: &str = "Choose at least one day.";
 /// The most extra arguments a media player may be handed before the file is refused:
 /// a playlist's arguments, and the player's own, are one line a hostile file must not fill.
 const MAX_PLAYER_ARGS: usize = 32;
@@ -224,6 +228,193 @@ impl Default for Limits {
             active_seeds: queue.active_seeds,
             active_total: queue.active_limit,
         }
+    }
+}
+
+/// A day of the week, named the way the config file and the API name it: lower case, three letters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Day {
+    /// Monday.
+    Mon,
+    /// Tuesday.
+    Tue,
+    /// Wednesday.
+    Wed,
+    /// Thursday.
+    Thu,
+    /// Friday.
+    Fri,
+    /// Saturday.
+    Sat,
+    /// Sunday.
+    Sun,
+}
+
+/// All seven days, in order: the days list a schedule gets when it names none.
+fn all_days() -> Vec<Day> {
+    vec![
+        Day::Mon,
+        Day::Tue,
+        Day::Wed,
+        Day::Thu,
+        Day::Fri,
+        Day::Sat,
+        Day::Sun,
+    ]
+}
+
+/// A time of day, to the minute, in local time.
+///
+/// In the config file and in a request body a time is exactly `HH:MM`, two digits, a colon and
+/// two digits, so `7:5` and `24:00` are refused rather than forgiven. Like the engine's own
+/// `schedule:` times of day, this carries no timezone: the schedule's hours are the machine's
+/// own, and a machine that moves between zones keeps the clock reading and not the absolute hour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ClockTime {
+    /// The hour on a 24-hour clock, 0 to 23.
+    pub hour: u8,
+    /// The minute, 0 to 59.
+    pub minute: u8,
+}
+
+impl ClockTime {
+    /// Parses exactly `HH:MM`: two digits, a colon and two digits. Anything else, including a
+    /// one-digit hour, an hour past 23 or a minute past 59, is refused.
+    fn parse(s: &str) -> Option<ClockTime> {
+        let (hour, minute) = s.split_once(':')?;
+        if hour.len() != 2 || minute.len() != 2 {
+            return None;
+        }
+        let hour: u8 = hour.parse().ok()?;
+        let minute: u8 = minute.parse().ok()?;
+        if hour > 23 || minute > 59 {
+            return None;
+        }
+        Some(ClockTime { hour, minute })
+    }
+}
+
+/// The window's default start, 08:00.
+fn default_from() -> ClockTime {
+    ClockTime { hour: 8, minute: 0 }
+}
+
+/// The window's default end, 20:00.
+fn default_to() -> ClockTime {
+    ClockTime {
+        hour: 20,
+        minute: 0,
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ClockTime {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<ClockTime, D::Error> {
+        let s = String::deserialize(d)?;
+        ClockTime::parse(&s).ok_or_else(|| serde::de::Error::custom(BAD_CLOCK_TIME))
+    }
+}
+
+impl serde::Serialize for ClockTime {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        // Two digits per part, the way the shape asks for them; a saved file reads back the same.
+        s.serialize_str(&format!("{:02}:{:02}", self.hour, self.minute))
+    }
+}
+
+/// Which part of which days the alternative limits are the active ones.
+///
+/// A window that ends before it starts, `from: "22:00"` to `to: "06:00"`, belongs to the day it
+/// starts on: it covers that day's evening and the next day's morning. Equal times cover the
+/// whole listed day. The arithmetic itself is [`crate::alt_speed::in_window`].
+///
+/// A partial section takes the whole schedule's defaults part by part, like every other section
+/// here. An empty `days:` list parses - a file written by a person is not a refusal - and is
+/// refused wherever a change is checked ([`crate::validate_alt_speed`]), because a window on no
+/// days is a window that can never open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Schedule {
+    /// Whether the window decides anything at all. Off is the same as never having a schedule:
+    /// the alternative limits are then whatever the switch last left them at.
+    pub enabled: bool,
+    /// The first minute of the window, local time.
+    #[serde(default = "default_from")]
+    pub from: ClockTime,
+    /// The minute the window stops at: the window covers `from` and refuses `to`.
+    #[serde(default = "default_to")]
+    pub to: ClockTime,
+    /// The days the window applies on, named the way this file names them. At least one, or the
+    /// change that carries it is refused.
+    #[serde(default = "all_days")]
+    pub days: Vec<Day>,
+}
+
+/// The defaults a schedule gets when it is named with parts left out, and the whole default
+/// section besides: every day of the week between 08:00 and 20:00, so switching a schedule on is
+/// one flip and the default window is the waking hours.
+impl Default for Schedule {
+    fn default() -> Self {
+        Schedule {
+            enabled: false,
+            from: default_from(),
+            to: default_to(),
+            days: all_days(),
+        }
+    }
+}
+
+/// The alternative speed limits: a second pair of limits, and when they are the ones in force.
+///
+/// `active` is the single state, shared by the manual switch and the schedule: the scheduler
+/// writes it, the switch writes it, and the limits handed to the engine are derived from it
+/// ([`Config::engine_limits`]). The file is the record of it, so a restart lands where the
+/// machine was left, and a restart inside an open window starts active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AltSpeedConfig {
+    /// Alternative download rate cap in KiB/s, 0 unlimited.
+    pub download_kib: u64,
+    /// Alternative upload rate cap in KiB/s, 0 unlimited.
+    pub upload_kib: u64,
+    /// Whether the alternative pair is in force right now.
+    pub active: bool,
+    /// The part of the week the schedule switches the pair on, if the schedule is on.
+    pub schedule: Schedule,
+}
+
+impl Default for AltSpeedConfig {
+    /// Two unlimited rates, the switch off, and the default window waiting: the section a config
+    /// has before anybody has asked for alternative limits.
+    fn default() -> Self {
+        AltSpeedConfig {
+            download_kib: 0,
+            upload_kib: 0,
+            active: false,
+            schedule: Schedule::default(),
+        }
+    }
+}
+
+impl AltSpeedConfig {
+    /// Whether this is the whole default section, in which case a save leaves the `alt_speed:` key
+    /// out entirely, and a config written before this feature exists keeps reading and writing
+    /// exactly the file it wrote before.
+    fn is_default(&self) -> bool {
+        self == &AltSpeedConfig::default()
+    }
+
+    /// What a submitted section writes into the stored one: the two rates and the window.
+    ///
+    /// `active` is deliberately not one of them. It is the single state the manual switch and the
+    /// schedule share, and a form that shows it shows it as a fact about the moment it read; a save
+    /// of the rates that wrote the form's copy back would move a switch nobody touched. The only
+    /// ways `active` moves are the switch itself and the schedule's edges, and both go through the
+    /// backend, which owns the file.
+    pub fn apply(&mut self, change: &AltSpeedConfig) {
+        self.download_kib = change.download_kib;
+        self.upload_kib = change.upload_kib;
+        self.schedule = change.schedule.clone();
     }
 }
 
@@ -459,6 +650,11 @@ pub struct Config {
     /// `.torrent` files, and the program to run when one finishes. See [`DownloadsConfig`].
     #[serde(skip_serializing_if = "DownloadsConfig::is_default")]
     pub downloads: DownloadsConfig,
+    /// The alternative speed limits and the window they take over in, if any. See
+    /// [`AltSpeedConfig`]. Left out of the file entirely while it is the default section, so a
+    /// config written before this feature existed keeps its shape and its behaviour.
+    #[serde(skip_serializing_if = "AltSpeedConfig::is_default")]
+    pub alt_speed: AltSpeedConfig,
     /// The proxy every connection goes through, when one is set. Absent, or `type: none`, means no
     /// proxy and today's direct behaviour. See [`ProxySetting`].
     ///
@@ -560,6 +756,9 @@ impl Config {
             // No downloads settings chosen either: files go straight into `download_dir`, new
             // torrents start at once, nothing is watched and nothing is run at the end.
             downloads: DownloadsConfig::default(),
+            // No alternative limits either: the switch is off, the rates are unlimited, and the
+            // default window waits unused, exactly as a run worked before this section existed.
+            alt_speed: AltSpeedConfig::default(),
             // No proxy: every connection is made directly, exactly as before this setting existed.
             proxy: None,
             unknown_keys: BTreeMap::new(),
@@ -776,6 +975,23 @@ impl Config {
         settings
     }
 
+    /// The rate part of the limits the engine must be running under: the alternative pair while
+    /// `alt_speed.active`, the `limits:` pair otherwise, each KiB/s multiplied by 1024 for the
+    /// engine, which counts in bytes per second.
+    ///
+    /// This is the single derivation the manual switch, the schedule, a settings save and a run's
+    /// first engine start all agree on, which is what keeps the file, the switch and the engine
+    /// from drifting apart. Queue counts are not part of it: they live in `limits:` alone and the
+    /// alternative pair changes only rates.
+    pub fn engine_limits(&self) -> fbt::RateLimit {
+        let chosen = if self.alt_speed.active {
+            (self.alt_speed.download_kib, self.alt_speed.upload_kib)
+        } else {
+            (self.limits.download_kib, self.limits.upload_kib)
+        };
+        fbt::RateLimit::new(chosen.0.saturating_mul(KIB), chosen.1.saturating_mul(KIB))
+    }
+
     /// [`session_settings`](Self::session_settings) before the `proxy:` section is applied: the
     /// switches as this run would have them with no proxy at all.
     ///
@@ -791,10 +1007,7 @@ impl Config {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), self.listen_port),
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), self.listen_port),
         ];
-        settings.rate_limit = fbt::RateLimit::new(
-            self.limits.download_kib.saturating_mul(KIB),
-            self.limits.upload_kib.saturating_mul(KIB),
-        );
+        settings.rate_limit = self.engine_limits();
         let mut queue = fbt::QueueSettings::default();
         queue.active_downloads = self.limits.active_downloads;
         queue.active_seeds = self.limits.active_seeds;
@@ -1209,9 +1422,10 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthConfig, BAD_FILE_SUFFIX, Config, ConfigError, ConfigLoad, CookieSecure,
-        DOWNLOADS_DIR_NAME, DeviceEntry, DownloadsConfig, Limits, LogoSetting, PlayerConfig,
-        ServerConfig, UserEntry, suffixed, user_download_dir, web_ui_env_override,
+        AltSpeedConfig, AuthConfig, BAD_CLOCK_TIME, BAD_FILE_SUFFIX, ClockTime, Config,
+        ConfigError, ConfigLoad, CookieSecure, DOWNLOADS_DIR_NAME, Day, DeviceEntry,
+        DownloadsConfig, Limits, LogoSetting, PlayerConfig, Schedule, ServerConfig, UserEntry,
+        all_days, suffixed, user_download_dir, web_ui_env_override,
     };
     use crate::paths::Paths;
     use crate::proxy::{ProxySetting, ProxyType};
@@ -2440,6 +2654,7 @@ mod tests {
             logo: LogoSetting::Off,
             downloads: DownloadsConfig::default(),
             proxy: None,
+            alt_speed: AltSpeedConfig::default(),
             unknown_keys: Default::default(),
         };
         assert_eq!(
@@ -3182,6 +3397,161 @@ mod tests {
         assert!(
             matches!(Config::load(&paths), Err(ConfigError::Proxy(_))),
             "the proxy is the problem to fix first"
+        );
+    }
+
+    /// The section a person chose survives the file intact, with the lowercase day names and the
+    /// two-digit times the plan's YAML spells, and the default section leaves no key at all: a
+    /// config from before this feature keeps writing exactly the file it wrote before.
+    #[test]
+    fn alt_speed_round_trips_and_is_absent_when_default() {
+        let dir = ScratchDir::new("config_alt_speed");
+        let paths = library(&dir);
+        let path = paths.config_file();
+
+        // A default config saves no `alt_speed:` line: the key is absent, not present-empty.
+        Config::default()
+            .save(&path)
+            .expect("save a config that never asked for alternative limits");
+        let text = fs::read_to_string(&path).expect("read the saved file");
+        assert_eq!(
+            yaml_value(&text, "alt_speed"),
+            None,
+            "a default section is not written at all: {text}"
+        );
+
+        // A chosen section comes back field for field, and the file spells it the plan's way:
+        // lower case three-letter days, `HH:MM` times, the switch beside the rates.
+        let chosen = Config {
+            alt_speed: AltSpeedConfig {
+                download_kib: 100,
+                upload_kib: 50,
+                active: true,
+                schedule: Schedule {
+                    enabled: true,
+                    from: ClockTime {
+                        hour: 22,
+                        minute: 0,
+                    },
+                    to: ClockTime { hour: 6, minute: 0 },
+                    days: vec![Day::Fri],
+                },
+            },
+            ..Config::default()
+        };
+        chosen.save(&path).expect("save the chosen section");
+        let text = fs::read_to_string(&path).expect("read the saved file");
+        for line in [
+            "  download_kib: 100",
+            "  upload_kib: 50",
+            "  active: true",
+            "    from: 22:00",
+            "    to: 06:00",
+            "    - fri",
+        ] {
+            assert!(
+                text.contains(line),
+                "the file should carry {line:?}: {text}"
+            );
+        }
+        match Config::load(&paths).expect("read the chosen section back") {
+            ConfigLoad::Loaded(loaded) => assert_eq!(loaded, chosen),
+            other => panic!("expected the saved config back, got {other:?}"),
+        }
+
+        // A partial section takes the whole schedule's defaults part by part, and a schedule
+        // saved with all seven days comes back with all seven: the file is the record, not a diff.
+        fs::write(
+            &path,
+            "alt_speed:\n  download_kib: 300\n  schedule:\n    enabled: true\n",
+        )
+        .expect("write a partial section");
+        match Config::load(&paths).expect("read the partial section") {
+            ConfigLoad::Loaded(loaded) => {
+                assert_eq!(loaded.alt_speed.download_kib, 300);
+                assert_eq!(loaded.alt_speed.upload_kib, 0);
+                assert!(!loaded.alt_speed.active);
+                assert!(loaded.alt_speed.schedule.enabled);
+                assert_eq!(
+                    loaded.alt_speed.schedule.from,
+                    ClockTime { hour: 8, minute: 0 }
+                );
+                assert_eq!(
+                    loaded.alt_speed.schedule.to,
+                    ClockTime {
+                        hour: 20,
+                        minute: 0
+                    }
+                );
+                assert_eq!(loaded.alt_speed.schedule.days, all_days());
+            }
+            other => panic!("expected the partial config, got {other:?}"),
+        }
+    }
+
+    /// A time that is not `HH:MM` is a config problem with the plan's exact refusal, on every
+    /// spelling of "not a time": the hour out of range, the digits too few, and the reading that
+    /// is not digits at all. The file is refused the way any unreadable line is.
+    #[test]
+    fn a_bad_clock_time_is_a_config_problem() {
+        for bad in ["24:00", "7:5", "ab:cd"] {
+            let dir = ScratchDir::new("config_bad_clock_time");
+            let paths = library(&dir);
+            fs::write(
+                paths.config_file(),
+                format!("alt_speed:\n  schedule:\n    from: \"{bad}\"\n"),
+            )
+            .expect("write a config with the bad time {bad}");
+            let ConfigLoad::Bad { problem, .. } =
+                Config::load(&paths).expect("a file with a bad time is refused, not an error")
+            else {
+                panic!("a bad time in the file must be ConfigLoad::Bad for {bad:?}");
+            };
+            assert!(
+                problem.contains(BAD_CLOCK_TIME),
+                "the refusal should name the shape, got {problem:?} for {bad:?}"
+            );
+        }
+    }
+
+    /// The engine gets the alternative pair exactly while `active` is true, and the normal pair at
+    /// every other moment - including the moment a save changed only one of the two pairs.
+    #[test]
+    fn engine_limits_follow_active() {
+        let mut config = Config::default();
+        config.limits.download_kib = 300;
+        config.limits.upload_kib = 200;
+        config.alt_speed.download_kib = 100;
+        config.alt_speed.upload_kib = 50;
+
+        config.alt_speed.active = false;
+        assert_eq!(
+            config.engine_limits(),
+            fbt::RateLimit::new(300 * 1024, 200 * 1024)
+        );
+        config.alt_speed.active = true;
+        assert_eq!(
+            config.engine_limits(),
+            fbt::RateLimit::new(100 * 1024, 50 * 1024)
+        );
+        config.alt_speed.active = false;
+        assert_eq!(
+            config.engine_limits(),
+            fbt::RateLimit::new(300 * 1024, 200 * 1024),
+            "flipping the switch back returns the normal pair"
+        );
+        // The engine's first settings carry the same derivation a running engine re-applies:
+        // `settings_before_proxy` is where a fresh session's rate comes from.
+        config.alt_speed.active = true;
+        assert_eq!(
+            config.settings_before_proxy().rate_limit,
+            fbt::RateLimit::new(100 * 1024, 50 * 1024)
+        );
+        // Queue counts are not part of the derivation: the alternative pair changes rates only.
+        let settings = config.session_settings();
+        assert_eq!(
+            settings.queue.active_downloads,
+            config.limits.active_downloads
         );
     }
 }

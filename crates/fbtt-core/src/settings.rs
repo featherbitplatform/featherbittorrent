@@ -23,8 +23,15 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::client::LiveLimits;
-use crate::config::DownloadsConfig;
+use crate::config::{AltSpeedConfig, BAD_CLOCK_TIME, DownloadsConfig, NO_DAYS};
 use crate::proxy::{ProxyProblem, ProxySetting, ProxyType};
+
+/// The alternative limits as a surface sees them: rates, the switch, and the window.
+///
+/// This is the config section itself, not a copy of it: the shape a surface reads is the shape the
+/// file holds and the shape `PUT /api/v1/settings/alt-speed` takes, so there is no third thing to
+/// keep in step.
+pub type AltSpeedView = AltSpeedConfig;
 
 /// What a Settings screen shows: the limits the engine is running under, and the downloads settings.
 ///
@@ -33,6 +40,10 @@ use crate::proxy::{ProxyProblem, ProxySetting, ProxyType};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsView {
     /// The rates and queue counts the running session is under, in the units a person states them in.
+    ///
+    /// These are always the normal limits: the alternative pair and which one is in force live under
+    /// `alt_speed`, and `speed` never silently becomes the other pair, so a form that edits rates
+    /// always edits the ones it shows.
     pub speed: LiveLimits,
     /// Where downloads go, and what happens when one finishes.
     pub downloads: DownloadsView,
@@ -40,6 +51,11 @@ pub struct SettingsView {
     /// from before this section answers without it, which reads as no proxy.
     #[serde(default)]
     pub proxy: ProxyView,
+    /// The alternative speed limits and the window they take over in, if any: rates, the switch, and
+    /// the schedule. A server from before this section answers without it, which reads as the defaults
+    /// - unlimited rates, the switch off - and every surface hides the switch from that answer.
+    #[serde(default)]
+    pub alt_speed: AltSpeedView,
 }
 
 /// The downloads section of the view: the folders, the switch, the program, and the latest complaint
@@ -315,6 +331,11 @@ pub enum SettingsProblem {
     BatchFile,
     /// This surface may not change this setting: the server's own config file is where it lives.
     NotEditable,
+    /// An alternative-limits schedule time is not a minute of the day: an hour past 23 or a minute
+    /// past 59, which the `HH:MM` shape cannot name.
+    BadClockTime,
+    /// An alternative-limits schedule names no days, so its window can never open.
+    NoDays,
 }
 
 impl SettingsProblem {
@@ -336,8 +357,32 @@ impl SettingsProblem {
             SettingsProblem::NoProgram => "No program at that path.",
             SettingsProblem::BatchFile => "Name a program, not a batch file.",
             SettingsProblem::NotEditable => "Set in the server's config file",
+            // The same two sentences the config file gives for the same two mistakes, so a person
+            // who gets refused in a browser reads the line they would have read in the file.
+            SettingsProblem::BadClockTime => BAD_CLOCK_TIME,
+            SettingsProblem::NoDays => NO_DAYS,
         }
     }
+}
+
+/// Whether a submitted alternative-limits section may be written, or which line to answer it with.
+///
+/// The rates need no rule - any KiB/s is a rate a person may mean, and 0 is unlimited - and neither
+/// does the switch. The schedule does: a time must name a real minute of the day, and a day list
+/// must name at least one day. The deserializer already refuses a time that is not `HH:MM` in a
+/// body or the file; this catches the hour and minute an in-memory change - a TUI form's - carries,
+/// and the empty list, which is a window that can never open rather than a window nobody meant to
+/// close.
+pub fn validate_alt_speed(change: &AltSpeedConfig) -> Result<(), SettingsProblem> {
+    for time in [change.schedule.from, change.schedule.to] {
+        if time.hour > 23 || time.minute > 59 {
+            return Err(SettingsProblem::BadClockTime);
+        }
+    }
+    if change.schedule.days.is_empty() {
+        return Err(SettingsProblem::NoDays);
+    }
+    Ok(())
 }
 
 impl DownloadsConfig {
@@ -527,11 +572,12 @@ pub(crate) fn batch_file(program: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DownloadsChange, DownloadsConfig, DownloadsView, OnCompleteSet, OnCompleteView,
-        PasswordChange, PasswordStorage, ProxyChange, ProxyView, SettingsProblem, SettingsView,
-        batch_file, validate_downloads,
+        AltSpeedConfig, DownloadsChange, DownloadsConfig, DownloadsView, OnCompleteSet,
+        OnCompleteView, PasswordChange, PasswordStorage, ProxyChange, ProxyView, SettingsProblem,
+        SettingsView, batch_file, validate_alt_speed, validate_downloads,
     };
     use crate::client::LiveLimits;
+    use crate::config::{ClockTime, Day, Schedule};
     use crate::proxy::{ProxyProblem, ProxySetting, ProxyType};
     use crate::scratch::ScratchDir;
     use std::fs;
@@ -1036,6 +1082,20 @@ mod tests {
                 on_complete_problem: None,
             },
             proxy: ProxyView::default(),
+            alt_speed: AltSpeedConfig {
+                download_kib: 1024,
+                upload_kib: 256,
+                active: true,
+                schedule: Schedule {
+                    enabled: true,
+                    from: ClockTime {
+                        hour: 22,
+                        minute: 0,
+                    },
+                    to: ClockTime { hour: 6, minute: 0 },
+                    days: vec![Day::Mon, Day::Tue, Day::Wed, Day::Thu, Day::Fri],
+                },
+            },
         };
 
         let json = serde_json::to_value(&view).expect("a view is JSON");
@@ -1068,6 +1128,23 @@ mod tests {
             json["downloads"]["on_complete_problem"],
             serde_json::Value::Null,
             "and an absent one is null rather than missing: {json}"
+        );
+        assert_eq!(
+            json["alt_speed"]["active"], true,
+            "the switch is a plain boolean under its own section: {json}"
+        );
+        assert_eq!(
+            json["alt_speed"]["download_kib"], 1024,
+            "the alternative rates are KiB/s like the normal pair: {json}"
+        );
+        assert_eq!(
+            json["alt_speed"]["schedule"]["from"], "22:00",
+            "the window reads as `HH:MM` on the wire, the way it does in config.yaml: {json}"
+        );
+        assert_eq!(
+            json["alt_speed"]["schedule"]["days"],
+            serde_json::json!(["mon", "tue", "wed", "thu", "fri"]),
+            "the days carry the same lowercase names the config file uses: {json}"
         );
 
         // The same view reads back as itself: this is the wire shape the backends parse, not only the
@@ -1108,6 +1185,77 @@ mod tests {
             again, cleared,
             "a cleared program reads back as a cleared program"
         );
+    }
+
+    /// The alternative section's refusals, in the plan's own words, and the shape a valid section
+    /// passes with. What this check exists for is the day list: a window that names no days is a
+    /// window that can never open, which is not what saving a schedule means. A time that is not
+    /// `HH:MM` never reaches here from a file or a body (the parser refuses it there), so the
+    /// range arm below is what an in-memory change - a TUI form's - gets refused by.
+    #[test]
+    fn validate_alt_speed_refuses_no_days_and_a_time_that_is_not_a_minute() {
+        let ok = AltSpeedConfig {
+            download_kib: 1024,
+            upload_kib: 0,
+            active: false,
+            schedule: Schedule {
+                enabled: true,
+                from: ClockTime {
+                    hour: 22,
+                    minute: 0,
+                },
+                to: ClockTime { hour: 6, minute: 0 },
+                days: vec![Day::Fri],
+            },
+        };
+        assert_eq!(
+            validate_alt_speed(&ok),
+            Ok(()),
+            "a Friday night window is a schedule"
+        );
+
+        let no_days = AltSpeedConfig {
+            schedule: Schedule {
+                days: Vec::new(),
+                ..ok.schedule.clone()
+            },
+            ..ok.clone()
+        };
+        assert_eq!(
+            validate_alt_speed(&no_days).unwrap_err().message(),
+            "Choose at least one day.",
+            "a window on no days can never open"
+        );
+
+        let mut hour_past_midnight = ok.clone();
+        hour_past_midnight.schedule.from = ClockTime {
+            hour: 24,
+            minute: 0,
+        };
+        assert_eq!(
+            validate_alt_speed(&hour_past_midnight)
+                .unwrap_err()
+                .message(),
+            "Write the time as HH:MM, from 00:00 to 23:59.",
+            "hour 24 is not a minute of the day"
+        );
+
+        let mut minute_past_the_hour = ok.clone();
+        minute_past_the_hour.schedule.to = ClockTime {
+            hour: 6,
+            minute: 60,
+        };
+        assert_eq!(
+            validate_alt_speed(&minute_past_the_hour)
+                .unwrap_err()
+                .message(),
+            "Write the time as HH:MM, from 00:00 to 23:59.",
+            "minute 60 is neither"
+        );
+
+        // The section's own defaults - rates 0, switch off, seven days - pass: 0 is unlimited,
+        // not a complaint, and the rates have no refusals of their own.
+        assert_eq!(validate_alt_speed(&AltSpeedConfig::default()), Ok(()));
     }
 
     /// Only a desktop app with no keychain explains where the proxy password went, in the plan's words.

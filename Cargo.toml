@@ -70,6 +70,11 @@ futures-core = { version = "0.3", default-features = false, features = ["std"] }
 futures = { version = "0.3", default-features = false, features = ["std"] }
 # The relay's body stream: `StreamExt` to map a response's chunks into an axum body.
 futures-util = { version = "0.3", default-features = false }
+# The alt-speed schedule's clock: `Zoned::now()` gives the local weekday and the wall-clock
+# minute the window is checked against. Only `std` and the system timezone are asked for, and
+# the scheduler takes its clock as a parameter, so tests never read a real clock. The version
+# the lock already resolved through another crate, so this adds no version to Cargo.lock.
+jiff = { version = "1", default-features = false, features = ["std", "tz-system"] }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 # serde_yaml is unmaintained (RUSTSEC-2024-0340); this is its maintained fork.
 serde_norway = "0.9"

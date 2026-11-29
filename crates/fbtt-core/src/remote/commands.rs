@@ -37,6 +37,9 @@ impl Backend {
                 self.set_file_priority(&id, file, priority).await;
             }
             Command::SetLimits(limits) => self.set_limits(limits).await,
+            // The switch on the alternative pair, flipped by hand: the route's answer is the whole
+            // view, so the snapshot's switch moves with the server's answer (see [`Self::alt_speed`]).
+            Command::SetAltSpeed(active) => self.alt_speed(active).await,
             // The pane the screen just chose is answered by the read that follows it, so it appears now
             // rather than on the next tick.
             Command::Watch(target) => {
@@ -277,6 +280,12 @@ impl Backend {
             SettingsCommand::Save(SettingsChange::Proxy(change)) => {
                 self.api.put_json("/api/v1/settings/proxy", &change)
             }
+            // Rates and schedule for the alternative pair, in the server's own section shape. The
+            // `active` the body carries is the screen's copy of what it loaded; the route keeps the
+            // server's answer for that, as the switch belongs to its own route (see [`Self::alt_speed`]).
+            SettingsCommand::Save(SettingsChange::AltSpeed(section)) => {
+                self.api.put_json("/api/v1/settings/alt-speed", &section)
+            }
         };
         match self.api.json::<SettingsView>(request).await {
             Ok(mut view) => {
@@ -286,8 +295,12 @@ impl Backend {
                 view.downloads.on_complete_problem =
                     view.downloads.on_complete_problem.map(|line| clean(&line));
                 if saving {
-                    // What the server says it is running under is the truth until the next read.
-                    self.limits = view.speed;
+                    // The rates this view carries are the file's normal pair, not what the server
+                    // is running under: while the alternative pair is in force the two differ, and
+                    // the live header must show what the engine is under (see
+                    // [`Snapshot::alt_speed`]). A save changes the file, so the next round re-reads
+                    // the live pair from the engine rather than trusting the view's.
+                    self.want_limits = true;
                     self.notify(Notice::Info("Saved.".to_owned()));
                 }
                 // Where a torrent goes when the add names no folder, and what the snapshot shows as the
@@ -302,6 +315,37 @@ impl Backend {
                 }
             }
             Err(_) if quiet => {}
+            Err(problem) => self.notify(problem.notice()),
+        }
+    }
+
+    /// Turn the server's alternative pair on or off: `PUT /api/v1/settings/alt-speed/active`, a
+    /// body that is just the answer, and whose reply is the whole view like every other save on
+    /// this server - so the switch on the snapshot and the copy of the section on the screen land
+    /// on the server's answer together, the same event a hand on a local run produces. The engine
+    /// moves under the other pair with the switch, and that is not what the view's `speed` says,
+    /// so this asks the next round to re-read it (see [`Self::settings_round`]'s save arm).
+    ///
+    /// A `404` here names only this route: the settings routes it sits beside may well be there -
+    /// a server from before the switch has all of them and answers their view without the
+    /// section - so the settings state stays as it is and the line is the plain complaint.
+    pub(crate) async fn alt_speed(&mut self, active: bool) {
+        let request = self.api.put_json(
+            "/api/v1/settings/alt-speed/active",
+            &map::AltSpeedActive { active },
+        );
+        match self.api.json::<SettingsView>(request).await {
+            Ok(mut view) => {
+                // Both lines are the server's text about its own disk.
+                view.downloads.watch_problem =
+                    view.downloads.watch_problem.map(|line| clean(&line));
+                view.downloads.on_complete_problem =
+                    view.downloads.on_complete_problem.map(|line| clean(&line));
+                self.default_dir = view.downloads.default_dir.clone();
+                self.settings = SettingsState::Loaded(view);
+                self.want_limits = true;
+            }
+            Err(ApiError::NotFound(_)) => self.notify(Notice::Error(TOO_OLD.to_owned())),
             Err(problem) => self.notify(problem.notice()),
         }
     }

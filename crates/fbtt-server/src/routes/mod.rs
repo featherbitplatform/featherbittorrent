@@ -22,6 +22,10 @@ mod settings;
 mod stream;
 mod web_session;
 
+// The switch on the alternative pair, for [`crate::Server`]'s own scheduler: a window edge is applied by the
+// same code a browser's PUT drives, through the same write, so file, switch and engine cannot drift apart.
+pub(crate) use settings::set_alt_speed_active;
+
 use std::collections::BTreeMap;
 use std::io;
 // The media read timeout's own field needs these, and so do the test-support counters and the hold they
@@ -43,6 +47,7 @@ use fbtt_core::{Config, DeviceEntry, Paths, UserEntry};
 use futures_util::StreamExt;
 use serde::Serialize;
 use ssh_key::PublicKey;
+use tokio::sync::mpsc;
 #[cfg(feature = "test-support")]
 use tokio::sync::watch;
 
@@ -147,6 +152,12 @@ pub(crate) struct Shared {
     /// beside the fields they belong to, and [`crate::Server::shutdown`] stops it. Not in the `Debug`
     /// printing below: what it would print is the watch folder's last scan and the moves waiting.
     automation: fbtt_core::downloads::AutomationHandle,
+    /// Where a schedule a settings save wrote goes, so this server's own scheduler
+    /// ([`crate::Server`]) judges its next reading by the window the file now holds rather than the one the
+    /// run started on. A plain unbounded sender: the loop reads everything it is given, so a send never
+    /// waits, and it happens inside the write that wrote the window, so two saves tell the loop in the
+    /// order the file has them. Not in the `Debug` printing below.
+    alt_updates: mpsc::UnboundedSender<fbtt_core::Schedule>,
     /// The hash an unknown user name is verified against, so that answering "no such account" costs
     /// what answering "wrong password" costs. `None` when no account could have been found anyway -
     /// with no users, or with nobody signing in, there is no name worth hiding. See [`login`].
@@ -200,7 +211,8 @@ impl Shared {
     /// `session` is the engine's own session, cloned: what the torrent routes answer about, and
     /// `base_settings` the settings it started on before the proxy. `launch` is the
     /// desktop app's launch secret and whether it is the only way in, for an engine the app started
-    /// ([`crate::DesktopAccess`]), and `None` for any other server.
+    /// ([`crate::DesktopAccess`]), and `None` for any other server. `alt_updates` is the sender half of the
+    /// channel this server's own scheduler listens on for a schedule a settings save rewrote.
     // Each argument is one thing the server built at startup and hands over once; a struct to carry them
     // would only rename this list for its one caller.
     #[allow(clippy::too_many_arguments)]
@@ -214,6 +226,7 @@ impl Shared {
         launch: Option<(String, bool)>,
         proxy_password: Option<Arc<crate::KeychainWorker>>,
         automation: fbtt_core::downloads::AutomationHandle,
+        alt_updates: mpsc::UnboundedSender<fbtt_core::Schedule>,
     ) -> Self {
         // The login stores are built from the server section; a config with none is the defaults, which is
         // what `Server::build` serves on in the same case.
@@ -241,6 +254,7 @@ impl Shared {
             base_settings,
             proxy_password,
             automation,
+            alt_updates,
             dummy_password_hash,
             verify_permits: Arc::new(tokio::sync::Semaphore::new(parallel_verifies())),
             verify_tally: Arc::new(VerifyTally::new()),
@@ -294,6 +308,14 @@ impl Shared {
     /// the settings routes (Task A3) read its complaints beside the fields they belong to.
     pub(crate) fn automation(&self) -> &fbtt_core::downloads::AutomationHandle {
         &self.automation
+    }
+
+    /// A handle on the channel this server's own scheduler reads its windows from, for the settings save
+    /// that just wrote one ([`fbtt_core::alt_speed::spawn`]'s `updates`). A clone, because the send happens
+    /// inside the write that wrote the window and never waits: the loop reads everything it is given, and a
+    /// send answers that it is gone only when the loop has stopped for good.
+    pub(crate) fn alt_speed_updates(&self) -> mpsc::UnboundedSender<fbtt_core::Schedule> {
+        self.alt_updates.clone()
     }
 
     /// Reads `config.yaml`, gives `change` the config to alter, writes it back atomically, keeps it as
@@ -1538,6 +1560,19 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
         .route(
             "/api/v1/settings/proxy",
             put(settings::put_proxy).layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
+        )
+        // The alternative pair: its rates and window on one route, the switch that puts it in force on its
+        // own, so a screen that only moves the switch cannot send a window it has not refreshed. Both
+        // answer the same view every other write here answers, and both are the paths the server's own
+        // scheduler takes when a window opens or closes.
+        .route(
+            "/api/v1/settings/alt-speed",
+            put(settings::put_alt_speed).layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
+        )
+        .route(
+            "/api/v1/settings/alt-speed/active",
+            put(settings::put_alt_speed_active)
+                .layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
         )
         .with_state(shared)
 }

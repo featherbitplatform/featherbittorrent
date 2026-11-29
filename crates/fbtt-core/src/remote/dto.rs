@@ -186,6 +186,13 @@ pub(crate) struct LimitsBody {
     pub(crate) upload: u64,
 }
 
+/// The body of `PUT /api/v1/settings/alt-speed/active`: the switch, and nothing else.
+#[derive(Debug, Serialize)]
+pub(crate) struct AltSpeedActive {
+    /// Which of the server's two rate pairs is in force.
+    pub(crate) active: bool,
+}
+
 /// The body of `POST /api/v1/auth/devices`: a name and the one-line OpenSSH key behind it.
 #[derive(Debug, Serialize)]
 pub(crate) struct NewDeviceBody<'a> {

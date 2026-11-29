@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod alt_speed;
 pub mod auth;
 pub mod client;
 pub mod config;
@@ -37,8 +38,9 @@ pub use client::{
     Snapshot, StreamUrl, TorrentId, TorrentRow, Totals, TrackerRow,
 };
 pub use config::{
-    AuthConfig, Config, ConfigError, ConfigLoad, CookieSecure, DeviceEntry, DownloadsConfig,
-    LogoSetting, PlayerConfig, ServerConfig, UserEntry, web_ui_env_override,
+    AltSpeedConfig, AuthConfig, ClockTime, Config, ConfigError, ConfigLoad, CookieSecure, Day,
+    DeviceEntry, DownloadsConfig, LogoSetting, PlayerConfig, Schedule, ServerConfig, UserEntry,
+    web_ui_env_override,
 };
 pub use engine::Engine;
 pub use local::LocalBackend;
@@ -49,9 +51,9 @@ pub use proxy::{
 };
 pub use remote::{RemoteBackend, Secret};
 pub use settings::{
-    DownloadsChange, DownloadsView, OnCompleteSet, OnCompleteView, PROXY_PASSWORD_IN_CONFIG,
-    PasswordChange, PasswordStorage, ProxyChange, ProxyView, SettingsProblem, SettingsView,
-    validate_downloads,
+    AltSpeedView, DownloadsChange, DownloadsView, OnCompleteSet, OnCompleteView,
+    PROXY_PASSWORD_IN_CONFIG, PasswordChange, PasswordStorage, ProxyChange, ProxyView,
+    SettingsProblem, SettingsView, validate_alt_speed, validate_downloads,
 };
 pub use ui_state::{LastUsed, LoginMethod, RemoteTarget, UiState};
 

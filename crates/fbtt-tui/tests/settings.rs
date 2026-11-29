@@ -42,6 +42,7 @@ fn view(editable: bool) -> SettingsView {
             on_complete_problem: None,
         },
         proxy: fbtt_core::ProxyView::default(),
+        alt_speed: fbtt_core::AltSpeedConfig::default(),
     }
 }
 
