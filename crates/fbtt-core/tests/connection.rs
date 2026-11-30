@@ -11,15 +11,13 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use fbtt_core::{
-    Client, Command, ConnectionChange, Config, LibraryLock, LocalBackend, Notice, PasswordChange,
+    Client, Command, Config, ConnectionChange, LibraryLock, LocalBackend, Notice, PasswordChange,
     ProxyChange, ProxySetting, ProxyType, SettingsChange, SettingsCommand,
 };
 use tokio::task::JoinHandle;
 
 mod support;
-use support::{
-    Library, error_text, info_text, loopback, notice, shutdown, within,
-};
+use support::{Library, error_text, info_text, loopback, notice, shutdown, within};
 
 /// A loopback port with nothing listening on it: bound and released, so a dial to it is refused the
 /// way a port that is taken refuses a bind.
@@ -180,8 +178,14 @@ async fn encryption_and_limits_reach_the_engine() {
 
     // The limits and the encryption the save wrote are the ones the engine is running under.
     let running = session.connection_settings();
-    assert_eq!(running.max_peers_global, 100, "the global limit reached the engine");
-    assert_eq!(running.max_peers_per_torrent, 10, "the per-torrent limit reached the engine");
+    assert_eq!(
+        running.max_peers_global, 100,
+        "the global limit reached the engine"
+    );
+    assert_eq!(
+        running.max_peers_per_torrent, 10,
+        "the per-torrent limit reached the engine"
+    );
     assert_eq!(
         running.encryption,
         fbt::EncryptionPolicy::Disabled,
@@ -218,7 +222,10 @@ async fn saving_limits_does_not_change_pex() {
     assert_eq!(info_text(answer), "Saved.");
 
     let running = session.connection_settings();
-    assert_eq!(running.pex_enabled, pex_before, "the PEX switch is not this save's to move");
+    assert_eq!(
+        running.pex_enabled, pex_before,
+        "the PEX switch is not this save's to move"
+    );
     assert_eq!(
         session.local_addrs().first().map(|addr| addr.port()),
         port_before,
@@ -308,9 +315,9 @@ async fn a_proxy_change_after_a_port_change_keeps_the_new_port() {
         password: PasswordChange::Keep,
     };
     assert!(
-        client.send(Command::Settings(SettingsCommand::Save(SettingsChange::Proxy(
-            proxy
-        )))),
+        client.send(Command::Settings(SettingsCommand::Save(
+            SettingsChange::Proxy(proxy)
+        ))),
         "the queue takes the save"
     );
     let answer = notice(&mut client).await;
@@ -324,9 +331,9 @@ async fn a_proxy_change_after_a_port_change_keeps_the_new_port() {
         password: PasswordChange::Keep,
     };
     assert!(
-        client.send(Command::Settings(SettingsCommand::Save(SettingsChange::Proxy(
-            none
-        )))),
+        client.send(Command::Settings(SettingsCommand::Save(
+            SettingsChange::Proxy(none)
+        ))),
         "the queue takes the save"
     );
     let answer = notice(&mut client).await;

@@ -872,8 +872,9 @@ pub(super) async fn put_connection(
                     }
                     // The file and this run's view go back to what they were. The file's own previous
                     // values are restored, which may differ from the running ones after a hand edit.
-                    let (port, connection) =
-                        *locked(&previous_for_apply).as_ref().expect("the change step ran");
+                    let (port, connection) = *locked(&previous_for_apply)
+                        .as_ref()
+                        .expect("the change step ran");
                     let rollback = applying_for_apply
                         .rewrite_from_apply(move |config| {
                             config.listen_port = port;

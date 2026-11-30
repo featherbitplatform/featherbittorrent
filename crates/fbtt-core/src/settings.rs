@@ -1622,7 +1622,8 @@ mod tests {
         let long = "x".repeat(10_000);
         let line = port_not_free(6881, &long);
         assert!(
-            line.chars().count() < long.chars().count() + "Can't listen on port 6881: ".chars().count(),
+            line.chars().count()
+                < long.chars().count() + "Can't listen on port 6881: ".chars().count(),
             "the line is cut to the bound: {}",
             line.chars().count()
         );

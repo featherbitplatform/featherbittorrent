@@ -19,7 +19,7 @@ use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use fbtt_core::config::Limits;
 use fbtt_core::scratch::ScratchDir;
 use fbtt_core::{
-    AltSpeedConfig, AuthConfig, ClockTime, ConnectionConfig, Config, Day, DeviceEntry,
+    AltSpeedConfig, AuthConfig, ClockTime, Config, ConnectionConfig, Day, DeviceEntry,
     DownloadsConfig, LibraryLock, Paths, ProxySetting, ProxyType, Schedule, SeedAction,
     SeedingConfig, ServerConfig, UserEntry,
 };
@@ -1604,7 +1604,10 @@ async fn put_connection_saves_and_applies() {
     assert_eq!(view["connection"]["listen_port"], port, "{view}");
     assert_eq!(view["connection"]["port_in_use"], port, "{view}");
     assert_eq!(view["connection"]["max_connections"], 100, "{view}");
-    assert_eq!(view["connection"]["max_connections_per_torrent"], 10, "{view}");
+    assert_eq!(
+        view["connection"]["max_connections_per_torrent"], 10,
+        "{view}"
+    );
     assert_eq!(view["connection"]["encryption"], "disabled", "{view}");
     assert_eq!(view["connection"]["random_port"], false, "{view}");
     assert_eq!(view["connection"]["upnp"], false, "{view}");
@@ -1827,12 +1830,18 @@ async fn a_port_in_use_is_refused() {
     );
 
     assert_eq!(
-        served.server.engine_local_addrs().first().map(|addr| addr.port()),
+        served
+            .server
+            .engine_local_addrs()
+            .first()
+            .map(|addr| addr.port()),
         Some(old_port),
         "the engine is still on the port it had before the save",
     );
     assert!(
-        String::from_utf8(bytes(&served.file())).expect("the file is text").contains("listen_port: 6881"),
+        String::from_utf8(bytes(&served.file()))
+            .expect("the file is text")
+            .contains("listen_port: 6881"),
         "the file keeps the old port",
     );
 
@@ -1860,7 +1869,11 @@ async fn a_proxy_change_after_a_port_change_keeps_the_new_port() {
         "a connection save answers the settings it made",
     );
     assert_eq!(
-        served.server.engine_local_addrs().first().map(|addr| addr.port()),
+        served
+            .server
+            .engine_local_addrs()
+            .first()
+            .map(|addr| addr.port()),
         Some(port),
         "the engine is listening on the port the save named",
     );
@@ -1881,7 +1894,11 @@ async fn a_proxy_change_after_a_port_change_keeps_the_new_port() {
         proxy,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK, "a proxy save answers the settings it made");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a proxy save answers the settings it made"
+    );
 
     let none = json!({
         "type": "none",
@@ -1890,17 +1907,19 @@ async fn a_proxy_change_after_a_port_change_keeps_the_new_port() {
         "username": null,
         "password": "keep",
     });
-    let response = put_bearer(
-        &client,
-        &served.url("/api/v1/settings/proxy"),
-        &token,
-        none,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK, "a proxy removal answers the settings it made");
+    let response = put_bearer(&client, &served.url("/api/v1/settings/proxy"), &token, none).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a proxy removal answers the settings it made"
+    );
 
     assert_eq!(
-        served.server.engine_local_addrs().first().map(|addr| addr.port()),
+        served
+            .server
+            .engine_local_addrs()
+            .first()
+            .map(|addr| addr.port()),
         Some(port),
         "the port the run moved to survives a proxy save and a removal",
     );
