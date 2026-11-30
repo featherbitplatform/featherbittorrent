@@ -805,6 +805,11 @@ fn open_proxy(snap: &Snapshot) -> Model {
         }
         press(&mut model, snap, KeyCode::Down);
     }
+    let text = Screen::new(&model, snap, 100, 30).text();
+    assert!(
+        text.contains("Proxy type"),
+        "the Proxy section is not open:\n{text}"
+    );
     press(&mut model, snap, KeyCode::Tab);
     model
 }
@@ -1589,7 +1594,7 @@ fn seeding_form_sends_its_change() {
 }
 
 #[test]
-fn seeding_form_sends_nothing_for_empty_fields() {
+fn seeding_form_sends_no_limit_for_empty_fields() {
     let snap = loaded(false);
     let mut model = open_seeding(&snap);
     let actions = model.handle_key(ctrl_s(), &snap);
@@ -1600,8 +1605,112 @@ fn seeding_form_sends_nothing_for_empty_fields() {
 }
 
 #[test]
+fn seeding_form_accepts_plain_numbers() {
+    for (text, want) in [
+        ("0", 0.0),
+        ("2", 2.0),
+        ("007", 7.0),
+        ("1.50", 1.5),
+        ("9999", 9999.0),
+    ] {
+        let snap = loaded(false);
+        let mut model = open_seeding(&snap);
+        replace_field(&mut model, &snap, text);
+        let actions = model.handle_key(ctrl_s(), &snap);
+        assert_eq!(
+            seeding_change(&actions).ratio,
+            Some(want),
+            "{text}: wrong change"
+        );
+    }
+}
+
+#[test]
+fn seeding_form_asks_before_leaving_with_changes() {
+    let snap = with_seeding(fbtt_core::SeedingConfig {
+        ratio: Some(2.0),
+        minutes: None,
+        action: fbtt_core::SeedAction::Pause,
+    });
+    let mut model = open_seeding(&snap);
+    replace_field(&mut model, &snap, "3");
+    assert!(press(&mut model, &snap, KeyCode::Esc).is_empty());
+    assert!(model.settings.is_some(), "Esc left with unsaved changes");
+    let text = Screen::new(&model, &snap, 100, 30).text();
+    assert!(
+        text.contains("You have unsaved changes in Seeding."),
+        "{text}"
+    );
+    assert!(text.contains("Save changes") && text.contains("Discard changes"));
+    assert!(model.handle_key(letter('d'), &snap).is_empty());
+    assert!(model.settings.is_none());
+    // Reopened, the loaded text is back.
+    let model = open_seeding(&snap);
+    let text = Screen::new(&model, &snap, 100, 30).text();
+    assert!(!text.contains("You have unsaved"), "{text}");
+    assert!(text.contains("Stop seeding at ratio"));
+    let screen = Screen::new(&model, &snap, 100, 30);
+    assert!(
+        screen.find("2").is_some() && screen.find("3").is_none(),
+        "{text}"
+    );
+}
+
+#[test]
+fn seeding_form_is_clean_after_a_save() {
+    let snap = loaded(false);
+    let mut model = open_seeding(&snap);
+    replace_field(&mut model, &snap, "3");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(seeding_change(&actions).ratio, Some(3.0));
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    press(&mut model, &snap, KeyCode::Esc);
+    assert!(
+        model.settings.is_none(),
+        "Esc asked about changes after a save"
+    );
+}
+
+#[test]
+fn a_negative_ratio_from_the_server_shows_as_empty() {
+    for ratio in [-1.0, -0.0] {
+        let snap = with_seeding(fbtt_core::SeedingConfig {
+            ratio: Some(ratio),
+            minutes: None,
+            action: fbtt_core::SeedAction::Pause,
+        });
+        let model = open_seeding(&snap);
+        // An untouched empty form sends no limit; a shown "-1" or "0" would send a number.
+        let mut model = model;
+        let actions = model.handle_key(ctrl_s(), &snap);
+        assert_eq!(
+            seeding_change(&actions).ratio,
+            None,
+            "{ratio}: the field is not empty"
+        );
+    }
+}
+
+#[test]
 fn seeding_form_refuses_a_bad_ratio() {
-    for bad in ["abc", "nan", "inf", "1e3", "-1", "10000"] {
+    let long = "9".repeat(400);
+    for bad in [
+        "abc",
+        "nan",
+        "inf",
+        "1e3",
+        "-1",
+        "10000",
+        "1,5",
+        "+1",
+        "Infinity",
+        ".",
+        "5.",
+        ".5",
+        "9999.1",
+        long.as_str(),
+        "\u{663}",
+    ] {
         let snap = loaded(false);
         let mut model = open_seeding(&snap);
         replace_field(&mut model, &snap, bad);
@@ -1613,7 +1722,9 @@ fn seeding_form_refuses_a_bad_ratio() {
             text.contains("The ratio must be a number from 0 to 9999."),
             "{bad}: {text}"
         );
-        let (x, y) = screen.find(bad).expect("the field was not drawn");
+        // A long text is drawn cut off: look for its start.
+        let shown: String = bad.chars().take(20).collect();
+        let (x, y) = screen.find(&shown).expect("the field was not drawn");
         assert_eq!(
             screen.fg(x, y),
             ratatui::style::Color::Rgb(0xed, 0x4a, 0x49),
@@ -1624,7 +1735,14 @@ fn seeding_form_refuses_a_bad_ratio() {
 
 #[test]
 fn seeding_form_refuses_a_bad_minutes() {
-    for bad in ["0", "1.5", "-1", "525601"] {
+    for bad in [
+        "0",
+        "1.5",
+        "-1",
+        "525601",
+        "99999999999999999999",
+        "\u{663}",
+    ] {
         let snap = loaded(false);
         let mut model = open_seeding(&snap);
         press(&mut model, &snap, KeyCode::Down);

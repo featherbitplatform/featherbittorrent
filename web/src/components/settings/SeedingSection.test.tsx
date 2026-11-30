@@ -7,6 +7,9 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import SeedingSection from './SeedingSection'
+import { SectionDirtyContext } from './useSectionDirty'
+import type { DirtyEntry } from './useSectionDirty'
+import type { ReactNode } from 'react'
 import { ApiError } from '../../api/client'
 import type { Api, ProductSettings, SeedingSettings } from '../../api/client'
 
@@ -154,5 +157,50 @@ describe('an old server', () => {
     fireEvent.change(minutesField(), { target: { value: '120' } })
     save()
     expect(await screen.findByText(/too old to change its settings/)).toBeTruthy()
+  })
+
+  it('a_404_on_save_leaves_nothing_unsaved', async () => {
+    const made = make(SEEDING)
+    let entry: (() => DirtyEntry) | null = null
+    const registry = { register: (next: (() => DirtyEntry) | null) => void (entry = next) }
+    const Wrap = ({ children }: { children: ReactNode }) => (
+      <SectionDirtyContext.Provider value={registry}>{children}</SectionDirtyContext.Provider>
+    )
+    render(<SeedingSection client={made.client} />, { wrapper: Wrap })
+    await screen.findByLabelText('Stop seeding at ratio')
+    made.saveSeeding.mockRejectedValueOnce(new ApiError(404, null, 'not found'))
+    fireEvent.change(minutesField(), { target: { value: '120' } })
+    expect(entry!().dirty).toBe(true)
+    save()
+    await screen.findByText(/too old to change its settings/)
+    expect(entry!().dirty).toBe(false)
+  })
+
+  it('a_double_submit_sends_once', async () => {
+    const { saveSeeding } = await open(SEEDING)
+    saveSeeding.mockImplementation(() => new Promise<ProductSettings>(() => {}))
+    fireEvent.change(ratioField(), { target: { value: '2' } })
+    const form = ratioField().closest('form') as HTMLFormElement
+    fireEvent.submit(form)
+    fireEvent.submit(form)
+    expect(saveSeeding).toHaveBeenCalledTimes(1)
+  })
+
+  it('an_untouched_form_saves_what_was_loaded', async () => {
+    const { saveSeeding } = await open(SEEDING)
+    save()
+    await waitFor(() => expect(saveSeeding).toHaveBeenCalledTimes(1))
+    expect(saveSeeding).toHaveBeenCalledWith({ ratio: 1.5, minutes: 60, action: 'pause' })
+  })
+
+  it('a_failed_save_keeps_what_was_typed', async () => {
+    const { saveSeeding } = await open(SEEDING)
+    saveSeeding.mockRejectedValueOnce(new ApiError(500, 'internal', 'The server could not save.'))
+    fireEvent.change(ratioField(), { target: { value: '3' } })
+    fireEvent.change(minutesField(), { target: { value: '99' } })
+    save()
+    expect((await screen.findByRole('alert')).textContent).toBe('The server could not save.')
+    expect(ratioField().value).toBe('3')
+    expect(minutesField().value).toBe('99')
   })
 })
