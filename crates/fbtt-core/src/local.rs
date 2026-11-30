@@ -29,7 +29,7 @@ use crate::client::{
     LiveLimits, Notice, PlaySource, SettingsChange, SettingsCommand, SettingsState, Snapshot,
     TorrentId, TorrentRow, Totals,
 };
-use crate::config::{Config, ConfigError, ConfigLoad, Limits, Schedule};
+use crate::config::{Config, ConfigError, ConfigLoad, Limits, Schedule, SeedingConfig};
 use crate::downloads::{Automation, AutomationHandle};
 use crate::engine::{Engine, SAVE_EVERY, map, prefer_for_playback};
 use crate::fs_list;
@@ -38,7 +38,7 @@ use crate::paths::Paths;
 use crate::proxy::{apply_now, apply_to_settings, not_applied, not_rolled_back};
 use crate::settings::{
     AltSpeedView, DownloadsChange, DownloadsView, OnCompleteView, PasswordStorage, ProxyChange,
-    ProxyView, SettingsView, validate_alt_speed, validate_downloads,
+    ProxyView, SeedingView, SettingsView, validate_alt_speed, validate_downloads, validate_seeding,
 };
 use crate::stream::local::{Choice, LocalEndpoint, choose_file, local_source};
 
@@ -292,6 +292,13 @@ where
         crate::alt_speed::edge_sender(alt_edges_tx),
     );
 
+    // The seeding action, beside the automation and the scheduler: the task owns no state of
+    // its own, reads the action from the channel this run writes, and reports on the same queue.
+    // The channel is a watch rather than a queue because the task wants the whole section, not a
+    // stream of edits.
+    let (seeding_tx, seeding_rx) = watch::channel(config.seeding.clone());
+    let seeding = crate::seeding::spawn(session.clone(), seeding_rx, channels.notices.clone());
+
     let backend = Backend {
         engine,
         base_settings,
@@ -306,6 +313,8 @@ where
         alt_speed,
         alt_edges: alt_edges_rx,
         alt_updates: Some(alt_updates_tx),
+        seeding,
+        seeding_tx: Some(seeding_tx),
         published: initial,
         snapshot_tx: channels.snapshot,
         notices: channels.notices,
@@ -450,6 +459,14 @@ struct Backend {
     /// last flip in while the session is being saved and closed, and a start recomputes the window's
     /// answer from the clock on its first reading anyway.
     alt_speed: JoinHandle<()>,
+    /// The seeding action, started beside the automation and stopped before the engine for the same
+    /// reason (see [`crate::seeding`]). Aborted on the way out: a task that removes a torrent must
+    /// not get one last removal in while the session is being saved and closed.
+    seeding: JoinHandle<()>,
+    /// The channel the task reads the action from: the section this run has in force, written by
+    /// every save that succeeds. `None` from the moment the run is stopping: dropping the sender
+    /// is how the task hears that, before the abort lands.
+    seeding_tx: Option<watch::Sender<SeedingConfig>>,
     /// Edges the scheduler computed, drained in [`run`](Self::run) and applied as the very command a
     /// hand on the switch sends. When this closes the loop is gone, and the branch stops too.
     alt_edges: mpsc::UnboundedReceiver<bool>,
@@ -531,6 +548,12 @@ impl Backend {
                     // tick that had already woken.
                     self.alt_updates = None;
                     self.alt_speed.abort();
+                    // The seeding task is aborted beside the scheduler for the same reason: it
+                    // acts on the same session, and a removal it is about to make must not land
+                    // while the session is being saved and closed. Dropping the sender ends the
+                    // task on its own too; the abort covers a tick in flight.
+                    self.seeding_tx = None;
+                    self.seeding.abort();
                     if let Some(endpoint) = self.stream.take() {
                         endpoint.shutdown().await;
                     }
@@ -803,6 +826,12 @@ impl Backend {
                     self.notify(Notice::Info(SAVED.to_owned()));
                 }
             }
+            SettingsCommand::Save(SettingsChange::Seeding(change)) => {
+                self.settings_loaded = true;
+                if self.save_seeding(change).await {
+                    self.notify(Notice::Info(SAVED.to_owned()));
+                }
+            }
         }
     }
 
@@ -923,6 +952,37 @@ impl Backend {
         true
     }
 
+    /// A seeding section saved: checked, then written, then applied, in that order, so a section
+    /// the file could not take changes nothing in this run. The whole section is written - the
+    /// ratio, the minutes and the action - and the limits go to the engine the moment the write
+    /// lands, which is the same order the alternative pair's save runs in.
+    ///
+    /// The channel the seeding task reads is updated after the write, in the same place the engine
+    /// is put under the new limits, so the file, the engine and the task cannot disagree: a save
+    /// that is refused changes none of the three.
+    async fn save_seeding(&mut self, change: SeedingView) -> bool {
+        if let Err(problem) = validate_seeding(&change) {
+            self.notify(Notice::Error(problem.message().to_owned()));
+            return false;
+        }
+        let written = {
+            let change = change.clone();
+            self.save_config(move |config| {
+                config.seeding = change;
+            })
+            .await
+        };
+        if !written {
+            return false;
+        }
+        self.config.seeding = change.clone();
+        self.report(self.engine.session().set_seed_limits(change.limits()));
+        if let Some(sender) = &self.seeding_tx {
+            let _ = sender.send_replace(change);
+        }
+        true
+    }
+
     /// A downloads section saved: validated, then written, then applied, in that order, so a section the
     /// file could not take changes nothing in this run. A run driving its own engine serves no folders to
     /// anybody else, so it is confined to nothing (`roots` is `None`) and may name the program.
@@ -980,6 +1040,7 @@ impl Backend {
             // The CLI keeps the proxy password in `config.yaml`; the view says only whether there is one.
             proxy: ProxyView::of(self.config.proxy.as_ref(), PasswordStorage::ConfigFile),
             alt_speed: self.config.alt_speed.clone(),
+            seeding: self.config.seeding.clone(),
         }
     }
 

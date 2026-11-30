@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
-use crate::config::{AltSpeedConfig, Limits};
+use crate::config::{AltSpeedConfig, Limits, SeedingConfig};
 use crate::proxy::ProxyHealth;
 use crate::settings::{DownloadsChange, ProxyChange, SettingsView};
 
@@ -400,6 +400,9 @@ pub enum SettingsChange {
     /// The proxy every connection goes through, applied to the running engine at once. Its `Debug`
     /// never prints a password ([`PasswordChange`](crate::PasswordChange)).
     Proxy(ProxyChange),
+    /// The seeding limits and the action taken when one is reached: the whole section, the way the
+    /// route takes it.
+    Seeding(SeedingConfig),
 }
 
 /// What a snapshot knows about the settings.

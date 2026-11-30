@@ -418,6 +418,106 @@ impl AltSpeedConfig {
     }
 }
 
+/// What happens to a torrent that reaches the seeding limit.
+///
+/// The action is what the task that acts on `Event::SeedLimitReached` does: `Pause`, the torrent
+/// is already paused by the engine and the task says so; `Remove`, the torrent is removed keeping
+/// its files, and the task says so. The file spells it in lower case, as the YAML and JSON of the
+/// section do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SeedAction {
+    /// Pause the torrent: the engine has already paused it, and the task posts the line.
+    #[default]
+    Pause,
+    /// Remove the torrent, keeping its files.
+    Remove,
+}
+
+/// What a submitted seeding section writes into the stored one: the ratio and the minutes,
+/// never the action. The action is the one setting in the section that is not about the limits
+/// themselves, and a surface that shows it shows it as a fact about the moment it read; a save
+/// that carries the whole section writes the action back, which is the whole point of the
+/// section.
+///
+/// `ratio` is refused by the deserializer when it is not finite or is negative, so the type
+/// holds only a ratio a person may mean - and a config that carries one anyway (a hand edit, an
+/// in-memory change) is clamped by [`SeedingConfig::limits`] rather than reach the engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeedingConfig {
+    /// The share ratio the engine pauses a seeding torrent at, `None` for no limit. Refused
+    /// when it is not finite or is negative (see the deserializer below), so the type holds no
+    /// NaN and [`Eq`] is sound.
+    #[serde(deserialize_with = "finite_non_negative")]
+    pub ratio: Option<f64>,
+    /// The seeding time in minutes the engine pauses a seeding torrent at, `None` for no limit.
+    pub minutes: Option<u64>,
+    /// What happens to the torrent when a limit is reached.
+    pub action: SeedAction,
+}
+
+/// The deserializer for [`SeedingConfig::ratio`]: refuses a ratio that is not finite or is
+/// negative, so the type cannot hold one.
+fn finite_non_negative<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<f64>::deserialize(deserializer)?;
+    match value {
+        Some(ratio) if ratio.is_finite() && ratio >= 0.0 => Ok(Some(ratio)),
+        Some(ratio) => Err(serde::de::Error::custom(format!(
+            "ratio must be a finite number of zero or more, got {ratio}"
+        ))),
+        None => Ok(None),
+    }
+}
+
+impl Default for SeedingConfig {
+    /// No limits, the torrent paused: the section a config has before anybody has asked for
+    /// seeding limits, and the section a config written before this feature existed reads as.
+    fn default() -> Self {
+        SeedingConfig {
+            ratio: None,
+            minutes: None,
+            action: SeedAction::Pause,
+        }
+    }
+}
+
+// `Eq` by hand, because `PartialEq` is derived over `Option<f64>`, which has none: the
+// deserializer refuses non-finite ratios, so no value read from a file or a body holds a
+// NaN, and the derived equality is the right one.
+impl Eq for SeedingConfig {}
+
+impl SeedingConfig {
+    /// Whether this is the whole default section, in which case a save leaves the `seeding:` key
+    /// out entirely, and a config written before this feature exists keeps reading and writing
+    /// exactly the file it wrote before.
+    fn is_default(&self) -> bool {
+        self == &SeedingConfig::default()
+    }
+
+    /// The limits this section hands the engine: the ratio and the minutes, with the minutes as
+    /// the `Duration` the engine wants.
+    ///
+    /// The function is total, because the file is hand-edited and a person may leave a ratio or
+    /// a minute count in it that no save would have written: a ratio that is not finite or is
+    /// negative, or a minute count of zero, is dropped rather than taken as a limit that fires
+    /// at once or refuses the run - the engine would rather be under no limit than under one
+    /// nobody meant.
+    pub fn limits(&self) -> fbt::SeedLimits {
+        let ratio = self
+            .ratio
+            .filter(|ratio| ratio.is_finite() && *ratio >= 0.0);
+        let time = self
+            .minutes
+            .filter(|minutes| *minutes > 0)
+            .map(|minutes| std::time::Duration::from_secs(minutes.saturating_mul(60)));
+        fbt::SeedLimits::new(ratio, time)
+    }
+}
+
 /// Where downloads go besides the download folder, and what finishes one.
 ///
 /// The four settings the settings screen's Downloads section shows. Each is left out of the file until
@@ -655,6 +755,11 @@ pub struct Config {
     /// config written before this feature existed keeps its shape and its behaviour.
     #[serde(skip_serializing_if = "AltSpeedConfig::is_default")]
     pub alt_speed: AltSpeedConfig,
+    /// The seeding limits and the action taken when one is reached, if any. See
+    /// [`SeedingConfig`]. Left out of the file entirely while it is the default section, so a
+    /// config written before this feature existed keeps its shape and its behaviour.
+    #[serde(skip_serializing_if = "SeedingConfig::is_default")]
+    pub seeding: SeedingConfig,
     /// The proxy every connection goes through, when one is set. Absent, or `type: none`, means no
     /// proxy and today's direct behaviour. See [`ProxySetting`].
     ///
@@ -759,6 +864,9 @@ impl Config {
             // No alternative limits either: the switch is off, the rates are unlimited, and the
             // default window waits unused, exactly as a run worked before this section existed.
             alt_speed: AltSpeedConfig::default(),
+            // No seeding limits either: no ratio, no time, and a torrent that reached a limit
+            // would have been paused, exactly as a run worked before this section existed.
+            seeding: SeedingConfig::default(),
             // No proxy: every connection is made directly, exactly as before this setting existed.
             proxy: None,
             unknown_keys: BTreeMap::new(),
@@ -1014,6 +1122,7 @@ impl Config {
         queue.active_limit = self.limits.active_total;
         settings.queue = queue;
         settings.cache_size = self.cache_size_mib.saturating_mul(MIB);
+        settings.set_seed_limits(self.seeding.limits());
         settings
     }
 }
@@ -1424,8 +1533,8 @@ mod tests {
     use super::{
         AltSpeedConfig, AuthConfig, BAD_CLOCK_TIME, BAD_FILE_SUFFIX, ClockTime, Config,
         ConfigError, ConfigLoad, CookieSecure, DOWNLOADS_DIR_NAME, Day, DeviceEntry,
-        DownloadsConfig, Limits, LogoSetting, PlayerConfig, Schedule, ServerConfig, UserEntry,
-        all_days, suffixed, user_download_dir, web_ui_env_override,
+        DownloadsConfig, Limits, LogoSetting, PlayerConfig, Schedule, SeedAction, SeedingConfig,
+        ServerConfig, UserEntry, all_days, suffixed, user_download_dir, web_ui_env_override,
     };
     use crate::paths::Paths;
     use crate::proxy::{ProxySetting, ProxyType};
@@ -2655,6 +2764,7 @@ mod tests {
             downloads: DownloadsConfig::default(),
             proxy: None,
             alt_speed: AltSpeedConfig::default(),
+            seeding: SeedingConfig::default(),
             unknown_keys: Default::default(),
         };
         assert_eq!(
@@ -2684,7 +2794,7 @@ mod tests {
         let path = paths.config_file();
         fs::write(
             &path,
-            "listen_port: 51413\nseeding: { ratio: 2 }\nfuture_key: 1\n",
+            "listen_port: 51413\nnot_a_real_key: { ratio: 2 }\nfuture_key: 1\n",
         )
         .expect("write a file with keys this version does not know");
 
@@ -2702,7 +2812,10 @@ mod tests {
             edited.unknown_keys
         );
         assert!(
-            matches!(edited.unknown_keys.get("seeding"), Some(Value::Mapping(_))),
+            matches!(
+                edited.unknown_keys.get("not_a_real_key"),
+                Some(Value::Mapping(_))
+            ),
             "so is a whole section nobody recognised: {:?}",
             edited.unknown_keys
         );
@@ -2720,7 +2833,10 @@ mod tests {
             again.unknown_keys
         );
         assert!(
-            matches!(again.unknown_keys.get("seeding"), Some(Value::Mapping(_))),
+            matches!(
+                again.unknown_keys.get("not_a_real_key"),
+                Some(Value::Mapping(_))
+            ),
             "and so is the section: {:?}",
             again.unknown_keys
         );
@@ -3484,6 +3600,60 @@ mod tests {
                     }
                 );
                 assert_eq!(loaded.alt_speed.schedule.days, all_days());
+            }
+            other => panic!("expected the partial config, got {other:?}"),
+        }
+    }
+
+    /// The section a person chose survives the file intact, the default section leaves no key at all,
+    /// and a partial section takes the defaults part by part: a config written before this feature
+    /// keeps writing exactly the file it wrote before.
+    #[test]
+    fn seeding_round_trips_and_is_absent_when_default() {
+        let dir = ScratchDir::new("config_seeding");
+        let paths = library(&dir);
+        let path = paths.config_file();
+
+        // A default config saves no `seeding:` line: the key is absent, not present-empty.
+        Config::default()
+            .save(&path)
+            .expect("save a config that never asked for seeding limits");
+        let text = fs::read_to_string(&path).expect("read the saved file");
+        assert_eq!(
+            yaml_value(&text, "seeding"),
+            None,
+            "a default section is not written at all: {text}"
+        );
+
+        // A chosen section comes back field for field, with the lowercase action the file spells.
+        let chosen = Config {
+            seeding: SeedingConfig {
+                ratio: Some(2.5),
+                minutes: Some(90),
+                action: SeedAction::Remove,
+            },
+            ..Config::default()
+        };
+        chosen.save(&path).expect("save the chosen section");
+        let text = fs::read_to_string(&path).expect("read the saved file");
+        for line in ["  ratio: 2.5", "  minutes: 90", "  action: remove"] {
+            assert!(
+                text.contains(line),
+                "the file should carry {line:?}: {text}"
+            );
+        }
+        match Config::load(&paths).expect("read the chosen section back") {
+            ConfigLoad::Loaded(loaded) => assert_eq!(loaded, chosen),
+            other => panic!("expected the saved config back, got {other:?}"),
+        }
+
+        // A partial section takes the whole section's defaults part by part.
+        fs::write(&path, "seeding:\n  ratio: 2\n").expect("write a partial section");
+        match Config::load(&paths).expect("read the partial section") {
+            ConfigLoad::Loaded(loaded) => {
+                assert_eq!(loaded.seeding.ratio, Some(2.0));
+                assert_eq!(loaded.seeding.minutes, None);
+                assert_eq!(loaded.seeding.action, SeedAction::Pause);
             }
             other => panic!("expected the partial config, got {other:?}"),
         }

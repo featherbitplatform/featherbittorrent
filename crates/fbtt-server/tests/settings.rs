@@ -20,7 +20,7 @@ use fbtt_core::config::Limits;
 use fbtt_core::scratch::ScratchDir;
 use fbtt_core::{
     AltSpeedConfig, AuthConfig, ClockTime, Config, Day, DeviceEntry, DownloadsConfig, LibraryLock,
-    Paths, ProxySetting, ProxyType, Schedule, ServerConfig, UserEntry,
+    Paths, ProxySetting, ProxyType, Schedule, SeedAction, SeedingConfig, ServerConfig, UserEntry,
 };
 use fbtt_server::LOGIN_NAMESPACE;
 use fbtt_server::auth::password;
@@ -486,6 +486,24 @@ fn file_alt_speed(served: &Served) -> AltSpeedConfig {
         .expect("the config reads back")
         .expect("a file was written")
         .alt_speed
+}
+
+/// The seeding section as the API takes it: the ratio and the minutes, with the action as the
+/// lowercase word the plan spells.
+fn seeding_body(ratio: Value, minutes: Value, action: &str) -> Value {
+    json!({
+        "ratio": ratio,
+        "minutes": minutes,
+        "action": action,
+    })
+}
+
+/// The seeding section `config.yaml` holds now, as a run reads it.
+fn file_seeding(served: &Served) -> SeedingConfig {
+    Config::load_for_edit(&served.file())
+        .expect("the config reads back")
+        .expect("a file was written")
+        .seeding
 }
 
 /// The downloads section as the API takes it. `program` is the one key that may be absent: `None` leaves
@@ -1304,6 +1322,183 @@ async fn the_view_from_a_config_without_alt_speed_has_the_defaults() {
     assert!(
         !text.contains("alt_speed"),
         "the default section stays out of the file: {text}"
+    );
+
+    served.stop().await;
+}
+
+/// `PUT /api/v1/settings/seeding` answers the section it wrote, leaves the rest of the file alone,
+/// puts the engine under the limits it wrote, and the next start of this library reads the same
+/// section back from the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_seeding_saves_and_applies() {
+    let served = Served::start("settings-seeding-save", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/seeding"),
+        &token,
+        seeding_body(json!(2.5), json!(90), "remove"),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a seeding save answers the settings it made",
+    );
+    let view = body(response).await;
+    assert_eq!(view["seeding"]["ratio"], 2.5, "{view}");
+    assert_eq!(view["seeding"]["minutes"], 90, "{view}");
+    assert_eq!(view["seeding"]["action"], "remove", "{view}");
+
+    // The engine follows the save: the limits the person just wrote are the limits the run is
+    // under, not the ones the run started with.
+    assert_eq!(
+        served.server.seed_limits(),
+        fbt::SeedLimits::new(Some(2.5), Some(Duration::from_secs(90 * 60))),
+        "the save put the engine under the limits it wrote",
+    );
+
+    let stored = file_seeding(&served);
+    assert_eq!(
+        stored,
+        SeedingConfig {
+            ratio: Some(2.5),
+            minutes: Some(90),
+            action: SeedAction::Remove,
+        },
+        "the file holds the section the save wrote",
+    );
+
+    // Stop and serve the same library again: the next run reads the same section back from the
+    // same file, part for part, and starts under the same limits.
+    let served = served.restart().await;
+    let client = http();
+    let token = bearer(&served).await;
+    let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+    assert_eq!(view["seeding"]["ratio"], 2.5, "{view}");
+    assert_eq!(view["seeding"]["minutes"], 90, "{view}");
+    assert_eq!(view["seeding"]["action"], "remove", "{view}");
+    assert_eq!(
+        served.server.seed_limits(),
+        fbt::SeedLimits::new(Some(2.5), Some(Duration::from_secs(90 * 60))),
+        "the restarted run starts under the limits the file holds",
+    );
+
+    served.stop().await;
+}
+
+/// A ratio outside the range the plan allows is refused in the plan's own words, with nothing
+/// written or applied; the same refusal is made for the one ratio the app refuses by its own
+/// rule rather than the engine's - the upper bound - and a string where the number goes is a
+/// badly shaped body, the ordinary answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ratio_out_of_range_is_refused() {
+    let served = Served::start("settings-seeding-range", with_alice).await;
+    served.save_config(&with_alice(served.dir.path()));
+    let client = http();
+    let token = bearer(&served).await;
+    let before = bytes(&served.file());
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/seeding"),
+        &token,
+        seeding_body(json!(10000), json!(null), "pause"),
+    )
+    .await;
+    let (status, code, message) = error_of(response).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a ratio above the plan's bound is a refusal: {message}",
+    );
+    assert_eq!(code, "invalid_setting");
+    assert_eq!(
+        message, "The ratio must be a number from 0 to 9999.",
+        "the plan's own line for a ratio out of range",
+    );
+
+    // The one ratio a person can send that the type itself refuses: negative, and the
+    // deserializer refuses it before the app's rule runs.
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/seeding"),
+        &token,
+        seeding_body(json!(-1), json!(null), "pause"),
+    )
+    .await;
+    let (status, code, _) = error_of(response).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a negative ratio is refused: {code}",
+    );
+    assert_eq!(code, "invalid_request");
+
+    // JSON has no NaN literal: a string where the number goes is a badly shaped body.
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/seeding"),
+        &token,
+        seeding_body(json!("NaN"), json!(null), "pause"),
+    )
+    .await;
+    let (status, code, _) = error_of(response).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a string where the number goes is a refusal",
+    );
+    assert_eq!(code, "invalid_request");
+
+    assert_eq!(bytes(&served.file()), before, "a refusal wrote nothing");
+    assert_eq!(
+        served.server.seed_limits(),
+        fbt::SeedLimits::new(None, None),
+        "or applied anything",
+    );
+
+    served.stop().await;
+}
+
+/// A seeding time of zero is refused in the plan's own words, with nothing written or applied:
+/// the engine accepts a zero duration and fires every seed at once, so the app's rule is the one
+/// that stops that.
+#[tokio::test(flavor = "multi_thread")]
+async fn minutes_zero_is_refused() {
+    let served = Served::start("settings-seeding-zero", with_alice).await;
+    served.save_config(&with_alice(served.dir.path()));
+    let client = http();
+    let token = bearer(&served).await;
+    let before = bytes(&served.file());
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/seeding"),
+        &token,
+        seeding_body(json!(null), json!(0), "pause"),
+    )
+    .await;
+    let (status, code, message) = error_of(response).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "minutes 0 is a refusal: {message}",
+    );
+    assert_eq!(code, "invalid_setting");
+    assert_eq!(
+        message, "The seeding time must be from 1 to 525600 minutes.",
+        "the plan's own line for a seeding time out of range",
+    );
+
+    assert_eq!(bytes(&served.file()), before, "a refusal wrote nothing");
+    assert_eq!(
+        served.server.seed_limits(),
+        fbt::SeedLimits::new(None, None),
+        "or applied anything",
     );
 
     served.stop().await;

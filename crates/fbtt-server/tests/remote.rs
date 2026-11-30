@@ -28,8 +28,9 @@ use fbtt_core::scratch::ScratchDir;
 use fbtt_core::{
     AddSource, AltSpeedConfig, AuthConfig, Client, ClockTime, Command, Config, Connection, Day,
     DeviceCommand, DeviceEntry, DirListing, LibraryLock, LinkState, LiveLimits, LoginMethod,
-    Notice, Paths, RemoteBackend, RemoteTarget, RowState, Schedule, Secret, ServerConfig,
-    SettingsChange, SettingsCommand, SettingsState, TorrentId, UserEntry,
+    Notice, Paths, RemoteBackend, RemoteTarget, RowState, Schedule, Secret, SeedAction,
+    SeedingConfig, ServerConfig, SettingsChange, SettingsCommand, SettingsState, TorrentId,
+    UserEntry,
 };
 use fbtt_server::Server;
 use fbtt_server::auth::password;
@@ -1577,6 +1578,79 @@ async fn saving_the_alternative_pair_on_an_old_server_changes_nothing_else() {
     assert!(
         view.alt_speed.download_kib == 0 && !view.alt_speed.active,
         "the view's own alternative half stays the defaults this server never heard of: {view:?}"
+    );
+
+    shutdown(&mut client).await;
+}
+
+/// The save the screen makes when somebody edits the seeding limits, on that same older server: the
+/// `404` is about that route and nothing else. The line is the usual "too old" one, the settings state
+/// stays exactly as it was - Speed, Downloads and Proxy all live on that server - and a save of the
+/// half it does have works afterwards as it always did.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_the_seeding_section_on_an_old_server_changes_nothing_else() {
+    let fake = Fake::plain();
+    let addr = serve(old_server_routes(&fake)).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Seeding(SeedingConfig {
+            ratio: Some(2.5),
+            minutes: Some(90),
+            action: SeedAction::Remove,
+        }),
+    ))));
+    let problem = text(
+        notice_that(
+            &mut client,
+            |notice| matches!(notice, Notice::Error(line) if line.contains("too old")),
+        )
+        .await,
+    );
+    assert!(
+        problem.contains("too old"),
+        "the refused save says why in the usual words: {problem}"
+    );
+    let snap = client.snapshot();
+    assert!(
+        matches!(snap.settings, SettingsState::Loaded(_)),
+        "the 404 named the seeding route, not the settings this server has: {snap:?}"
+    );
+    let asked = fake.settings_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        asked, 1,
+        "the refused save is the seeding route's own route, not the settings read: {asked}"
+    );
+
+    // And the half that server does have saves afterwards, exactly as on its own release: the same
+    // command the screen sends, the same "Saved." answer, and the new numbers on the view.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Speed(LiveLimits {
+            download_kib: 256,
+            upload_kib: 128,
+            active_downloads: None,
+            active_seeds: None,
+            active_total: None,
+        }),
+    ))));
+    let problem = text(
+        notice_that(
+            &mut client,
+            |notice| matches!(notice, Notice::Info(line) if line.contains("Saved")),
+        )
+        .await,
+    );
+    assert!(
+        problem.contains("Saved"),
+        "a speed save on that server answers the usual way: {problem}"
     );
 
     shutdown(&mut client).await;

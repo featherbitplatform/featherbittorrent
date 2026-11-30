@@ -104,6 +104,12 @@ required-features = ["test-support"]
 name = "alt_speed"
 required-features = ["test-support"]
 
+# The seeding limits end to end: the config a run starts with, the save that reaches the running
+# engine, and the action the task takes when a torrent reaches the limit.
+[[test]]
+name = "seeding"
+required-features = ["test-support"]
+
 [[test]]
 name = "stream"
 required-features = ["test-support"]

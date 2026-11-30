@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::client::LiveLimits;
-use crate::config::{AltSpeedConfig, BAD_CLOCK_TIME, DownloadsConfig, NO_DAYS};
+use crate::config::{AltSpeedConfig, BAD_CLOCK_TIME, DownloadsConfig, NO_DAYS, SeedingConfig};
 use crate::proxy::{ProxyProblem, ProxySetting, ProxyType};
 
 /// The alternative limits as a surface sees them: rates, the switch, and the window.
@@ -32,6 +32,14 @@ use crate::proxy::{ProxyProblem, ProxySetting, ProxyType};
 /// file holds and the shape `PUT /api/v1/settings/alt-speed` takes, so there is no third thing to
 /// keep in step.
 pub type AltSpeedView = AltSpeedConfig;
+
+/// The seeding limits as a surface sees them: the ratio, the minutes and the action taken when a
+/// limit is reached.
+///
+/// This is the config section itself, not a copy of it: the shape a surface reads is the shape the
+/// file holds and the shape `PUT /api/v1/settings/seeding` takes, so there is no third thing to
+/// keep in step.
+pub type SeedingView = SeedingConfig;
 
 /// What a Settings screen shows: the limits the engine is running under, and the downloads settings.
 ///
@@ -56,6 +64,11 @@ pub struct SettingsView {
     /// - unlimited rates, the switch off - and every surface hides the switch from that answer.
     #[serde(default)]
     pub alt_speed: AltSpeedView,
+    /// The seeding limits and the action taken when one is reached: the ratio, the minutes and
+    /// the action. A server from before this section answers without it, which reads as the defaults
+    /// - no limits, the torrent paused - and every surface hides the section from that answer.
+    #[serde(default)]
+    pub seeding: SeedingView,
 }
 
 /// The downloads section of the view: the folders, the switch, the program, and the latest complaint
@@ -336,6 +349,10 @@ pub enum SettingsProblem {
     BadClockTime,
     /// An alternative-limits schedule names no days, so its window can never open.
     NoDays,
+    /// A ratio that is not a number from 0 to 9999.
+    BadRatio,
+    /// A seeding time that is not a whole number of minutes from 1 to 525600.
+    BadSeedMinutes,
 }
 
 impl SettingsProblem {
@@ -361,6 +378,8 @@ impl SettingsProblem {
             // who gets refused in a browser reads the line they would have read in the file.
             SettingsProblem::BadClockTime => BAD_CLOCK_TIME,
             SettingsProblem::NoDays => NO_DAYS,
+            SettingsProblem::BadRatio => "The ratio must be a number from 0 to 9999.",
+            SettingsProblem::BadSeedMinutes => "The seeding time must be from 1 to 525600 minutes.",
         }
     }
 }
@@ -381,6 +400,27 @@ pub fn validate_alt_speed(change: &AltSpeedConfig) -> Result<(), SettingsProblem
     }
     if change.schedule.days.is_empty() {
         return Err(SettingsProblem::NoDays);
+    }
+    Ok(())
+}
+
+/// Whether a submitted seeding section may be written, or which line to answer it with.
+///
+/// The ratio is the one number in the section with an upper bound of its own: the plan's range is
+/// 0 to 9999, and the engine accepts any finite non-negative number with no upper bound, so the
+/// upper bound is this check's to make. Minutes must be a whole number of minutes of one year or
+/// less - the plan's range - and a time of zero is refused rather than handed to the engine as a
+/// limit that fires at once on every seed.
+pub fn validate_seeding(change: &SeedingConfig) -> Result<(), SettingsProblem> {
+    if let Some(ratio) = change.ratio
+        && (!ratio.is_finite() || ratio < 0.0 || ratio > 9999.0)
+    {
+        return Err(SettingsProblem::BadRatio);
+    }
+    if let Some(minutes) = change.minutes
+        && !(1..=525_600).contains(&minutes)
+    {
+        return Err(SettingsProblem::BadSeedMinutes);
     }
     Ok(())
 }
@@ -574,10 +614,11 @@ mod tests {
     use super::{
         AltSpeedConfig, DownloadsChange, DownloadsConfig, DownloadsView, OnCompleteSet,
         OnCompleteView, PasswordChange, PasswordStorage, ProxyChange, ProxyView, SettingsProblem,
-        SettingsView, batch_file, validate_alt_speed, validate_downloads,
+        SettingsView, batch_file, validate_alt_speed, validate_downloads, validate_seeding,
     };
     use crate::client::LiveLimits;
     use crate::config::{ClockTime, Day, Schedule};
+    use crate::config::{SeedAction, SeedingConfig};
     use crate::proxy::{ProxyProblem, ProxySetting, ProxyType};
     use crate::scratch::ScratchDir;
     use std::fs;
@@ -1096,6 +1137,11 @@ mod tests {
                     days: vec![Day::Mon, Day::Tue, Day::Wed, Day::Thu, Day::Fri],
                 },
             },
+            seeding: SeedingConfig {
+                ratio: Some(2.5),
+                minutes: Some(90),
+                action: SeedAction::Remove,
+            },
         };
 
         let json = serde_json::to_value(&view).expect("a view is JSON");
@@ -1145,6 +1191,18 @@ mod tests {
             json["alt_speed"]["schedule"]["days"],
             serde_json::json!(["mon", "tue", "wed", "thu", "fri"]),
             "the days carry the same lowercase names the config file uses: {json}"
+        );
+        assert_eq!(
+            json["seeding"]["action"], "remove",
+            "the action is a plain lowercase word under its own section: {json}"
+        );
+        assert_eq!(
+            json["seeding"]["ratio"], 2.5,
+            "the ratio is a plain number, the way the engine reads it: {json}"
+        );
+        assert_eq!(
+            json["seeding"]["minutes"], 90,
+            "the minutes are a plain whole number: {json}"
         );
 
         // The same view reads back as itself: this is the wire shape the backends parse, not only the
@@ -1256,6 +1314,96 @@ mod tests {
         // The section's own defaults - rates 0, switch off, seven days - pass: 0 is unlimited,
         // not a complaint, and the rates have no refusals of their own.
         assert_eq!(validate_alt_speed(&AltSpeedConfig::default()), Ok(()));
+    }
+
+    /// The seeding section's refusals, in the plan's own words, and the shape a valid section
+    /// passes with. The ratio is the one number with an upper bound of its own: the engine takes
+    /// any finite non-negative number, so 10000 is this check's to refuse; a negative or non-finite
+    /// ratio reaches here from an in-memory change, and minutes 0 or past the year are the plan's
+    /// other two refusals.
+    #[test]
+    fn validate_seeding_refuses_a_ratio_out_of_range_and_a_time_out_of_range() {
+        let ok = SeedingConfig {
+            ratio: Some(1.5),
+            minutes: Some(90),
+            action: SeedAction::Pause,
+        };
+        assert_eq!(
+            validate_seeding(&ok),
+            Ok(()),
+            "a ratio and a time inside the plan's range are a section"
+        );
+
+        let no_limits = SeedingConfig {
+            ratio: None,
+            minutes: None,
+            action: SeedAction::Pause,
+        };
+        assert_eq!(
+            validate_seeding(&no_limits),
+            Ok(()),
+            "no limits at all is a section"
+        );
+
+        let too_big = SeedingConfig {
+            ratio: Some(10000.0),
+            ..ok.clone()
+        };
+        assert_eq!(
+            validate_seeding(&too_big).unwrap_err().message(),
+            "The ratio must be a number from 0 to 9999.",
+            "a ratio above the plan's bound is refused in the plan's words"
+        );
+
+        let negative = SeedingConfig {
+            ratio: Some(-1.0),
+            ..ok.clone()
+        };
+        assert_eq!(
+            validate_seeding(&negative).unwrap_err().message(),
+            "The ratio must be a number from 0 to 9999.",
+            "a ratio below the plan's bound is refused the same way"
+        );
+
+        let not_finite = SeedingConfig {
+            ratio: Some(f64::NAN),
+            ..ok.clone()
+        };
+        assert_eq!(
+            validate_seeding(&not_finite).unwrap_err().message(),
+            "The ratio must be a number from 0 to 9999.",
+            "a ratio that is not a number is refused the same way"
+        );
+
+        let zero_minutes = SeedingConfig {
+            minutes: Some(0),
+            ..ok.clone()
+        };
+        assert_eq!(
+            validate_seeding(&zero_minutes).unwrap_err().message(),
+            "The seeding time must be from 1 to 525600 minutes.",
+            "minutes 0 is the engine's own limit that fires at once, refused by the app"
+        );
+
+        let year_plus_a_minute = SeedingConfig {
+            minutes: Some(525_601),
+            ..ok.clone()
+        };
+        assert_eq!(
+            validate_seeding(&year_plus_a_minute).unwrap_err().message(),
+            "The seeding time must be from 1 to 525600 minutes.",
+            "a minute past the year is refused the same way"
+        );
+
+        let one_year = SeedingConfig {
+            minutes: Some(525_600),
+            ..ok.clone()
+        };
+        assert_eq!(
+            validate_seeding(&one_year),
+            Ok(()),
+            "one year of minutes is the plan's bound, not past it"
+        );
     }
 
     /// Only a desktop app with no keychain explains where the proxy password went, in the plan's words.

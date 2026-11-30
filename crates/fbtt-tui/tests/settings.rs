@@ -43,6 +43,7 @@ fn view(editable: bool) -> SettingsView {
         },
         proxy: fbtt_core::ProxyView::default(),
         alt_speed: fbtt_core::AltSpeedConfig::default(),
+        seeding: fbtt_core::SeedingConfig::default(),
     }
 }
 

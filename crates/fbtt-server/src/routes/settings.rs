@@ -52,8 +52,8 @@ use fbtt_core::fs_list::inside_roots;
 use fbtt_core::proxy::ProxyHealth;
 use fbtt_core::{
     AltSpeedConfig, Config, DownloadsChange, DownloadsView, LiveLimits, OnCompleteView,
-    ProxyChange, ProxyProblem, ProxySetting, ProxyType, ProxyView, SettingsProblem, SettingsView,
-    validate_alt_speed, validate_downloads,
+    ProxyChange, ProxyProblem, ProxySetting, ProxyType, ProxyView, SeedingConfig, SettingsProblem,
+    SettingsView, validate_alt_speed, validate_downloads, validate_seeding,
 };
 use serde::Deserialize;
 
@@ -624,6 +624,7 @@ async fn view(
         },
         proxy: proxy_view(shared, config).await?,
         alt_speed: config.alt_speed.clone(),
+        seeding: config.seeding.clone(),
     })
 }
 
@@ -701,6 +702,49 @@ pub(super) async fn put_alt_speed_active(
 ) -> Result<Json<SettingsView>, RouteError> {
     let Json(AltSpeedActive { active }) = given?;
     let config = set_alt_speed_active(&shared, active)
+        .await
+        .map_err(|error| error.named(CONFIG_UNREADABLE))?;
+    Ok(Json(view(&shared, &config, &headers).await?))
+}
+
+/// `PUT /api/v1/settings/seeding`: the seeding limits and the action taken when one is reached,
+/// saved to `config.yaml` and answered as the view the save left behind.
+///
+/// The whole section is written - the ratio, the minutes and the action - and the engine is put
+/// under the limits the file now holds inside the same write, so two saves racing cannot leave the
+/// run under the older section. The task that acts on a limit is told through the channel the
+/// server owns, so the file, the engine and the task cannot disagree: a save that is refused
+/// changes none of the three.
+pub(super) async fn put_seeding(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    given: Result<Json<SeedingConfig>, JsonRejection>,
+) -> Result<Json<SettingsView>, RouteError> {
+    let Json(section) = given?;
+    // The same checks the file and the TUI make, in the same words: a ratio outside the plan's
+    // range, or a minute count of zero or past the year, is refused before anything is written.
+    if let Err(problem) = validate_seeding(&section) {
+        return Err(problem_error(problem));
+    }
+    let updates = shared.seeding_updates();
+    let session = shared.session().clone();
+    let config = shared
+        .write_config(
+            move |config| {
+                config.seeding = section;
+                Ok(())
+            },
+            move |config| {
+                // The limits the person just saved are the limits in force: the engine is put
+                // under them the moment the write lands, in the same write the file was saved in.
+                // A failure here cannot fail after the validation passed; the log line is the same
+                // one the alternative pair's save logs.
+                if let Err(error) = session.set_seed_limits(config.seeding.limits()) {
+                    tracing::warn!(error = %error, "the seeding limits could not be applied");
+                }
+                let _ = updates.send_replace(config.seeding.clone());
+            },
+        )
         .await
         .map_err(|error| error.named(CONFIG_UNREADABLE))?;
     Ok(Json(view(&shared, &config, &headers).await?))
