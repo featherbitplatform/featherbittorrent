@@ -90,6 +90,7 @@ export default function SeedingSection({ client: given }: { client?: Api }) {
   }, [client])
 
   const dirty =
+    !tooOld &&
     values !== null &&
     base !== null &&
     (values.ratio !== base.ratio || values.minutes !== base.minutes || values.action !== base.action)

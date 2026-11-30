@@ -42,6 +42,8 @@ export function parseMinutes(text: string): FieldParse {
  */
 export function ratioText(value: number): string {
   if (!Number.isFinite(value)) return ''
+  // A negative ratio or -0 (a hand-edited file) means no limit on the server: an empty field.
+  if (value < 0 || Object.is(value, -0)) return ''
   if (value === 0) return '0'
   const raw = String(value)
   if (!raw.includes('e') && !raw.includes('E')) return raw
