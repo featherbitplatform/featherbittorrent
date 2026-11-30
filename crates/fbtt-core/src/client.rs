@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
-use crate::config::{AltSpeedConfig, Limits, SeedingConfig};
+use crate::config::{AltSpeedConfig, Limits, PrivacyConfig, SeedingConfig};
 use crate::proxy::ProxyHealth;
 use crate::settings::{ConnectionChange, DownloadsChange, ProxyChange, SettingsView};
 
@@ -406,6 +406,9 @@ pub enum SettingsChange {
     /// The connection settings: the port, the two forwarding switches, the two peer limits and the
     /// encryption policy, applied to the running engine at once.
     Connection(ConnectionChange),
+    /// The privacy settings: the DHT, PEX and local peer discovery switches, the network interface
+    /// traffic is bound to and the blocklist's source, applied to the running engine at once.
+    Privacy(PrivacyConfig),
 }
 
 /// What a snapshot knows about the settings.

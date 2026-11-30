@@ -149,6 +149,20 @@ pub(crate) struct Shared {
     /// against to decide whether the port moves, rather than the file's values, which every save of any
     /// section reads back and which a hand edit can have moved without the engine following.
     running_connection: Mutex<(u16, fbtt_core::ConnectionConfig)>,
+    /// `serve --offline` (a debug build's switch): every network this server applies keeps discovery and
+    /// port forwarding off and every socket on loopback, whatever is saved
+    /// ([`fbtt_core::engine_network`]). Fixed for the run.
+    offline: bool,
+    /// Where the interface list comes from: the machine's, or a test's. What the privacy route checks a
+    /// name against, what the interfaces route answers and what the watcher reads.
+    interfaces: Arc<dyn fbtt_core::Interfaces>,
+    /// The interface the engine is bound to (the running privacy section's name, not the file's) and
+    /// the addresses of it the engine was last given. Changed by a privacy save and by the watcher, both
+    /// under [`changing_config`](Self::changing_config).
+    binding: Mutex<fbtt_core::Binding>,
+    /// The last error the engine answered a move onto the interface's addresses with, while the moves
+    /// keep failing: the watcher logs a warning when it changes, not on every list.
+    rebind_problem: Mutex<Option<String>>,
     /// Where the proxy password is kept instead of `config.yaml`, on the desktop app's engine
     /// ([`crate::DesktopAccess::proxy_password`]); `None` on any other server. Not in a `Debug` printing.
     proxy_password: Option<Arc<crate::KeychainWorker>>,
@@ -242,6 +256,8 @@ impl Shared {
         automation: fbtt_core::downloads::AutomationHandle,
         alt_updates: mpsc::UnboundedSender<(fbtt_core::Schedule, bool)>,
         seeding_updates: tokio::sync::watch::Sender<fbtt_core::SeedingConfig>,
+        options: &fbtt_core::EngineOptions,
+        binding: fbtt_core::Binding,
     ) -> Self {
         // The login stores are built from the server section; a config with none is the defaults, which is
         // what `Server::build` serves on in the same case.
@@ -269,6 +285,10 @@ impl Shared {
             session,
             base_settings: Mutex::new(base_settings),
             running_connection,
+            offline: options.offline,
+            interfaces: Arc::clone(options.interfaces()),
+            binding: Mutex::new(binding),
+            rebind_problem: Mutex::new(None),
             proxy_password,
             automation,
             alt_updates,
@@ -323,6 +343,70 @@ impl Shared {
         connection: fbtt_core::ConnectionConfig,
     ) {
         *locked(&self.running_connection) = (port, connection);
+    }
+
+    /// Whether this run is `serve --offline`.
+    pub(crate) fn offline(&self) -> bool {
+        self.offline
+    }
+
+    /// Where the interface list comes from.
+    pub(crate) fn interfaces(&self) -> &Arc<dyn fbtt_core::Interfaces> {
+        &self.interfaces
+    }
+
+    /// The interface the engine is bound to and its addresses as last given, as a copy, so the caller
+    /// does not hold the lock while it awaits the engine.
+    pub(crate) fn binding(&self) -> fbtt_core::Binding {
+        locked(&self.binding).clone()
+    }
+
+    /// Replaces the binding: what a privacy save writes once the engine holds it.
+    pub(crate) fn set_binding(&self, binding: fbtt_core::Binding) {
+        *locked(&self.binding) = binding;
+    }
+
+    /// One list from the interface watcher, applied under the config lock, so it never races a save:
+    /// when the running interface's addresses are not the ones the engine holds, the engine is moved
+    /// onto them (only `bind` and the listen addresses), and while the interface is missing onto none.
+    /// The name is the running one, read now. The comparison is with what the engine holds, so a change
+    /// the engine could not take is tried again with the next list.
+    pub(crate) async fn rebind(&self, list: Vec<fbtt_core::Interface>) {
+        let _guard = self.changing_config.lock().await;
+        let was = self.binding();
+        let next = fbtt_core::Binding::resolve(was.name.as_deref(), &list);
+        let Some(name) = next.name.clone() else {
+            return;
+        };
+        let current = self.session.network_settings();
+        let wanted =
+            fbtt_core::interfaces::rebound(&current, &self.base_settings(), &next, self.offline);
+        let went_away = was.up() && !next.up();
+        self.set_binding(next);
+        if wanted == current {
+            // The engine is where it should be (a save or its own retry got it there): a later
+            // failure with the same words is news again.
+            locked(&self.rebind_problem).take();
+            return;
+        }
+        match self.session.set_network_settings(wanted).await {
+            Err(e) => {
+                let text = e.to_string();
+                let mut problem = locked(&self.rebind_problem);
+                if problem.as_deref() != Some(text.as_str()) {
+                    tracing::warn!(error = %text, "the engine could not move to the interface's new addresses");
+                }
+                *problem = Some(text);
+            }
+            Ok(()) => {
+                if locked(&self.rebind_problem).take().is_some() {
+                    tracing::info!("the engine moved to the interface's addresses");
+                }
+            }
+        }
+        if went_away {
+            tracing::warn!("{}", fbtt_core::interfaces::waiting_for(&name));
+        }
     }
 
     /// The keychain the proxy password is kept in, when this is the desktop app's engine on a system that
@@ -653,6 +737,13 @@ impl Shared {
         written.proxy = current.proxy.take();
         *current = written;
         Ok(())
+    }
+
+    /// Sets the proxy the config this run reports from holds, for an `apply` handed to
+    /// [`write_config_then`](Self::write_config_then) whose engine holds the new proxy although the apply
+    /// failed (a bound change fails closed): the proxy route's. Called under the same guard.
+    pub(crate) fn set_running_proxy(&self, proxy: Option<fbtt_core::ProxySetting>) {
+        locked(&self.current).proxy = proxy;
     }
 
     /// The config as the last write left it, this run's own to begin with: what a settings screen reads
@@ -1662,6 +1753,13 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
             "/api/v1/settings/connection",
             put(settings::put_connection).layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
         )
+        // The privacy settings: the discovery switches, the network interface and the blocklist's
+        // source, saved and applied without a restart; and the interfaces a name may be chosen from.
+        .route(
+            "/api/v1/settings/privacy",
+            put(settings::put_privacy).layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
+        )
+        .route("/api/v1/settings/interfaces", get(settings::get_interfaces))
         .with_state(shared)
 }
 

@@ -20,6 +20,7 @@ pub mod config;
 pub mod downloads;
 pub mod engine;
 pub mod fs_list;
+pub mod interfaces;
 pub mod local;
 pub mod lock;
 pub mod paths;
@@ -41,9 +42,13 @@ pub use client::{
 pub use config::{
     AltSpeedConfig, AuthConfig, ClockTime, Config, ConfigError, ConfigLoad, ConnectionConfig,
     CookieSecure, Day, DeviceEntry, DownloadsConfig, Encryption, LogoSetting, PlayerConfig,
-    Schedule, SeedAction, SeedingConfig, ServerConfig, UserEntry, web_ui_env_override,
+    PrivacyConfig, Schedule, SeedAction, SeedingConfig, ServerConfig, UserEntry,
+    web_ui_env_override,
 };
 pub use engine::Engine;
+pub use interfaces::{
+    Binding, EngineOptions, Interface, Interfaces, SystemInterfaces, engine_network,
+};
 pub use local::LocalBackend;
 pub use lock::{LibraryLock, LockError};
 pub use paths::Paths;
@@ -52,10 +57,11 @@ pub use proxy::{
 };
 pub use remote::{RemoteBackend, Secret};
 pub use settings::{
-    AltSpeedView, ConnectionChange, ConnectionView, DownloadsChange, DownloadsView, OnCompleteSet,
-    OnCompleteView, PROXY_PASSWORD_IN_CONFIG, PasswordChange, PasswordStorage, ProxyChange,
-    ProxyView, SeedingView, SettingsProblem, SettingsView, next_base, port_change, port_not_free,
-    validate_alt_speed, validate_connection, validate_downloads, validate_seeding,
+    AltSpeedView, BlocklistState, ConnectionChange, ConnectionView, DownloadsChange, DownloadsView,
+    ForcedOff, OnCompleteSet, OnCompleteView, PROXY_PASSWORD_IN_CONFIG, PasswordChange,
+    PasswordStorage, PrivacyView, ProxyChange, ProxyView, SeedingView, SettingsProblem,
+    SettingsView, next_base, port_change, port_not_free, privacy_base, validate_alt_speed,
+    validate_connection, validate_downloads, validate_privacy, validate_seeding,
 };
 pub use ui_state::{LastUsed, LoginMethod, RemoteTarget, UiState};
 

@@ -87,6 +87,8 @@ crossterm_winapi.workspace = true
 # The test process holds `LibraryLock` to make the binary's second acquire lose, and `fbtt_core::scratch`
 # gives the pure decisions above a library directory of their own to read.
 fbtt-core = { workspace = true, features = ["test-support"] }
+# The `serve --offline` test reads the server's settings view, which is JSON.
+serde_json.workspace = true
 
 # Packages: cargo-deb and cargo-generate-rpm read these two sections (both tools are pinned in
 # .github/workflows/release.yml; they are packaging tools, not dependencies of the build). The binary

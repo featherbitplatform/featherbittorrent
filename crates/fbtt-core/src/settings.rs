@@ -25,8 +25,9 @@ use serde::{Deserialize, Serialize};
 use crate::client::LiveLimits;
 use crate::config::{
     AltSpeedConfig, BAD_CLOCK_TIME, ConnectionConfig, DownloadsConfig, Encryption, NO_DAYS,
-    SeedingConfig,
+    PrivacyConfig, SeedingConfig,
 };
+use crate::interfaces::{Binding, Interface};
 use crate::proxy::{ProxyProblem, ProxySetting, ProxyType};
 
 /// The alternative limits as a surface sees them: rates, the switch, and the window.
@@ -134,6 +135,146 @@ impl ConnectionChange {
     }
 }
 
+/// Which privacy switches an override keeps off, whatever the person saved: `true` beside a switch the
+/// config has on and the engine is not running. The proxy rule (spec 3.3), an interface binding (local
+/// peer discovery cannot run on a bound session) and `serve --offline` are the overrides; a surface
+/// shows `Off while a proxy is set` beside such a switch and does not let it be toggled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ForcedOff {
+    /// The DHT is on in the config and off in the engine.
+    pub dht: bool,
+    /// PEX is on in the config and off in the engine.
+    pub pex: bool,
+    /// Local peer discovery is on in the config and off in the engine.
+    pub lsd: bool,
+}
+
+/// How the blocklist did when it was last loaded. Filled in by the blocklist itself (round 3, Task 9);
+/// until then always the default: nothing loaded and nothing wrong.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlocklistState {
+    /// The address ranges in force.
+    pub ranges: usize,
+    /// The lines of the source that were not a range.
+    pub skipped: usize,
+    /// When the list in force was loaded, in seconds since the Unix epoch.
+    pub updated_unix: Option<u64>,
+    /// Why the last load failed, display-safe, when it did.
+    pub problem: Option<String>,
+}
+
+/// The privacy settings as a surface sees them: the section as the file holds it, plus what the engine
+/// makes of it right now.
+///
+/// `forced_off` names the switches an override keeps off. `interface_up` is `None` with no interface
+/// configured, `Some(true)` while the engine is sending through it and `Some(false)` while it is not
+/// (the interface is missing, has no usable address, or the engine could not build its network on it):
+/// no traffic until it is back. `interfaces` are the names the engine's machine has now, display-safe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacyView {
+    /// Run a DHT node.
+    pub dht: bool,
+    /// Exchange peers with connected peers (PEX).
+    pub pex: bool,
+    /// Local peer discovery.
+    pub lsd: bool,
+    /// The network interface traffic is bound to. `None`: any.
+    pub interface: Option<String>,
+    /// Where the blocklist is loaded from.
+    pub blocklist: Option<String>,
+    /// The switches an override keeps off.
+    pub forced_off: ForcedOff,
+    /// Whether traffic is flowing through the configured interface; `None` with none configured.
+    pub interface_up: Option<bool>,
+    /// The interface names on the engine's machine now, display-safe.
+    pub interfaces: Vec<String>,
+    /// How the blocklist did when it was last loaded.
+    pub blocklist_state: BlocklistState,
+}
+
+impl Default for PrivacyView {
+    /// The section a library has before anybody asked for privacy settings, with nothing forced off.
+    fn default() -> Self {
+        PrivacyView::of(&PrivacyConfig::default())
+    }
+}
+
+impl PrivacyView {
+    /// The view of `config` with nothing known about the engine yet.
+    pub fn of(config: &PrivacyConfig) -> PrivacyView {
+        PrivacyView {
+            dht: config.dht,
+            pex: config.pex,
+            lsd: config.lsd,
+            // Display-safe, as the list's names are, so the saved name is found in that list.
+            interface: config
+                .interface
+                .as_deref()
+                .map(|name| fbt::display_safe(name, fbt::MAX_DISPLAY_CHARS)),
+            blocklist: config.blocklist.clone(),
+            forced_off: ForcedOff::default(),
+            interface_up: None,
+            interfaces: Vec::new(),
+            blocklist_state: BlocklistState::default(),
+        }
+    }
+
+    /// The view a backend answers: `config` as the file holds it, what `session` runs now, the running
+    /// `binding` and the interface `list` the machine has.
+    ///
+    /// Everything about the engine is read off the session, never assumed from what was asked: a
+    /// switch is forced off when the config has it on and the engine's effective settings do not, and
+    /// the interface is up only while the engine holds addresses of it and has a network built on
+    /// them (a bound change that failed leaves the engine with no listen address).
+    pub fn read(
+        config: &PrivacyConfig,
+        session: &fbt::Session,
+        binding: &Binding,
+        list: &[Interface],
+    ) -> PrivacyView {
+        let effective = session.network_settings().effective();
+        let pex = session.connection_settings().pex_enabled;
+        PrivacyView {
+            forced_off: ForcedOff {
+                dht: config.dht && !effective.dht_enabled,
+                pex: config.pex && !pex,
+                lsd: config.lsd && !effective.enable_lsd,
+            },
+            interface_up: binding
+                .name
+                .as_ref()
+                .map(|_| binding.up() && !session.local_addrs().is_empty()),
+            interfaces: crate::interfaces::names(list),
+            ..PrivacyView::of(config)
+        }
+    }
+}
+
+/// The base after a privacy save: `base` with the three switches the section owns, and nothing else
+/// moved. The interface binding is not part of the base ([`crate::interfaces::engine_network`]).
+pub fn privacy_base(base: &fbt::Settings, privacy: &PrivacyConfig) -> fbt::Settings {
+    let mut next = base.clone();
+    next.dht_enabled = privacy.dht;
+    next.enable_lsd = privacy.lsd;
+    next.pex_enabled = privacy.pex;
+    next
+}
+
+/// Whether a submitted privacy section may be written, or which one line to answer it with: an
+/// interface that is not in `list` (the machine's interfaces now) is refused. `None` (any interface) is
+/// always allowed. The blocklist's source is not checked here (round 3, Task 9).
+pub fn validate_privacy(change: &PrivacyConfig, list: &[Interface]) -> Result<(), SettingsProblem> {
+    match &change.interface {
+        Some(name) if !crate::interfaces::exists(list, name) => {
+            Err(SettingsProblem::NoSuchInterface)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// What a Settings screen shows: the limits the engine is running under, and the downloads settings.
 ///
 /// Both are the engine's own state as this run reads it, never a form's half-edited values, so two
@@ -168,6 +309,11 @@ pub struct SettingsView {
     /// section from that answer.
     #[serde(default)]
     pub connection: ConnectionView,
+    /// The privacy settings: the three discovery switches, the network interface and the blocklist,
+    /// with what the engine makes of them. A server from before this section answers without it, which
+    /// reads as the defaults, and every surface hides the section from that answer.
+    #[serde(default)]
+    pub privacy: PrivacyView,
 }
 
 /// The downloads section of the view: the folders, the switch, the program, and the latest complaint
@@ -458,6 +604,8 @@ pub enum SettingsProblem {
     BadMaxConnections,
     /// A per-torrent limit that is not a number from 1 to the maximum connections.
     BadMaxPerTorrent,
+    /// A network interface this machine does not have.
+    NoSuchInterface,
 }
 
 impl SettingsProblem {
@@ -490,6 +638,7 @@ impl SettingsProblem {
             SettingsProblem::BadMaxPerTorrent => {
                 "Connections per torrent must be from 1 to the maximum connections."
             }
+            SettingsProblem::NoSuchInterface => "No such network interface on this machine.",
         }
     }
 }
@@ -780,14 +929,16 @@ pub(crate) fn batch_file(program: &Path) -> bool {
 mod tests {
     use super::{
         AltSpeedConfig, ConnectionChange, ConnectionView, DownloadsChange, DownloadsConfig,
-        DownloadsView, Encryption, OnCompleteSet, OnCompleteView, PasswordChange, PasswordStorage,
-        ProxyChange, ProxyView, SettingsProblem, SettingsView, batch_file, next_base, port_change,
-        port_not_free, validate_alt_speed, validate_connection, validate_downloads,
-        validate_seeding,
+        DownloadsView, Encryption, ForcedOff, OnCompleteSet, OnCompleteView, PasswordChange,
+        PasswordStorage, PrivacyView, ProxyChange, ProxyView, SettingsProblem, SettingsView,
+        batch_file, next_base, port_change, port_not_free, privacy_base, validate_alt_speed,
+        validate_connection, validate_downloads, validate_privacy, validate_seeding,
     };
     use crate::client::LiveLimits;
+    use crate::config::PrivacyConfig;
     use crate::config::{ClockTime, ConnectionConfig, Day, Schedule};
     use crate::config::{SeedAction, SeedingConfig};
+    use crate::interfaces::Interface;
     use crate::proxy::{ProxyProblem, ProxySetting, ProxyType};
     use crate::scratch::ScratchDir;
     use std::fs;
@@ -1265,6 +1416,52 @@ mod tests {
         );
     }
 
+    /// A name the machine does not have is refused with the plan's line; any interface (`None`) and a
+    /// name the list has are taken.
+    #[test]
+    fn validate_privacy_refuses_an_unknown_interface() {
+        let list = vec![Interface {
+            name: "wg0".to_string(),
+            addresses: vec!["10.0.0.2".parse().expect("an address")],
+        }];
+        let named = |name: Option<&str>| PrivacyConfig {
+            interface: name.map(str::to_string),
+            ..PrivacyConfig::default()
+        };
+        assert_eq!(validate_privacy(&named(None), &list), Ok(()));
+        assert_eq!(validate_privacy(&named(Some("wg0")), &list), Ok(()));
+        assert_eq!(
+            validate_privacy(&named(Some("tun9")), &list),
+            Err(SettingsProblem::NoSuchInterface)
+        );
+        assert_eq!(
+            SettingsProblem::NoSuchInterface.message(),
+            "No such network interface on this machine."
+        );
+    }
+
+    /// A privacy save moves the three switches in the base and nothing else: not the limits, not the
+    /// encryption, not the forwarding switches, and never the binding.
+    #[test]
+    fn privacy_base_moves_only_the_three_switches() {
+        let mut base = fbt::Settings::default();
+        base.max_peers_global = 77;
+        base.enable_upnp = false;
+        let privacy = PrivacyConfig {
+            dht: false,
+            pex: false,
+            lsd: false,
+            interface: Some("wg0".to_string()),
+            blocklist: None,
+        };
+        let next = privacy_base(&base, &privacy);
+        assert!(!next.dht_enabled && !next.pex_enabled && !next.enable_lsd);
+        assert_eq!(next.max_peers_global, 77);
+        assert_eq!(next.encryption, base.encryption);
+        assert!(!next.enable_upnp);
+        assert_eq!(next.bind, None);
+    }
+
     /// The view's JSON shape, which is also the shape `GET /api/v1/settings` answers and the shape a
     /// remote screen parses: snake_case names, the limits under `speed`, the program under
     /// `downloads.on_complete`. A field renamed here is a web page reading `undefined`, so the shape is
@@ -1322,9 +1519,30 @@ mod tests {
                 encryption: Encryption::Forced,
                 incoming_off_for_proxy: true,
             },
+            privacy: PrivacyView {
+                interface: Some("wg0".to_string()),
+                interface_up: Some(false),
+                forced_off: ForcedOff {
+                    dht: true,
+                    pex: false,
+                    lsd: true,
+                },
+                interfaces: vec!["lo0".to_string(), "wg0".to_string()],
+                ..PrivacyView::default()
+            },
         };
 
         let json = serde_json::to_value(&view).expect("a view is JSON");
+        assert_eq!(json["privacy"]["interface"], "wg0", "{json}");
+        assert_eq!(json["privacy"]["interface_up"], false, "{json}");
+        assert_eq!(json["privacy"]["forced_off"]["dht"], true, "{json}");
+        assert_eq!(json["privacy"]["interfaces"][1], "wg0", "{json}");
+        assert_eq!(json["privacy"]["blocklist_state"]["ranges"], 0, "{json}");
+        assert_eq!(
+            json["privacy"]["blocklist"],
+            serde_json::Value::Null,
+            "{json}"
+        );
         assert_eq!(
             json["downloads"]["on_complete"]["editable"], false,
             "a server's program is set in its own config file: {json}"

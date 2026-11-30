@@ -279,15 +279,20 @@ async fn encryption_and_limits_reach_the_engine() {
 #[tokio::test(flavor = "multi_thread")]
 async fn saving_limits_does_not_change_pex() {
     let lib = Library::new("connection_pex");
-    let (mut client, task, session) = start(&lib, lib.config.clone()).await;
-    // The PEX switch is off first, the way Task 8 leaves it: a literal `true` in the save would
-    // turn it on and fail this assertion.
-    let mut before = session.connection_settings();
-    before.pex_enabled = false;
-    session
-        .set_connection_settings(before)
-        .await
-        .expect("the PEX switch is set");
+    // The PEX switch is off in the privacy section, which owns it: a literal `true` in the save, or
+    // the engine's own default, would turn it on and fail this assertion.
+    let config = fbtt_core::Config {
+        privacy: fbtt_core::PrivacyConfig {
+            pex: false,
+            ..fbtt_core::PrivacyConfig::default()
+        },
+        ..lib.config.clone()
+    };
+    let (mut client, task, session) = start(&lib, config).await;
+    assert!(
+        !session.connection_settings().pex_enabled,
+        "the run starts with PEX off"
+    );
     let port_before = session.local_addrs().first().map(|addr| addr.port());
 
     let answer = save_connection(

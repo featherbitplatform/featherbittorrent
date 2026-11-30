@@ -16,18 +16,22 @@
 
 use fbt::{Event, ProxyState, Session, Settings};
 
-use super::{ProxyHealth, ProxySetting, network_for};
+use super::{ProxyHealth, ProxySetting};
+use crate::interfaces::{Binding, engine_network};
 
 /// Applies `proxy` to a running session at once, over the switches `base` describes.
 ///
 /// `base` is the session's settings without the proxy: the network switches
-/// [`network_for`] takes as today's values and overrides with what the proxy implies. Equal to what
+/// [`super::network_for`] takes as today's values and overrides with what the proxy implies. The
+/// interface `binding` and `offline` are applied around the proxy rule in the one order every path
+/// uses ([`engine_network`]). Equal to what
 /// the session runs already, this is a no-op. A change closes the connections made under the old
 /// proxy and installs the new stack on the same addresses; no connection is made directly in
 /// between. `Err` is the engine's own one line, display-safe: a proxy or switch combination it
 /// refuses, a new network stack that would not build (a listen address that will not bind again,
-/// say), or a session that has shut down. After an `Err` the session is still on the setting it had
-/// before, so a caller that already wrote the new one down has to put the previous one back.
+/// say), or a session that has shut down. After an `Err` the session is usually still on the setting it
+/// had before, but a session bound to an interface may have stored the new one and gone silent: a caller
+/// that already wrote the new one down asks `interfaces::after_failure` which of the two happened.
 ///
 /// What the server's proxy route and the local backend's own save call, after the file has the new
 /// setting and inside the same serialized save, so the engine always ends on the last one written.
@@ -35,9 +39,11 @@ pub async fn apply_now(
     session: &Session,
     proxy: Option<&ProxySetting>,
     base: &Settings,
+    binding: &Binding,
+    offline: bool,
 ) -> Result<(), String> {
     session
-        .set_network_settings(network_for(proxy, base))
+        .set_network_settings(engine_network(base, binding, proxy, offline))
         .await
         // Display-safe, because this one line goes to a screen and into a response as it is.
         .map_err(|problem| fbt::display_safe(&problem.to_string(), fbt::MAX_DISPLAY_CHARS))

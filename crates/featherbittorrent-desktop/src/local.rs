@@ -13,7 +13,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use fbtt_core::config::ConfigError;
-use fbtt_core::{Config, ConfigLoad, LibraryLock, LockError, Paths, ServerConfig};
+use fbtt_core::{Config, ConfigLoad, EngineOptions, LibraryLock, LockError, Paths, ServerConfig};
 use fbtt_desktop_core::{DesktopPaths, launch_secret};
 use fbtt_server::{DesktopAccess, KeychainCallError, KeychainWorker, Server};
 
@@ -102,6 +102,25 @@ pub(crate) async fn start_with(
     proxy_password: Arc<KeychainWorker>,
     settings: impl FnOnce(&Config) -> fbt::Settings,
 ) -> Result<ThisComputer, String> {
+    start_with_options(
+        paths,
+        serve,
+        proxy_password,
+        settings,
+        EngineOptions::default(),
+    )
+    .await
+}
+
+/// [`start_with`] with the engine's run options: a test starts with `offline` on, so every save it makes
+/// keeps the engine on loopback with discovery and port forwarding off, as `serve --offline` does.
+pub(crate) async fn start_with_options(
+    paths: &DesktopPaths,
+    serve: bool,
+    proxy_password: Arc<KeychainWorker>,
+    settings: impl FnOnce(&Config) -> fbt::Settings,
+    options: EngineOptions,
+) -> Result<ThisComputer, String> {
     let library = paths.library();
     let lock = match LibraryLock::acquire(&library.lock_file()) {
         Ok(lock) => lock,
@@ -150,9 +169,16 @@ pub(crate) async fn start_with(
         expose: serve,
         proxy_password: Some(proxy_password),
     };
-    let server = Server::start_desktop(settings(&engine), config, &library, lock, access)
-        .await
-        .map_err(|problem| format!("This computer could not start: {problem}"))?;
+    let server = Server::start_desktop_with_options(
+        settings(&engine),
+        config,
+        &library,
+        lock,
+        access,
+        options,
+    )
+    .await
+    .map_err(|problem| format!("This computer could not start: {problem}"))?;
     Ok(ThisComputer {
         server,
         secret,
@@ -306,12 +332,12 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use fbtt_core::scratch::ScratchDir;
-    use fbtt_core::{Config, ProxySetting, ProxyType};
+    use fbtt_core::{Config, EngineOptions, ProxySetting, ProxyType};
     use fbtt_desktop_core::DesktopPaths;
     use fbtt_server::{KeychainWorker, ProxyPasswordStore};
     use reqwest::StatusCode;
 
-    use super::{ALREADY_RUNNING, ThisComputer, paths_problem, start_with};
+    use super::{ALREADY_RUNNING, ThisComputer, paths_problem, start_with_options};
     use crate::keychain::{Keychain, MemoryKeychain, PROXY_ACCOUNT, ProxyKeychain};
 
     /// How long a test waits for anything from the engine.
@@ -363,7 +389,13 @@ pub(crate) mod tests {
     ) -> Result<ThisComputer, String> {
         tokio::time::timeout(
             DEADLINE,
-            start_with(paths, false, KeychainWorker::new(store), offline),
+            start_with_options(
+                paths,
+                false,
+                KeychainWorker::new(store),
+                offline,
+                EngineOptions::new(true),
+            ),
         )
         .await
         .expect("This computer started within the deadline")
@@ -460,7 +492,7 @@ pub(crate) mod tests {
         let seeing = Arc::clone(&seen);
         let this = tokio::time::timeout(
             DEADLINE,
-            start_with(
+            start_with_options(
                 &paths,
                 false,
                 KeychainWorker::new(store),
@@ -471,6 +503,7 @@ pub(crate) mod tests {
                         .and_then(|proxy| proxy.password.clone());
                     offline(config)
                 },
+                EngineOptions::new(true),
             ),
         )
         .await
