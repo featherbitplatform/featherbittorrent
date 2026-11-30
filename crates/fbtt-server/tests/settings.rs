@@ -4181,3 +4181,334 @@ async fn a_connection_save_keeps_the_privacy_pex() {
     assert!(!served.server.connection_settings().pex_enabled);
     served.stop().await;
 }
+
+/// A config bound to [`IFACE`], served to [`USER`].
+fn bound_to_iface(dir: &Path) -> Config {
+    Config {
+        privacy: PrivacyConfig {
+            dht: false,
+            pex: true,
+            lsd: false,
+            interface: Some(IFACE.to_string()),
+            blocklist: None,
+        },
+        ..with_alice(dir)
+    }
+}
+
+/// A SOCKS5 proxy body for `127.0.0.1:port`, no login.
+fn socks5_body(port: u16) -> Value {
+    json!({
+        "type": "socks5",
+        "host": "127.0.0.1",
+        "port": port,
+        "username": null,
+        "password": "keep",
+    })
+}
+
+/// The body that removes the proxy.
+fn no_proxy_body() -> Value {
+    json!({
+        "type": "none",
+        "host": "",
+        "port": 0,
+        "username": null,
+        "password": "keep",
+    })
+}
+
+/// `127.0.0.1`, the fake interface's address.
+fn loopback_ip() -> std::net::IpAddr {
+    "127.0.0.1".parse().expect("an address")
+}
+
+/// A proxy save on a bound server keeps the binding, and so does removing the proxy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_save_keeps_the_binding() {
+    let fake = FakeInterfaces::new(vec![interface(IFACE, &["127.0.0.1"])]);
+    let served = Served::start_with_options(
+        "settings-proxy-binding",
+        fake_options(&fake, false),
+        loopback,
+        bound_to_iface,
+    )
+    .await;
+    let client = http();
+    let token = bearer(&served).await;
+    let bind = Some(vec![loopback_ip()]);
+    assert_eq!(served.server.network_settings().bind, bind);
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/proxy"),
+        &token,
+        socks5_body(closed_port()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let network = served.server.network_settings();
+    assert_eq!(network.proxy.kind, fbt::ProxyKind::Socks5, "{network:?}");
+    assert_eq!(network.bind, bind, "a proxy save keeps the binding");
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/proxy"),
+        &token,
+        no_proxy_body(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let network = served.server.network_settings();
+    assert_eq!(network.proxy.kind, fbt::ProxyKind::None, "{network:?}");
+    assert_eq!(network.bind, bind, "removing the proxy keeps the binding");
+    served.stop().await;
+}
+
+/// A connection save on a bound server keeps the binding, and the engine listens only on the
+/// interface's addresses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_save_keeps_the_binding() {
+    let fake = FakeInterfaces::new(vec![interface(IFACE, &["127.0.0.1"])]);
+    let served = Served::start_with_options(
+        "settings-connection-binding",
+        fake_options(&fake, false),
+        loopback,
+        bound_to_iface,
+    )
+    .await;
+    let client = http();
+    let token = bearer(&served).await;
+    let (status, view, _port) = save_connection(&client, &served, &token, |port| {
+        connection_body(port, false, false, false, 100, 10, "preferred")
+    })
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let network = served.server.network_settings();
+    assert_eq!(network.bind, Some(vec![loopback_ip()]), "{network:?}");
+    assert!(
+        network
+            .listen_addrs
+            .iter()
+            .all(|addr| addr.ip() == loopback_ip()),
+        "{network:?}"
+    );
+    assert!(!served.server.engine_local_addrs().is_empty());
+    served.stop().await;
+}
+
+/// A connection save while the interface is missing sends nothing: the engine stays bound to no address
+/// and listens nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_save_with_the_interface_missing_sends_nothing() {
+    let fake = FakeInterfaces::new(Vec::new());
+    let served = Served::start_with_options(
+        "settings-connection-missing",
+        fake_options(&fake, false),
+        loopback,
+        bound_to_iface,
+    )
+    .await;
+    let client = http();
+    let token = bearer(&served).await;
+    let (status, view, _port) = save_connection(&client, &served, &token, |port| {
+        connection_body(port, false, false, false, 100, 10, "preferred")
+    })
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let network = served.server.network_settings();
+    assert_eq!(network.bind, Some(vec![]), "{network:?}");
+    assert!(network.listen_addrs.is_empty(), "{network:?}");
+    assert!(
+        served.server.engine_local_addrs().is_empty(),
+        "{:?}",
+        served.server.engine_local_addrs()
+    );
+    served.stop().await;
+}
+
+/// Under `serve --offline` a privacy save with every switch on writes them to the file and leaves the
+/// engine as `--offline` keeps it: no DHT, no local peer discovery, no port forwarding, and every
+/// address on loopback.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_privacy_save_under_offline_stays_offline() {
+    let fake = FakeInterfaces::new(Vec::new());
+    let served = Served::start_with_options(
+        "settings-privacy-offline",
+        fake_options(&fake, true),
+        quiet,
+        with_alice,
+    )
+    .await;
+    let token = bearer(&served).await;
+    let response = put_bearer(
+        &http(),
+        &served.url("/api/v1/settings/privacy"),
+        &token,
+        json!({ "dht": true, "pex": true, "lsd": true, "interface": null, "blocklist": null }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = body(response).await;
+    assert_eq!(view["privacy"]["forced_off"]["dht"], true, "{view}");
+    assert_eq!(view["privacy"]["forced_off"]["lsd"], true, "{view}");
+    let network = served.server.network_settings();
+    assert!(!network.dht_enabled && !network.enable_lsd, "{network:?}");
+    assert!(
+        !network.enable_upnp && !network.enable_natpmp,
+        "{network:?}"
+    );
+    assert!(
+        network
+            .listen_addrs
+            .iter()
+            .all(|addr| addr.ip().is_loopback()),
+        "{network:?}"
+    );
+    assert!(
+        served
+            .server
+            .engine_local_addrs()
+            .iter()
+            .all(|addr| addr.ip().is_loopback()),
+        "{:?}",
+        served.server.engine_local_addrs()
+    );
+    let file = file_privacy(&served);
+    assert!(file.dht && file.lsd, "the file keeps what was saved");
+    served.stop().await;
+}
+
+/// Under `serve --offline` the watcher keeps the engine on loopback whatever the interface does: gone,
+/// or back on an address that is not loopback.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_watcher_under_offline_keeps_loopback() {
+    let fake = FakeInterfaces::new(vec![interface(IFACE, &["127.0.0.1"])]);
+    let served = Served::start_with_options(
+        "settings-watcher-offline",
+        fake_options(&fake, true),
+        loopback,
+        bound_to_iface,
+    )
+    .await;
+    let token = bearer(&served).await;
+    let client = http();
+    let on_loopback = |served: &Served| {
+        let network = served.server.network_settings();
+        assert_eq!(network.bind, Some(vec![loopback_ip()]), "{network:?}");
+        assert!(
+            network
+                .listen_addrs
+                .iter()
+                .all(|addr| addr.ip().is_loopback())
+                && !network.listen_addrs.is_empty(),
+            "{network:?}"
+        );
+        assert!(
+            served
+                .server
+                .engine_local_addrs()
+                .iter()
+                .all(|addr| addr.ip().is_loopback()),
+            "{:?}",
+            served.server.engine_local_addrs()
+        );
+    };
+    on_loopback(&served);
+
+    // Gone: the watcher has run once the view says the interface is not up.
+    fake.set(Vec::new());
+    get_until(&client, &served.url("/api/v1/settings"), &token, |view| {
+        view["privacy"]["interface_up"] == false
+    })
+    .await;
+    on_loopback(&served);
+
+    // Back, on an address of the documentation range that is not this machine's.
+    fake.set(vec![interface(IFACE, &["192.0.2.7"])]);
+    get_until(&client, &served.url("/api/v1/settings"), &token, |view| {
+        view["privacy"]["interface_up"] == true
+    })
+    .await;
+    on_loopback(&served);
+    served.stop().await;
+}
+
+/// A stand-in SOCKS5 proxy on loopback: it takes no login and grants every UDP association with a relay
+/// on `[::1]`, which is never contacted. Returns its port. A server bound to IPv4 addresses only has no
+/// address of the relay's family, which fbt-lib documents as failing closed. Each connection is answered
+/// on a thread of its own, since the engine's health task dials it again and again.
+fn socks5_with_an_ipv6_relay() -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+    let port = listener.local_addr().expect("its address").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            std::thread::spawn(move || {
+                // `05 01 00`: version 5, one method, no login.
+                let mut greeting = [0u8; 3];
+                if stream.read_exact(&mut greeting).is_err() || stream.write_all(&[5, 0]).is_err() {
+                    return;
+                }
+                // `05 03 00 01 0.0.0.0:0`: a UDP association, the client's address not known yet.
+                let mut request = [0u8; 10];
+                if stream.read_exact(&mut request).is_err() || request[1] != 3 {
+                    return;
+                }
+                let mut reply = vec![5, 0, 0, 4];
+                reply.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+                reply.extend_from_slice(&6881u16.to_be_bytes());
+                if stream.write_all(&reply).is_err() {
+                    return;
+                }
+                // The association lives as long as this connection: held until the client closes it.
+                let mut rest = [0u8; 64];
+                while matches!(stream.read(&mut rest), Ok(read) if read > 0) {}
+            });
+        }
+    });
+    port
+}
+
+/// A bound proxy change that fails closed: the engine refuses it yet holds it and sends nothing until it
+/// can be built. The save stands: `500 interface_not_applied` saying so, the file and the view name the
+/// new proxy, and the engine holds it and the binding.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bound_change_that_fails_closed_keeps_the_save() {
+    let fake = FakeInterfaces::new(vec![interface(IFACE, &["127.0.0.1"])]);
+    let served = Served::start_with_options(
+        "settings-fails-closed",
+        fake_options(&fake, false),
+        loopback,
+        bound_to_iface,
+    )
+    .await;
+    let client = http();
+    let token = bearer(&served).await;
+    let port = socks5_with_an_ipv6_relay();
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/proxy"),
+        &token,
+        socks5_body(port),
+    )
+    .await;
+    let (status, code, message) = error_of(response).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(code, "interface_not_applied");
+    assert!(
+        message.starts_with("Saved, but the engine could not apply it yet, so it sends nothing"),
+        "{message}"
+    );
+    let network = served.server.network_settings();
+    assert_eq!(network.proxy.kind, fbt::ProxyKind::Socks5, "{network:?}");
+    assert_eq!(network.proxy.port, port, "{network:?}");
+    assert_eq!(network.bind, Some(vec![loopback_ip()]), "{network:?}");
+    let file = file_proxy(&served).expect("the file names the proxy");
+    assert_eq!(file.port, port);
+    let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+    assert_eq!(view["proxy"]["type"], "socks5", "{view}");
+    assert_eq!(view["proxy"]["port"], port, "{view}");
+    served.stop().await;
+}

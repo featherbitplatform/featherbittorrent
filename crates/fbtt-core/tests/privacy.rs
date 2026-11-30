@@ -6,14 +6,16 @@
 //! asks nobody; local peer discovery announces to a loopback port nothing listens on instead of the LAN's
 //! multicast groups; UPnP and NAT-PMP stay off. The "interface" the binding tests use is loopback itself.
 
-use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fbtt_core::{
-    AddSource, Client, Command, Config, ConfigLoad, EngineOptions, Interface, Interfaces,
-    LibraryLock, LocalBackend, Notice, PrivacyConfig, PrivacyView, ProxySetting, ProxyType,
-    SettingsChange, SettingsCommand, SettingsState, TorrentId,
+    AddSource, Client, Command, Config, ConfigLoad, ConnectionChange, Encryption, EngineOptions,
+    Interface, Interfaces, LibraryLock, LocalBackend, Notice, PasswordChange, PrivacyConfig,
+    PrivacyView, ProxyChange, ProxySetting, ProxyType, SettingsChange, SettingsCommand,
+    SettingsState, SettingsView, TorrentId,
 };
 use tokio::task::JoinHandle;
 
@@ -574,5 +576,264 @@ async fn binding_is_saved_and_cleared_without_a_restart() {
     assert_eq!(info_text(answer), "Saved.");
     assert_eq!(session.network_settings().bind, None);
     assert!(!session.local_addrs().is_empty());
+    shutdown(client, task).await;
+}
+
+/// A stand-in SOCKS5 proxy on loopback: it takes no login and grants every UDP association with a relay
+/// on `[::1]`, which is never contacted. Returns its port. An engine bound to IPv4 addresses only has no
+/// address of the relay's family, which is the case fbt-lib documents as failing closed: the change is
+/// refused, yet the value asked for is stored and nothing is sent until it can be built. Each connection
+/// is answered on a thread of its own, since the engine's health task dials it again and again.
+fn socks5_with_an_ipv6_relay() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+    let port = listener.local_addr().expect("its address").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            std::thread::spawn(move || {
+                // `05 01 00`: version 5, one method, no login.
+                let mut greeting = [0u8; 3];
+                if stream.read_exact(&mut greeting).is_err() || stream.write_all(&[5, 0]).is_err() {
+                    return;
+                }
+                // `05 03 00 01 0.0.0.0:0`: a UDP association, the client's address not known yet.
+                let mut request = [0u8; 10];
+                if stream.read_exact(&mut request).is_err() || request[1] != 3 {
+                    return;
+                }
+                let mut reply = vec![5, 0, 0, 4];
+                reply.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+                reply.extend_from_slice(&6881u16.to_be_bytes());
+                if stream.write_all(&reply).is_err() {
+                    return;
+                }
+                // The association lives as long as this connection: held until the client closes it.
+                let mut rest = [0u8; 64];
+                while matches!(stream.read(&mut rest), Ok(read) if read > 0) {}
+            });
+        }
+    });
+    port
+}
+
+/// A SOCKS5 proxy change at `127.0.0.1:port`, no login.
+fn socks5_change(port: u16) -> ProxyChange {
+    ProxyChange {
+        kind: ProxyType::Socks5,
+        host: "127.0.0.1".to_string(),
+        port,
+        username: None,
+        password: PasswordChange::Keep,
+    }
+}
+
+/// Removing the proxy.
+fn no_proxy() -> ProxyChange {
+    ProxyChange {
+        kind: ProxyType::None,
+        host: String::new(),
+        port: 0,
+        username: None,
+        password: PasswordChange::Keep,
+    }
+}
+
+/// Sends one settings save and returns the next notice, which is the save's answer.
+async fn save(client: &mut Client, change: SettingsChange) -> Notice {
+    assert!(
+        client.send(Command::Settings(SettingsCommand::Save(change))),
+        "the queue takes the save"
+    );
+    notice(client).await
+}
+
+/// A connection change on `port` with the safe switches.
+fn connection(port: u16) -> ConnectionChange {
+    ConnectionChange {
+        listen_port: port,
+        random_port: false,
+        upnp: false,
+        natpmp: false,
+        max_connections: 100,
+        max_connections_per_torrent: 10,
+        encryption: Encryption::Preferred,
+    }
+}
+
+/// Saves a connection change, with a new port when the engine refused the bind (a port the test
+/// picked can be taken before the save).
+async fn save_connection(client: &mut Client) -> Notice {
+    for _ in 0..3 {
+        let answer = save(
+            client,
+            SettingsChange::Connection(connection(closed_port())),
+        )
+        .await;
+        if !matches!(&answer, Notice::Error(line) if line.starts_with("Can't listen on port ")) {
+            return answer;
+        }
+    }
+    panic!("the engine refused every port the test offered")
+}
+
+/// The whole settings view, once loaded.
+async fn settings_view(client: &mut Client) -> SettingsView {
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    let snapshot = wait_for(client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_))
+    })
+    .await;
+    match &snapshot.settings {
+        SettingsState::Loaded(view) => view.clone(),
+        _ => unreachable!("waited for a loaded view"),
+    }
+}
+
+/// A config bound to [`IFACE`].
+fn bound(lib: &Library) -> Config {
+    Config {
+        privacy: privacy(false, false, false, Some(IFACE)),
+        ..lib.config.clone()
+    }
+}
+
+/// A proxy save on a bound run keeps the binding: the engine goes through the proxy from the interface's
+/// addresses, and removing the proxy leaves it bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_save_keeps_the_binding() {
+    let lib = Library::new("privacy_proxy_binding");
+    let fake = FakeInterfaces::new(iface(&["127.0.0.1"]));
+    let (mut client, task, session) = start(&lib, bound(&lib), with_fake(&fake, false)).await;
+    let bind = Some(vec![ip("127.0.0.1")]);
+    assert_eq!(session.network_settings().bind, bind);
+
+    let answer = save(
+        &mut client,
+        SettingsChange::Proxy(socks5_change(closed_port())),
+    )
+    .await;
+    assert_eq!(info_text(answer), "Saved.");
+    let network = session.network_settings();
+    assert_eq!(network.proxy.kind, fbt::ProxyKind::Socks5, "{network:?}");
+    assert_eq!(network.bind, bind, "a proxy save keeps the binding");
+
+    let answer = save(&mut client, SettingsChange::Proxy(no_proxy())).await;
+    assert_eq!(info_text(answer), "Saved.");
+    let network = session.network_settings();
+    assert_eq!(network.proxy.kind, fbt::ProxyKind::None, "{network:?}");
+    assert_eq!(network.bind, bind, "removing the proxy keeps the binding");
+    shutdown(client, task).await;
+}
+
+/// A connection save on a bound run keeps the binding, and the engine listens only on the interface's
+/// addresses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_save_keeps_the_binding() {
+    let lib = Library::new("privacy_connection_binding");
+    let fake = FakeInterfaces::new(iface(&["127.0.0.1"]));
+    let (mut client, task, session) = start(&lib, bound(&lib), with_fake(&fake, false)).await;
+    assert_eq!(info_text(save_connection(&mut client).await), "Saved.");
+    let network = session.network_settings();
+    assert_eq!(network.bind, Some(vec![ip("127.0.0.1")]), "{network:?}");
+    assert!(
+        network
+            .listen_addrs
+            .iter()
+            .all(|addr| addr.ip() == ip("127.0.0.1")),
+        "{network:?}"
+    );
+    assert!(!session.local_addrs().is_empty());
+    shutdown(client, task).await;
+}
+
+/// A connection save while the interface is missing sends nothing: the engine stays bound to no address
+/// and listens nowhere, never on the default route.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_save_with_the_interface_missing_sends_nothing() {
+    let lib = Library::new("privacy_connection_missing");
+    let fake = FakeInterfaces::new(Vec::new());
+    let (mut client, task, session) = start(&lib, bound(&lib), with_fake(&fake, false)).await;
+    assert_eq!(
+        error_text(notice(&mut client).await),
+        format!("Waiting for {IFACE}: no traffic until it is back")
+    );
+    assert_eq!(info_text(save_connection(&mut client).await), "Saved.");
+    let network = session.network_settings();
+    assert_eq!(network.bind, Some(vec![]), "{network:?}");
+    assert!(network.listen_addrs.is_empty(), "{network:?}");
+    assert!(
+        session.local_addrs().is_empty(),
+        "{:?}",
+        session.local_addrs()
+    );
+    shutdown(client, task).await;
+}
+
+/// A bound proxy change that fails closed: the engine refuses it (the proxy's relay is of a family the
+/// binding has no address for) yet holds it and sends nothing until it can be built. The save stands:
+/// the file and the view name the new proxy, the engine holds it and the binding, and the answer says
+/// it is saved and nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bound_change_that_fails_closed_keeps_the_save() {
+    let lib = Library::new("privacy_fails_closed");
+    let fake = FakeInterfaces::new(iface(&["127.0.0.1"]));
+    let (mut client, task, session) = start(&lib, bound(&lib), with_fake(&fake, false)).await;
+    let port = socks5_with_an_ipv6_relay();
+
+    let answer = save(&mut client, SettingsChange::Proxy(socks5_change(port))).await;
+    let line = error_text(answer);
+    assert!(
+        line.starts_with("Saved, but the engine could not apply it yet, so it sends nothing"),
+        "{line}"
+    );
+    let network = session.network_settings();
+    assert_eq!(network.proxy.kind, fbt::ProxyKind::Socks5, "{network:?}");
+    assert_eq!(network.proxy.port, port, "{network:?}");
+    assert_eq!(network.bind, Some(vec![ip("127.0.0.1")]), "{network:?}");
+    let file = std::fs::read_to_string(lib.paths.config_file()).expect("the file");
+    assert!(file.contains("socks5"), "{file}");
+    assert!(file.contains(&port.to_string()), "{file}");
+    let view = settings_view(&mut client).await;
+    assert_eq!(view.proxy.kind, ProxyType::Socks5, "{view:?}");
+    assert_eq!(view.proxy.port, port, "{view:?}");
+    shutdown(client, task).await;
+}
+
+/// A name with a control character in it is offered display-safe, can be chosen as offered, binds the
+/// engine to that interface, and is still found by the watcher when the interface goes and comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interface_name_with_control_characters_can_be_chosen() {
+    let lib = Library::new("privacy_control_name");
+    let raw = "fbtt\u{7}test1";
+    let listed = |addresses: &[&str]| {
+        vec![Interface {
+            name: raw.to_string(),
+            addresses: addresses.iter().map(|text| ip(text)).collect(),
+        }]
+    };
+    let fake = FakeInterfaces::new(listed(&["127.0.0.1"]));
+    let (mut client, task, session) =
+        start(&lib, lib.config.clone(), with_fake(&fake, false)).await;
+    let offered = privacy_view(&mut client, |view| !view.interfaces.is_empty()).await;
+    let shown = offered.interfaces[0].clone();
+    assert!(!shown.contains('\u{7}'), "{shown:?}");
+
+    let answer = save_privacy(&mut client, privacy(false, false, false, Some(&shown))).await;
+    assert_eq!(info_text(answer), "Saved.");
+    assert_eq!(session.network_settings().bind, Some(vec![ip("127.0.0.1")]));
+    let view = privacy_view(&mut client, |view| view.interface_up == Some(true)).await;
+    assert_eq!(view.interface.as_deref(), Some(shown.as_str()));
+
+    fake.set(Vec::new());
+    until(&session, |session| {
+        session.network_settings().bind == Some(vec![])
+    })
+    .await;
+    fake.set(listed(&["127.0.0.1"]));
+    until(&session, |session| {
+        session.network_settings().bind == Some(vec![ip("127.0.0.1")])
+            && !session.local_addrs().is_empty()
+    })
+    .await;
     shutdown(client, task).await;
 }
