@@ -83,6 +83,19 @@ export interface AltSpeedSettings {
   schedule: AltSpeedSchedule
 }
 
+/** What happens to a torrent when a seeding limit is reached: the torrent is paused, or removed keeping its files. */
+export type SeedAction = 'pause' | 'remove'
+
+/**
+ * The seeding limits, as `GET /api/v1/settings` answers them under `seeding`. Each limit is `null`
+ * for no limit; the action is lower case on the wire, the same as the config file.
+ */
+export interface SeedingSettings {
+  ratio: number | null
+  minutes: number | null
+  action: SeedAction
+}
+
 /** One paired device, as `GET /api/v1/auth/devices` lists it (this product's own route, not in the OpenAPI document). */
 export interface DeviceRow {
   name: string
@@ -175,6 +188,8 @@ export interface ProductSettings {
   proxy?: ProxySettings
   /** The alternative pair and its window. A server older than this feature has no `alt_speed`. */
   alt_speed?: AltSpeedSettings
+  /** The seeding limits and the action taken when one is reached. A server older than this feature has no `seeding`. */
+  seeding?: SeedingSettings
 }
 
 /** The kind of track a file carries, as the media probe says it. */
@@ -316,6 +331,7 @@ export interface Api {
   saveAltSpeed(altSpeed: AltSpeedSettings): Promise<ProductSettings>
   setAltSpeedActive(active: boolean): Promise<ProductSettings>
   saveProxy(change: ProxyChange): Promise<ProductSettings>
+  saveSeeding(seeding: SeedingSettings): Promise<ProductSettings>
   saveDownloads(downloads: DownloadsInput, options?: { onComplete?: OnCompleteChange }): Promise<ProductSettings>
   devices(): Promise<DeviceRow[]>
   addDevice(name: string, publicKey: string): Promise<DeviceRow>
@@ -549,6 +565,18 @@ export function createClient(
         `${SETTINGS}/alt-speed/active`,
         'PUT',
         JSON.stringify({ active }),
+        'application/json',
+      ),
+    // Picked field by field, so nothing but the form's own fields goes out.
+    saveSeeding: (seeding) =>
+      json(
+        `${SETTINGS}/seeding`,
+        'PUT',
+        JSON.stringify({
+          ratio: seeding.ratio,
+          minutes: seeding.minutes,
+          action: seeding.action,
+        }),
         'application/json',
       ),
     // Picked field by field, so nothing but the form's own fields goes out.

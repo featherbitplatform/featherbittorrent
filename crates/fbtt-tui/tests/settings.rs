@@ -792,11 +792,19 @@ fn with_proxy(view: ProxyView) -> Snapshot {
     snap
 }
 
-/// The proxy section open with the cursor on its type.
+/// The proxy section open with the cursor on its type. The screen may open on Proxy already
+/// (the header says the proxy is down), so the downs land on it wherever it opened.
 fn open_proxy(snap: &Snapshot) -> Model {
     let mut model = open(snap);
-    press(&mut model, snap, KeyCode::Down);
-    press(&mut model, snap, KeyCode::Down);
+    for _ in 0..3 {
+        if Screen::new(&model, snap, 100, 30)
+            .text()
+            .contains("Proxy type")
+        {
+            break;
+        }
+        press(&mut model, snap, KeyCode::Down);
+    }
     press(&mut model, snap, KeyCode::Tab);
     model
 }
@@ -1509,5 +1517,174 @@ fn the_alternative_rows_align_with_the_normal_rows() {
     assert_eq!(
         x_normal, x_alt,
         "the fields are out of line:\n{normal_line}\n{alt_line}"
+    );
+}
+
+/// The seeding section open with the cursor on its ratio field.
+fn open_seeding(snap: &Snapshot) -> Model {
+    let mut model = open(snap);
+    press(&mut model, snap, KeyCode::Down);
+    press(&mut model, snap, KeyCode::Down);
+    press(&mut model, snap, KeyCode::Down);
+    press(&mut model, snap, KeyCode::Tab);
+    model
+}
+
+/// The library with the seeding section replaced, as the view holds it.
+fn with_seeding(seeding: fbtt_core::SeedingConfig) -> Snapshot {
+    let mut snap = loaded(false);
+    if let SettingsState::Loaded(view) = &mut snap.settings {
+        view.seeding = seeding;
+    }
+    snap
+}
+
+fn seeding_change(actions: &[Action]) -> fbtt_core::SeedingConfig {
+    match actions {
+        [
+            Action::Command(Command::Settings(SettingsCommand::Save(SettingsChange::Seeding(
+                config,
+            )))),
+        ] => config.clone(),
+        other => panic!("expected one seeding save, got {other:?}"),
+    }
+}
+
+#[test]
+fn seeding_is_in_the_section_list() {
+    let snap = loaded(false);
+    let model = open(&snap);
+    let text = Screen::new(&model, &snap, 100, 30).text();
+    assert!(text.contains("Seeding"), "no Seeding section:\n{text}");
+    assert!(text.contains("Proxy"), "no Proxy section:\n{text}");
+    let mut model = model;
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Down);
+    let text = Screen::new(&model, &snap, 100, 30).text();
+    assert!(
+        text.contains("Stop seeding at ratio"),
+        "the seeding section is not open:\n{text}"
+    );
+}
+
+#[test]
+fn seeding_form_sends_its_change() {
+    let snap = loaded(false);
+    let mut model = open_seeding(&snap);
+    replace_field(&mut model, &snap, "1.5");
+    press(&mut model, &snap, KeyCode::Down);
+    replace_field(&mut model, &snap, "60");
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Right);
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(
+        seeding_change(&actions),
+        fbtt_core::SeedingConfig {
+            ratio: Some(1.5),
+            minutes: Some(60),
+            action: fbtt_core::SeedAction::Remove,
+        }
+    );
+}
+
+#[test]
+fn seeding_form_sends_nothing_for_empty_fields() {
+    let snap = loaded(false);
+    let mut model = open_seeding(&snap);
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(
+        seeding_change(&actions),
+        fbtt_core::SeedingConfig::default()
+    );
+}
+
+#[test]
+fn seeding_form_refuses_a_bad_ratio() {
+    for bad in ["abc", "nan", "inf", "1e3", "-1", "10000"] {
+        let snap = loaded(false);
+        let mut model = open_seeding(&snap);
+        replace_field(&mut model, &snap, bad);
+        let actions = model.handle_key(ctrl_s(), &snap);
+        assert!(actions.is_empty(), "{bad}: a change went out: {actions:?}");
+        let screen = Screen::new(&model, &snap, 120, 30);
+        let text = screen.text();
+        assert!(
+            text.contains("The ratio must be a number from 0 to 9999."),
+            "{bad}: {text}"
+        );
+        let (x, y) = screen.find(bad).expect("the field was not drawn");
+        assert_eq!(
+            screen.fg(x, y),
+            ratatui::style::Color::Rgb(0xed, 0x4a, 0x49),
+            "{bad}: the field is not marked:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn seeding_form_refuses_a_bad_minutes() {
+    for bad in ["0", "1.5", "-1", "525601"] {
+        let snap = loaded(false);
+        let mut model = open_seeding(&snap);
+        press(&mut model, &snap, KeyCode::Down);
+        replace_field(&mut model, &snap, bad);
+        let actions = model.handle_key(ctrl_s(), &snap);
+        assert!(actions.is_empty(), "{bad}: a change went out: {actions:?}");
+        let screen = Screen::new(&model, &snap, 120, 30);
+        let text = screen.text();
+        assert!(
+            text.contains("The seeding time must be from 1 to 525600 minutes."),
+            "{bad}: {text}"
+        );
+        let (x, y) = screen.find(bad).expect("the field was not drawn");
+        assert_eq!(
+            screen.fg(x, y),
+            ratatui::style::Color::Rgb(0xed, 0x4a, 0x49),
+            "{bad}: the field is not marked:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn seeding_section_shows_too_old_when_unsupported() {
+    let mut snap = library();
+    snap.settings = SettingsState::Unsupported;
+    let mut model = open(&snap);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Down);
+    let text = Screen::new(&model, &snap, 120, 30).text();
+    assert!(
+        text.contains(
+            "This server is too old to change its settings here. Update it to change them."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn seeding_form_sends_the_action_from_the_server() {
+    let snap = with_seeding(fbtt_core::SeedingConfig {
+        ratio: Some(2.5),
+        minutes: None,
+        action: fbtt_core::SeedAction::Remove,
+    });
+    let mut model = open_seeding(&snap);
+    // The form holds the server's values: the ratio and the action.
+    let text = Screen::new(&model, &snap, 120, 30).text();
+    assert!(text.contains("2.5"), "{text}");
+    assert!(
+        text.contains("Remove the torrent, keep its files"),
+        "{text}"
+    );
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(
+        seeding_change(&actions),
+        fbtt_core::SeedingConfig {
+            ratio: Some(2.5),
+            minutes: None,
+            action: fbtt_core::SeedAction::Remove,
+        }
     );
 }
