@@ -267,7 +267,19 @@ impl Backend {
         // `404` the same way for itself (see [`Self::alt_speed`]), and neither may report Speed,
         // Downloads and Proxy as "too old" on a server from before the alternative pair, which has
         // all of those and answers their view without the section.
-        let alt_speed_only = matches!(command, SettingsCommand::Save(SettingsChange::AltSpeed(_)));
+        let alt_speed_only = matches!(
+            command,
+            SettingsCommand::Save(SettingsChange::AltSpeed(_) | SettingsChange::Seeding(_))
+        );
+        // A seeding section that is not a section the app may write is refused before the request is
+        // built: a NaN ratio would go out as `null`, the server would read it as no limit and
+        // answer "Saved.", and the file would lose the limit.
+        if let SettingsCommand::Save(SettingsChange::Seeding(section)) = &command
+            && let Err(problem) = crate::settings::validate_seeding(section)
+        {
+            self.notify(Notice::Error(problem.message().to_owned()));
+            return;
+        }
         let request = match command {
             SettingsCommand::Load => self.api.get("/api/v1/settings"),
             SettingsCommand::Save(SettingsChange::Speed(limits)) => {
@@ -289,6 +301,12 @@ impl Backend {
             // server's answer for that, as the switch belongs to its own route (see [`Self::alt_speed`]).
             SettingsCommand::Save(SettingsChange::AltSpeed(section)) => {
                 self.api.put_json("/api/v1/settings/alt-speed", &section)
+            }
+            // The seeding section, in the server's own shape: the ratio, the minutes and the
+            // action. A server from before this route answers `404`, which the guard above keeps
+            // from marking the whole settings state unsupported.
+            SettingsCommand::Save(SettingsChange::Seeding(section)) => {
+                self.api.put_json("/api/v1/settings/seeding", &section)
             }
         };
         match self.api.json::<map::SettingsDto>(request).await {

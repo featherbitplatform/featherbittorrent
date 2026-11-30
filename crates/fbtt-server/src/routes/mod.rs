@@ -158,6 +158,12 @@ pub(crate) struct Shared {
     /// waits, and it happens inside the write that wrote the window, so two saves tell the loop in the
     /// order the file has them. Not in the `Debug` printing below.
     alt_updates: mpsc::UnboundedSender<(fbtt_core::Schedule, bool)>,
+    /// Where a seeding section a settings save wrote goes, so this server's own seeding task
+    /// ([`crate::Server`]) reads the action from the section the file now holds rather than the one
+    /// the run started on. A watch sender: the task reads the whole section at the moment of the
+    /// event, and a send never waits, so it happens inside the write that wrote the section. Not in
+    /// the `Debug` printing below.
+    seeding_updates: tokio::sync::watch::Sender<fbtt_core::SeedingConfig>,
     /// The hash an unknown user name is verified against, so that answering "no such account" costs
     /// what answering "wrong password" costs. `None` when no account could have been found anyway -
     /// with no users, or with nobody signing in, there is no name worth hiding. See [`login`].
@@ -227,6 +233,7 @@ impl Shared {
         proxy_password: Option<Arc<crate::KeychainWorker>>,
         automation: fbtt_core::downloads::AutomationHandle,
         alt_updates: mpsc::UnboundedSender<(fbtt_core::Schedule, bool)>,
+        seeding_updates: tokio::sync::watch::Sender<fbtt_core::SeedingConfig>,
     ) -> Self {
         // The login stores are built from the server section; a config with none is the defaults, which is
         // what `Server::build` serves on in the same case.
@@ -255,6 +262,7 @@ impl Shared {
             proxy_password,
             automation,
             alt_updates,
+            seeding_updates,
             dummy_password_hash,
             verify_permits: Arc::new(tokio::sync::Semaphore::new(parallel_verifies())),
             verify_tally: Arc::new(VerifyTally::new()),
@@ -318,6 +326,13 @@ impl Shared {
     /// is gone only when the loop has stopped for good.
     pub(crate) fn alt_speed_updates(&self) -> mpsc::UnboundedSender<(fbtt_core::Schedule, bool)> {
         self.alt_updates.clone()
+    }
+
+    /// A handle on the channel this server's own seeding task reads the action from, for the
+    /// settings save that just wrote one ([`fbtt_core::seeding::spawn`]'s watch). A clone, because
+    /// the send happens inside the write that wrote the section and never waits.
+    pub(crate) fn seeding_updates(&self) -> tokio::sync::watch::Sender<fbtt_core::SeedingConfig> {
+        self.seeding_updates.clone()
     }
 
     /// Reads `config.yaml`, gives `change` the config to alter, writes it back atomically, keeps it as
@@ -1575,6 +1590,12 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
             "/api/v1/settings/alt-speed/active",
             put(settings::put_alt_speed_active)
                 .layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
+        )
+        // The seeding limits and the action taken when one is reached: the route that saves the
+        // section, writes it under the config lock, and puts the engine under the limits it wrote.
+        .route(
+            "/api/v1/settings/seeding",
+            put(settings::put_seeding).layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
         )
         .with_state(shared)
 }

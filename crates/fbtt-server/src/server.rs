@@ -173,6 +173,11 @@ pub struct Server {
     /// session that is being written out, and the next start recomputes the window's answer from the clock
     /// on its first reading anyway.
     alt_speed: JoinHandle<()>,
+    /// The task that acts on the seeding limits, started beside the automation
+    /// ([`fbtt_core::seeding`]). Aborted with the scheduler in [`shutdown`](Self::shutdown): a removal
+    /// it is about to make must not land on a session that is being written out, and the next start
+    /// recomputes nothing - the limits are the file's, and the task is only the one that acts on them.
+    seeding: JoinHandle<()>,
     /// The task that turns the loop's edges into writes ([`routes::set_alt_speed_active`]). Awaited after the
     /// loop is aborted, because an edge already on its way has to finish writing before the engine is saved -
     /// and it ends on its own once the loop's sender is gone, so this cannot wait on anything that is not
@@ -214,6 +219,8 @@ impl Server {
     ///
     /// The config's `proxy:` is applied to `settings` when the engine starts, whatever they say: hand in
     /// the settings before the proxy, because they are what a proxy removed over the API goes back to.
+    ///
+    /// Seed limits set on the settings passed in are ignored: the config's seeding section decides, and is applied once the seeding task is subscribed.
     ///
     /// # Errors
     ///
@@ -402,6 +409,7 @@ impl Server {
         }
         fbtt_core::apply_to_settings(&mut settings, proxy.as_ref());
         drop(proxy);
+        settings.set_seed_limits(fbt::SeedLimits::default());
         let (mut engine, start_problems) = Engine::start(settings, paths, lock)
             .await
             .map_err(ServerError::Engine)?;
@@ -422,6 +430,18 @@ impl Server {
         // `config.yaml` and a browser has no business naming a program to run on the machine it is only
         // visiting (see `OnCompleteView`). The handle goes to the routes so the settings they answer with
         // can carry what went wrong with these two things (Task A3), and `shutdown` stops it.
+        // The seeding action, beside the automation: it reads the action from the channel this
+        // run writes after every successful save, and reports on the same queue the automation
+        // and the engine report on. It is spawned before the automation, which takes the sender
+        // that reports on this queue - the seeding task gets its own clone.
+        let (seeding_tx, seeding_rx) = tokio::sync::watch::channel(config.seeding.clone());
+        let seeding =
+            fbtt_core::seeding::spawn(engine.session().clone(), seeding_rx, reports.clone());
+        // The limits are applied after the seeding task subscribes, so no torrent reaches a limit unseen.
+        if let Err(e) = engine.session().set_seed_limits(config.seeding.limits()) {
+            tracing::warn!("the seeding limits could not be applied: {e}");
+        }
+
         let automation = Automation::spawn(
             engine.session().clone(),
             config.download_dir.clone(),
@@ -464,6 +484,7 @@ impl Server {
             proxy_password,
             automation,
             alt_updates_tx,
+            seeding_tx,
         ));
 
         // An edge the window computed is applied by the same code a hand on the switch drives, through the
@@ -545,6 +566,7 @@ impl Server {
             stop,
             saving,
             alt_speed,
+            seeding,
             alt_edges,
         })
     }
@@ -640,6 +662,13 @@ impl Server {
         self.shared.session().network_settings()
     }
 
+    /// The engine's seeding limits right now, as a test reads them: the limits a save put the run
+    /// under, or the ones the run started with. Only a test reads this.
+    #[cfg(feature = "test-support")]
+    pub fn seed_limits(&self) -> fbt::SeedLimits {
+        self.shared.session().seed_limits()
+    }
+
     /// The engine's proxy health right now, in this product's words. Only a test reads this.
     #[cfg(feature = "test-support")]
     pub fn proxy_health(&self) -> fbtt_core::ProxyHealth {
@@ -672,6 +701,7 @@ impl Server {
             stop,
             saving,
             alt_speed,
+            seeding,
             alt_edges,
         } = self;
         shared.automation().shutdown();
@@ -682,6 +712,11 @@ impl Server {
         // asks the clock what the window says anyway.
         alt_speed.abort();
         let _ = alt_speed.await;
+        // The seeding task is aborted beside the scheduler for the same reason: it acts on the
+        // same session, and a removal it is about to make must not land while the session is
+        // being saved and closed.
+        seeding.abort();
+        let _ = seeding.await;
         let _ = alt_edges.await;
         // The save task's cue to do the last one. A full queue means it has already been told, or the
         // task is gone; either way the send has nothing to wait for.

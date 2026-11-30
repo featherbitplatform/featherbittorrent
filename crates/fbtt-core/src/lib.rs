@@ -26,6 +26,7 @@ pub mod paths;
 pub mod player;
 pub mod proxy;
 pub mod remote;
+pub mod seeding;
 pub mod settings;
 pub mod stream;
 pub mod ui_state;
@@ -39,8 +40,8 @@ pub use client::{
 };
 pub use config::{
     AltSpeedConfig, AuthConfig, ClockTime, Config, ConfigError, ConfigLoad, CookieSecure, Day,
-    DeviceEntry, DownloadsConfig, LogoSetting, PlayerConfig, Schedule, ServerConfig, UserEntry,
-    web_ui_env_override,
+    DeviceEntry, DownloadsConfig, LogoSetting, PlayerConfig, Schedule, SeedAction, SeedingConfig,
+    ServerConfig, UserEntry, web_ui_env_override,
 };
 pub use engine::Engine;
 pub use local::LocalBackend;
@@ -52,8 +53,8 @@ pub use proxy::{
 pub use remote::{RemoteBackend, Secret};
 pub use settings::{
     AltSpeedView, DownloadsChange, DownloadsView, OnCompleteSet, OnCompleteView,
-    PROXY_PASSWORD_IN_CONFIG, PasswordChange, PasswordStorage, ProxyChange, ProxyView,
-    SettingsProblem, SettingsView, validate_alt_speed, validate_downloads,
+    PROXY_PASSWORD_IN_CONFIG, PasswordChange, PasswordStorage, ProxyChange, ProxyView, SeedingView,
+    SettingsProblem, SettingsView, validate_alt_speed, validate_downloads, validate_seeding,
 };
 pub use ui_state::{LastUsed, LoginMethod, RemoteTarget, UiState};
 
