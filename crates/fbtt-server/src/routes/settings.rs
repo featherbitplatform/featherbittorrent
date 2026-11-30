@@ -1008,6 +1008,43 @@ pub(super) async fn get_interfaces(State(shared): State<Arc<Shared>>) -> Json<Ve
     ))
 }
 
+/// The body `PUT /api/v1/settings/privacy` takes: the whole section, every key required and no other key
+/// accepted. A partial body or a misspelt key is refused (`400 invalid_request`, as any body of the wrong
+/// shape) instead of turning the switches it left out back to their defaults. `interface` and
+/// `blocklist` are required keys whose value may be `null`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PrivacyBody {
+    dht: bool,
+    pex: bool,
+    lsd: bool,
+    #[serde(deserialize_with = "required")]
+    interface: Option<String>,
+    #[serde(deserialize_with = "required")]
+    blocklist: Option<String>,
+}
+
+/// An `Option` that must be present in the body, `null` or not: serde lets a missing `Option` key read as
+/// `None` unless the field is deserialised through a function of its own.
+fn required<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
+}
+
+impl From<PrivacyBody> for PrivacyConfig {
+    fn from(body: PrivacyBody) -> PrivacyConfig {
+        PrivacyConfig {
+            dht: body.dht,
+            pex: body.pex,
+            lsd: body.lsd,
+            interface: body.interface,
+            blocklist: body.blocklist,
+        }
+    }
+}
+
 /// `PUT /api/v1/settings/privacy`: the DHT, PEX and local peer discovery switches, the network interface
 /// and the blocklist's source, saved to `config.yaml` and applied to the running engine without a
 /// restart, answered as the view the save left behind.
@@ -1028,9 +1065,10 @@ pub(super) async fn get_interfaces(State(shared): State<Arc<Shared>>) -> Json<Ve
 pub(super) async fn put_privacy(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,
-    given: Result<Json<PrivacyConfig>, JsonRejection>,
+    given: Result<Json<PrivacyBody>, JsonRejection>,
 ) -> Result<Json<SettingsView>, RouteError> {
-    let Json(change) = given?;
+    let Json(body) = given?;
+    let change = PrivacyConfig::from(body);
     let list = list_now(shared.interfaces()).await;
     if let Err(problem) = validate_privacy(&change, &list) {
         return Err(problem_error(problem));
@@ -1511,5 +1549,26 @@ mod tests {
             ),
             "{keychain}"
         );
+    }
+
+    /// What the remote backend sends for a privacy save (a `PrivacyConfig` serialised as it is) has
+    /// every key the body requires, `null` ones included, and reads back as the same section.
+    #[test]
+    fn the_remote_backends_privacy_body_is_accepted() {
+        for section in [
+            fbtt_core::PrivacyConfig::default(),
+            fbtt_core::PrivacyConfig {
+                dht: false,
+                pex: false,
+                lsd: true,
+                interface: Some("wg0".to_string()),
+                blocklist: Some("https://example.invalid/list".to_string()),
+            },
+        ] {
+            let sent = serde_json::to_value(&section).expect("serialises");
+            let body: super::PrivacyBody =
+                serde_json::from_value(sent).expect("every key is there");
+            assert_eq!(fbtt_core::PrivacyConfig::from(body), section);
+        }
     }
 }

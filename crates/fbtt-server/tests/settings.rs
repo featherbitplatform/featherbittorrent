@@ -4512,3 +4512,77 @@ async fn a_bound_change_that_fails_closed_keeps_the_save() {
     assert_eq!(view["proxy"]["port"], port, "{view}");
     served.stop().await;
 }
+
+/// A privacy body without every key is refused as a body of the wrong shape (`400 invalid_request`, what
+/// the connection route answers a body missing a key with), and nothing is written or applied: a missing
+/// switch never reads as its default.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_privacy_body_is_refused() {
+    let fake = FakeInterfaces::new(Vec::new());
+    let served = Served::start_with_options(
+        "settings-privacy-partial",
+        fake_options(&fake, false),
+        loopback,
+        with_alice,
+    )
+    .await;
+    let token = bearer(&served).await;
+    let pex_before = served.server.connection_settings().pex_enabled;
+    let response = put_bearer(
+        &http(),
+        &served.url("/api/v1/settings/privacy"),
+        &token,
+        json!({ "pex": !pex_before }),
+    )
+    .await;
+    let (status, code, _) = error_of(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(code, "invalid_request");
+    assert!(!served.file().exists(), "nothing was written");
+    assert_eq!(served.server.connection_settings().pex_enabled, pex_before);
+    let response = put_bearer(
+        &http(),
+        &served.url("/api/v1/settings/privacy"),
+        &token,
+        json!({ "dht": false, "pex": true, "lsd": false, "blocklist": null }),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "`interface` is a required key, `null` or not"
+    );
+    assert!(!served.file().exists(), "nothing was written");
+    served.stop().await;
+}
+
+/// A privacy body with a key the section does not have (a misspelt one) is refused with
+/// `400 invalid_request`, the answer the connection route gives a body of the wrong shape, and nothing is
+/// written.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_privacy_key_is_refused() {
+    let fake = FakeInterfaces::new(Vec::new());
+    let served = Served::start_with_options(
+        "settings-privacy-unknown-key",
+        fake_options(&fake, false),
+        loopback,
+        with_alice,
+    )
+    .await;
+    let token = bearer(&served).await;
+    let response = put_bearer(
+        &http(),
+        &served.url("/api/v1/settings/privacy"),
+        &token,
+        json!({
+            "dht": false, "pex": true, "lsd": false, "interface": null, "blocklist": null,
+            "dhtt": true,
+        }),
+    )
+    .await;
+    let (status, code, _) = error_of(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(code, "invalid_request");
+    assert!(!served.file().exists(), "nothing was written");
+    served.stop().await;
+}
