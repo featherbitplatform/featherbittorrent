@@ -682,6 +682,13 @@ impl Server {
         self.shared.session().local_addrs()
     }
 
+    /// The engine's connection settings right now, as a test reads them: the limits and the encryption
+    /// a save put the run under, or the ones the run started with. Only a test reads this.
+    #[cfg(feature = "test-support")]
+    pub fn connection_settings(&self) -> fbt::ConnectionSettings {
+        self.shared.session().connection_settings()
+    }
+
     /// Stops serving, saves, and releases the library. Returns once every connection is closed, the last
     /// save has been written or failed to be, and the lock has gone with it - so another
     /// featherbittorrent may start on this library as soon as this returns.
