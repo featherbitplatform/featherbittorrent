@@ -3876,6 +3876,15 @@ fn interface(name: &str, addresses: &[&str]) -> Interface {
     }
 }
 
+/// Options with `fake` as the interface list, read only once an hour: for the tests about what a save
+/// gives the engine, so the watcher cannot put a binding back that the save dropped.
+fn without_watcher(fake: &std::sync::Arc<FakeInterfaces>) -> EngineOptions {
+    EngineOptions::new(false).with_interfaces(
+        std::sync::Arc::clone(fake) as std::sync::Arc<dyn Interfaces>,
+        Duration::from_secs(3600),
+    )
+}
+
 /// Options with `fake` as the interface list.
 fn fake_options(fake: &std::sync::Arc<FakeInterfaces>, offline: bool) -> EngineOptions {
     EngineOptions::new(offline).with_interfaces(
@@ -4229,7 +4238,7 @@ async fn a_proxy_save_keeps_the_binding() {
     let fake = FakeInterfaces::new(vec![interface(IFACE, &["127.0.0.1"])]);
     let served = Served::start_with_options(
         "settings-proxy-binding",
-        fake_options(&fake, false),
+        without_watcher(&fake),
         loopback,
         bound_to_iface,
     )
@@ -4272,7 +4281,7 @@ async fn a_connection_save_keeps_the_binding() {
     let fake = FakeInterfaces::new(vec![interface(IFACE, &["127.0.0.1"])]);
     let served = Served::start_with_options(
         "settings-connection-binding",
-        fake_options(&fake, false),
+        without_watcher(&fake),
         loopback,
         bound_to_iface,
     )
@@ -4304,7 +4313,7 @@ async fn a_connection_save_with_the_interface_missing_sends_nothing() {
     let fake = FakeInterfaces::new(Vec::new());
     let served = Served::start_with_options(
         "settings-connection-missing",
-        fake_options(&fake, false),
+        without_watcher(&fake),
         loopback,
         bound_to_iface,
     )

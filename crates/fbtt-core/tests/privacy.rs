@@ -108,6 +108,15 @@ async fn start(
     (client, task, session)
 }
 
+/// Options with `fake` as the interface list, read only once an hour: for the tests about what a save
+/// gives the engine, so the watcher cannot put a binding back that the save dropped.
+fn without_watcher(fake: &Arc<FakeInterfaces>) -> EngineOptions {
+    EngineOptions::new(false).with_interfaces(
+        Arc::clone(fake) as Arc<dyn Interfaces>,
+        Duration::from_secs(3600),
+    )
+}
+
 /// Options with `fake` as the interface list, read every [`WATCH`].
 fn with_fake(fake: &Arc<FakeInterfaces>, offline: bool) -> EngineOptions {
     EngineOptions::new(offline).with_interfaces(Arc::clone(fake) as Arc<dyn Interfaces>, WATCH)
@@ -706,7 +715,7 @@ fn bound(lib: &Library) -> Config {
 async fn a_proxy_save_keeps_the_binding() {
     let lib = Library::new("privacy_proxy_binding");
     let fake = FakeInterfaces::new(iface(&["127.0.0.1"]));
-    let (mut client, task, session) = start(&lib, bound(&lib), with_fake(&fake, false)).await;
+    let (mut client, task, session) = start(&lib, bound(&lib), without_watcher(&fake)).await;
     let bind = Some(vec![ip("127.0.0.1")]);
     assert_eq!(session.network_settings().bind, bind);
 
@@ -734,7 +743,7 @@ async fn a_proxy_save_keeps_the_binding() {
 async fn a_connection_save_keeps_the_binding() {
     let lib = Library::new("privacy_connection_binding");
     let fake = FakeInterfaces::new(iface(&["127.0.0.1"]));
-    let (mut client, task, session) = start(&lib, bound(&lib), with_fake(&fake, false)).await;
+    let (mut client, task, session) = start(&lib, bound(&lib), without_watcher(&fake)).await;
     assert_eq!(info_text(save_connection(&mut client).await), "Saved.");
     let network = session.network_settings();
     assert_eq!(network.bind, Some(vec![ip("127.0.0.1")]), "{network:?}");
@@ -755,7 +764,7 @@ async fn a_connection_save_keeps_the_binding() {
 async fn a_connection_save_with_the_interface_missing_sends_nothing() {
     let lib = Library::new("privacy_connection_missing");
     let fake = FakeInterfaces::new(Vec::new());
-    let (mut client, task, session) = start(&lib, bound(&lib), with_fake(&fake, false)).await;
+    let (mut client, task, session) = start(&lib, bound(&lib), without_watcher(&fake)).await;
     assert_eq!(
         error_text(notice(&mut client).await),
         format!("Waiting for {IFACE}: no traffic until it is back")
