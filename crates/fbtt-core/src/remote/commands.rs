@@ -284,6 +284,15 @@ impl Backend {
             self.notify(Notice::Error(problem.message().to_owned()));
             return;
         }
+        // A connection change is checked the same way: the server refuses a bad one too, but the
+        // answer should not depend on the server having the route, and nothing is sent that the
+        // app may not write.
+        if let SettingsCommand::Save(SettingsChange::Connection(change)) = &command
+            && let Err(problem) = crate::settings::validate_connection(change)
+        {
+            self.notify(Notice::Error(problem.message().to_owned()));
+            return;
+        }
         let request = match command {
             SettingsCommand::Load => self.api.get("/api/v1/settings"),
             SettingsCommand::Save(SettingsChange::Speed(limits)) => {
