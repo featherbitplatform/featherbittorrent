@@ -53,30 +53,49 @@ pub fn spawn(
     let mut stream = session.subscribe(fbt::EventMask::STATUS);
     tokio::spawn(async move {
         while let Some(event) = stream.recv().await {
-            if let fbt::Event::SeedLimitReached { torrent } = event {
-                let Some(handle) = session.torrent(&torrent) else {
-                    // A torrent the user removed before the event arrived: nothing to say,
-                    // nothing to call, no error.
-                    continue;
-                };
-                let name = handle.status().name;
-                // The action in force at this moment, never a copy taken at spawn.
-                let action = config.borrow().action;
-                match action {
-                    SeedAction::Pause => {
-                        // The engine already paused the torrent and closed its peers:
-                        // the task only says so.
-                        let _ = notices.try_send(Notice::Info(pause_message(&name)));
+            match event {
+                fbt::Event::SeedLimitReached { torrent } => {
+                    let Some(handle) = session.torrent(&torrent) else {
+                        // A torrent the user removed before the event arrived: nothing to say,
+                        // nothing to call, no error.
+                        continue;
+                    };
+                    let name = handle.status().name;
+                    // The action in force at this moment, never a copy taken at spawn.
+                    let action = config.borrow().action;
+                    match action {
+                        SeedAction::Pause => {
+                            // The engine already paused the torrent and closed its peers:
+                            // the task only says so.
+                            let _ = notices.try_send(Notice::Info(pause_message(&name)));
+                        }
+                        SeedAction::Remove => {
+                            // The user may have resumed the torrent in the meantime: a torrent that
+                            // is not paused is not removed.
+                            let status = handle.status();
+                            if status.state != fbt::TorrentState::Paused {
+                                continue;
+                            }
+                            let name = status.name;
+                            match handle.remove(fbt::RemoveMode::KeepData).await {
+                                Ok(()) => {
+                                    let _ = notices.try_send(Notice::Info(remove_message(&name)));
+                                }
+                                Err(error) => {
+                                    let _ =
+                                        notices.try_send(Notice::Error(clean(&error.to_string())));
+                                }
+                            }
+                        }
                     }
-                    SeedAction::Remove => match handle.remove(fbt::RemoveMode::KeepData).await {
-                        Ok(()) => {
-                            let _ = notices.try_send(Notice::Info(remove_message(&name)));
-                        }
-                        Err(error) => {
-                            let _ = notices.try_send(Notice::Error(clean(&error.to_string())));
-                        }
-                    },
                 }
+                fbt::Event::Lagged { missed } => {
+                    tracing::warn!(
+                        missed,
+                        "the seeding task fell behind the session's events: a torrent that reached the seeding limit may have been paused without its action"
+                    )
+                }
+                _ => {}
             }
         }
     })
