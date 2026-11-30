@@ -48,7 +48,8 @@ pub trait Interfaces: Send + Sync {
     fn list(&self) -> Vec<Interface>;
 }
 
-/// The machine's own interfaces, read with `if-addrs`.
+/// The machine's own interfaces, read with `if-addrs`, without the ones the system says are down
+/// ([`listed`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemInterfaces;
 
@@ -57,23 +58,71 @@ impl Interfaces for SystemInterfaces {
         let Ok(found) = if_addrs::get_if_addrs() else {
             return Vec::new();
         };
-        let mut list: Vec<Interface> = Vec::new();
-        for entry in found {
+        listed(found.into_iter().map(|entry| {
+            let status = oper_status(&entry.oper_status);
             let ip = entry.ip();
-            match list.iter_mut().find(|known| known.name == entry.name) {
-                Some(known) => {
-                    if !known.addresses.contains(&ip) {
-                        known.addresses.push(ip);
-                    }
-                }
-                None => list.push(Interface {
-                    name: entry.name,
-                    addresses: vec![ip],
-                }),
-            }
-        }
-        list
+            (entry.name, ip, status)
+        }))
     }
+}
+
+/// Whether an interface is passing traffic, as far as the system says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperStatus {
+    /// Up and running.
+    Up,
+    /// Known not to pass traffic: down, not present, below a lower layer that is down, dormant or
+    /// testing.
+    Down,
+    /// The system does not say. Listed, so a system that never says does not lose every interface.
+    Unknown,
+}
+
+/// What `if-addrs` (0.15) reports, as [`OperStatus`].
+///
+/// On Windows the adapter's own `OperStatus` (RFC 2863) is passed through: `Up` is up, `Unknown` is
+/// unknown, and every other state is one that passes no traffic. On Linux, macOS and the other POSIX
+/// systems `if-addrs` has only the `IFF_RUNNING` flag to go on: set, it reports `Up`; clear, it reports
+/// `Unknown`, which there means exactly "not running" (Linux sets the flag for every interface that is up
+/// with its carrier, including tunnels whose own state is unknown such as `wg0` and `tun0`; macOS sets it
+/// on every interface that is up, `utunN` included). So there `Unknown` is a known down.
+pub fn oper_status(status: &if_addrs::IfOperStatus) -> OperStatus {
+    use if_addrs::IfOperStatus as Os;
+    match status {
+        Os::Up => OperStatus::Up,
+        Os::Unknown if cfg!(windows) => OperStatus::Unknown,
+        // POSIX: `IFF_RUNNING` is clear.
+        Os::Unknown => OperStatus::Down,
+        Os::Down | Os::Testing | Os::Dormant | Os::NotPresent | Os::LowerLayerDown => {
+            OperStatus::Down
+        }
+    }
+}
+
+/// The interface list made of the system's entries, one per address: grouped by name, each address
+/// once, and without every entry the system says is down. An interface that is down can still carry its
+/// address, and binding to that address would send from it by whatever route the system picks, so a
+/// down interface is not listed at all: a run bound to it sends nothing until it is up again. An entry
+/// whose status is unknown is listed.
+pub fn listed(entries: impl IntoIterator<Item = (String, IpAddr, OperStatus)>) -> Vec<Interface> {
+    let mut list: Vec<Interface> = Vec::new();
+    for (name, ip, status) in entries {
+        if status == OperStatus::Down {
+            continue;
+        }
+        match list.iter_mut().find(|known| known.name == name) {
+            Some(known) => {
+                if !known.addresses.contains(&ip) {
+                    known.addresses.push(ip);
+                }
+            }
+            None => list.push(Interface {
+                name,
+                addresses: vec![ip],
+            }),
+        }
+    }
+    list
 }
 
 /// What a run adds on top of the settings its config gives: whether it is offline, where the interface
@@ -406,5 +455,62 @@ mod tests {
         }];
         assert!(names(&list).iter().all(|name| !name.contains('\u{1b}')));
         assert!(!waiting_for("a\u{7}b").contains('\u{7}'));
+    }
+
+    #[test]
+    fn a_down_interface_is_not_listed() {
+        let list = listed(vec![
+            ("wg0".to_string(), ip("10.0.0.2"), OperStatus::Down),
+            ("en0".to_string(), ip("192.168.1.5"), OperStatus::Up),
+            ("en0".to_string(), ip("fd00::5"), OperStatus::Up),
+            ("en0".to_string(), ip("192.168.1.5"), OperStatus::Up),
+        ]);
+        assert_eq!(
+            list,
+            vec![Interface {
+                name: "en0".to_string(),
+                addresses: vec![ip("192.168.1.5"), ip("fd00::5")],
+            }]
+        );
+        assert_eq!(Binding::resolve(Some("wg0"), &list).bind(), Some(vec![]));
+    }
+
+    #[test]
+    fn an_interface_with_unknown_status_is_listed() {
+        let list = listed(vec![(
+            "utun3".to_string(),
+            ip("10.8.0.2"),
+            OperStatus::Unknown,
+        )]);
+        assert_eq!(
+            list,
+            vec![Interface {
+                name: "utun3".to_string(),
+                addresses: vec![ip("10.8.0.2")],
+            }]
+        );
+    }
+
+    /// What `if-addrs` reports maps as its source says: on Windows `Unknown` stays unknown, on POSIX it
+    /// is `IFF_RUNNING` clear, a known down; every state that passes no traffic is down.
+    #[test]
+    fn the_systems_status_maps_to_up_down_or_unknown() {
+        use if_addrs::IfOperStatus as Os;
+        assert_eq!(oper_status(&Os::Up), OperStatus::Up);
+        for down in [
+            Os::Down,
+            Os::Testing,
+            Os::Dormant,
+            Os::NotPresent,
+            Os::LowerLayerDown,
+        ] {
+            assert_eq!(oper_status(&down), OperStatus::Down, "{down:?}");
+        }
+        let unknown = if cfg!(windows) {
+            OperStatus::Unknown
+        } else {
+            OperStatus::Down
+        };
+        assert_eq!(oper_status(&Os::Unknown), unknown);
     }
 }
