@@ -160,6 +160,9 @@ pub(crate) struct Shared {
     /// the addresses of it the engine was last given. Changed by a privacy save and by the watcher, both
     /// under [`changing_config`](Self::changing_config).
     binding: Mutex<fbtt_core::Binding>,
+    /// The last error the engine answered a move onto the interface's addresses with, while the moves
+    /// keep failing: the watcher logs a warning when it changes, not on every list.
+    rebind_problem: Mutex<Option<String>>,
     /// Where the proxy password is kept instead of `config.yaml`, on the desktop app's engine
     /// ([`crate::DesktopAccess::proxy_password`]); `None` on any other server. Not in a `Debug` printing.
     proxy_password: Option<Arc<crate::KeychainWorker>>,
@@ -285,6 +288,7 @@ impl Shared {
             offline: options.offline,
             interfaces: Arc::clone(options.interfaces()),
             binding: Mutex::new(binding),
+            rebind_problem: Mutex::new(None),
             proxy_password,
             automation,
             alt_updates,
@@ -382,8 +386,20 @@ impl Shared {
         if wanted == current {
             return;
         }
-        if let Err(e) = self.session.set_network_settings(wanted).await {
-            tracing::warn!(error = %e, "the engine could not move to the interface's new addresses");
+        match self.session.set_network_settings(wanted).await {
+            Err(e) => {
+                let text = e.to_string();
+                let mut problem = locked(&self.rebind_problem);
+                if problem.as_deref() != Some(text.as_str()) {
+                    tracing::warn!(error = %text, "the engine could not move to the interface's new addresses");
+                }
+                *problem = Some(text);
+            }
+            Ok(()) => {
+                if locked(&self.rebind_problem).take().is_some() {
+                    tracing::info!("the engine moved to the interface's addresses");
+                }
+            }
         }
         if went_away {
             tracing::warn!("{}", fbtt_core::interfaces::waiting_for(&name));

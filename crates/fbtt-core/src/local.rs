@@ -385,6 +385,7 @@ where
         offline: options.offline,
         interfaces,
         binding,
+        rebind_problem: None,
         interface_lists,
         watcher,
         config,
@@ -522,6 +523,9 @@ struct Backend {
     /// engine was last given. Changed only by a privacy save and by the watcher's lists, both in this
     /// task.
     binding: Binding,
+    /// The last error the engine answered a move onto the interface's addresses with, while the moves
+    /// keep failing: a warning is logged when it changes, not on every list.
+    rebind_problem: Option<String>,
     /// The watcher's lists, newest last; `None` once the watcher has stopped for good.
     interface_lists: watch::Receiver<Vec<Interface>>,
     /// The interface watcher ([`crate::interfaces::spawn_watcher`]), aborted and awaited on the way
@@ -1417,8 +1421,19 @@ impl Backend {
         if wanted == current {
             return;
         }
-        if let Err(e) = session.set_network_settings(wanted).await {
-            tracing::warn!(error = %e, "the engine could not move to the interface's new addresses");
+        match session.set_network_settings(wanted).await {
+            Err(e) => {
+                let text = e.to_string();
+                if self.rebind_problem.as_deref() != Some(text.as_str()) {
+                    tracing::warn!(error = %text, "the engine could not move to the interface's new addresses");
+                }
+                self.rebind_problem = Some(text);
+            }
+            Ok(()) => {
+                if self.rebind_problem.take().is_some() {
+                    tracing::info!("the engine moved to the interface's addresses");
+                }
+            }
         }
         if went_away {
             self.notify(Notice::Error(waiting_for(&name)));
