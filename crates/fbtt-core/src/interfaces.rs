@@ -284,6 +284,72 @@ pub fn waiting_for(name: &str) -> String {
     )
 }
 
+/// The step of a save that failed: the network change itself, or a step after it (the connection
+/// settings that carry PEX, the limits and the encryption) once the network had changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedStep {
+    /// `set_network_settings` answered an error.
+    Network,
+    /// The network change went through and a later step answered an error.
+    AfterNetwork,
+}
+
+/// What a save does once one of its engine steps failed ([`after_failure`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedSave {
+    /// The save stands: the file, the config and the base keep the new value, because the engine holds
+    /// it, and the answer is an error line that says so.
+    Stands,
+    /// The engine kept (or goes back to) the previous network: the file and the view go back too, as for
+    /// any refused save.
+    RollsBack,
+}
+
+/// The one decision every save that changes the engine's network takes after an engine error: the
+/// proxy save, the connection save and the privacy save, on both backends.
+///
+/// `asked` is the network the save gave the engine, `held` what the engine holds now (read back from the
+/// session after the error, never assumed) and `previous` what it held before the save.
+///
+/// * The network step failed: a value with `bind` fails closed in the engine (it is stored although
+///   its network could not be built, and nothing is sent until it can be). When the engine holds what
+///   was asked, the save stands; otherwise the engine kept the previous value and the save rolls back.
+/// * A later step failed: rolling the network back would put the previous one in force again. When the
+///   save bound an engine that was not bound, that would send from any interface again, so the save
+///   stands and keeps the binding; otherwise the network rolls back with the rest.
+pub fn after_failure(
+    step: FailedStep,
+    asked: &fbt::NetworkSettings,
+    held: &fbt::NetworkSettings,
+    previous: &fbt::NetworkSettings,
+) -> FailedSave {
+    match step {
+        FailedStep::Network if held == asked => FailedSave::Stands,
+        FailedStep::Network => FailedSave::RollsBack,
+        FailedStep::AfterNetwork if asked.bind.is_some() && previous.bind.is_none() => {
+            FailedSave::Stands
+        }
+        FailedStep::AfterNetwork => FailedSave::RollsBack,
+    }
+}
+
+/// The line a save answers when it stands although the engine could not apply its network
+/// ([`FailedSave::Stands`] after [`FailedStep::Network`]): saved, and nothing is sent until the engine can
+/// apply it. `reason` is the engine's own, display-safe.
+pub fn saved_not_applied(reason: &str) -> String {
+    format!(
+        "Saved, but the engine could not apply it yet, so it sends nothing until it can. \
+         The engine's reason: {reason}"
+    )
+}
+
+/// The line a save answers when it stands although a step after the network failed
+/// ([`FailedSave::Stands`] after [`FailedStep::AfterNetwork`]): saved and bound, and what the engine did
+/// not take. `reason` is the engine's own, display-safe.
+pub fn saved_partly(reason: &str) -> String {
+    format!("Saved and bound, but the engine did not take all of it: {reason}")
+}
+
 /// The port the base listens on: the first listen address's, 0 (the system picks) when it has none.
 fn port_of(base: &fbt::Settings) -> u16 {
     base.listen_addrs.first().map_or(0, SocketAddr::port)
@@ -512,5 +578,59 @@ mod tests {
             OperStatus::Down
         };
         assert_eq!(oper_status(&Os::Unknown), unknown);
+    }
+
+    fn network(bind: Option<Vec<IpAddr>>, dht: bool) -> fbt::NetworkSettings {
+        let mut network = fbt::Settings::default().network();
+        network.bind = bind;
+        network.dht_enabled = dht;
+        network
+    }
+
+    /// The network step failed: the save stands only when the engine holds what was asked (a bound
+    /// value fails closed), and rolls back when the engine kept the previous value.
+    #[test]
+    fn a_failed_network_step_stands_only_when_the_engine_stored_it() {
+        let previous = network(None, false);
+        let asked = network(Some(vec![ip("127.0.0.1")]), false);
+        assert_eq!(
+            after_failure(FailedStep::Network, &asked, &asked, &previous),
+            FailedSave::Stands
+        );
+        assert_eq!(
+            after_failure(FailedStep::Network, &asked, &previous, &previous),
+            FailedSave::RollsBack
+        );
+        let unbinding = network(None, true);
+        assert_eq!(
+            after_failure(FailedStep::Network, &unbinding, &asked, &asked),
+            FailedSave::RollsBack
+        );
+    }
+
+    /// A later step failed: a save that bound an unbound engine stands (rolling back would unbind it);
+    /// any other rolls back.
+    #[test]
+    fn a_failed_later_step_never_unbinds() {
+        let unbound = network(None, false);
+        let bound = network(Some(vec![ip("127.0.0.1")]), false);
+        assert_eq!(
+            after_failure(FailedStep::AfterNetwork, &bound, &bound, &unbound),
+            FailedSave::Stands
+        );
+        assert_eq!(
+            after_failure(FailedStep::AfterNetwork, &unbound, &unbound, &bound),
+            FailedSave::RollsBack
+        );
+        let other = network(Some(vec![ip("127.0.0.2")]), false);
+        assert_eq!(
+            after_failure(FailedStep::AfterNetwork, &bound, &bound, &other),
+            FailedSave::RollsBack
+        );
+        let switches = network(None, true);
+        assert_eq!(
+            after_failure(FailedStep::AfterNetwork, &switches, &switches, &unbound),
+            FailedSave::RollsBack
+        );
     }
 }

@@ -36,8 +36,8 @@ use crate::downloads::{Automation, AutomationHandle};
 use crate::engine::{Engine, SAVE_EVERY, map, prefer_for_playback};
 use crate::fs_list;
 use crate::interfaces::{
-    Binding, EngineOptions, Interface, Interfaces, engine_network, list_now, rebound,
-    spawn_watcher, waiting_for,
+    Binding, EngineOptions, FailedSave, FailedStep, Interface, Interfaces, after_failure,
+    engine_network, list_now, rebound, saved_not_applied, saved_partly, spawn_watcher, waiting_for,
 };
 use crate::lock::LibraryLock;
 use crate::paths::Paths;
@@ -995,8 +995,16 @@ impl Backend {
             return false;
         };
         self.config.proxy = resolved.clone();
+        let session = self.engine.session().clone();
+        let previous_network = session.network_settings();
+        let asked = engine_network(
+            &self.base_settings,
+            &self.binding,
+            resolved.as_ref(),
+            self.offline,
+        );
         let applied = apply_now(
-            self.engine.session(),
+            &session,
             resolved.as_ref(),
             &self.base_settings,
             &self.binding,
@@ -1006,6 +1014,19 @@ impl Backend {
         let Err(problem) = applied else {
             return true;
         };
+        tracing::warn!(error = %problem, "the saved proxy could not be applied to the engine");
+        if after_failure(
+            FailedStep::Network,
+            &asked,
+            &session.network_settings(),
+            &previous_network,
+        ) == FailedSave::Stands
+        {
+            // Failed closed: the engine holds the new proxy under its binding and sends nothing until
+            // it can build its network on it. That is the setting in force, so it stays saved.
+            self.notify(Notice::Error(saved_not_applied(&problem)));
+            return false;
+        }
         // The engine kept the previous setting; so do the file and this run's view.
         self.config.proxy = running;
         let line = match self
@@ -1152,16 +1173,47 @@ impl Backend {
                 (change.listen_port, &change.config()),
             ),
         );
-        let network_applied = session
-            .set_network_settings(engine_network(
-                &next,
-                &self.binding,
-                self.config.proxy.as_ref(),
-                self.offline,
-            ))
-            .await;
+        let previous_network = session.network_settings();
+        let asked = engine_network(
+            &next,
+            &self.binding,
+            self.config.proxy.as_ref(),
+            self.offline,
+        );
+        let network_applied = session.set_network_settings(asked.clone()).await;
+        // The limits, the encryption and PEX (the privacy section's: the run's own value, never reset
+        // by this save), over the engine's own connection settings.
+        let connection_for = |mut connection: fbt::ConnectionSettings| {
+            connection.max_peers_global = change.max_connections;
+            connection.max_peers_per_torrent = change.max_connections_per_torrent;
+            connection.encryption = change.encryption.policy();
+            connection.pex_enabled = self.config.privacy.pex;
+            connection
+        };
         let mut error_line = String::new();
         if let Err(error) = network_applied {
+            let reason = map::clean(&error.to_string());
+            tracing::warn!(error = %reason, "the connection settings could not be applied to the engine");
+            if after_failure(
+                FailedStep::Network,
+                &asked,
+                &session.network_settings(),
+                &previous_network,
+            ) == FailedSave::Stands
+            {
+                // Failed closed: the engine holds the new network under its binding and sends nothing
+                // until it can build it. That is the setting in force, so it stays saved, and the
+                // limits go in beside it.
+                self.base_settings = next;
+                if let Err(e) = session
+                    .set_connection_settings(connection_for(session.connection_settings()))
+                    .await
+                {
+                    tracing::warn!(error = %e, "the connection limits could not be applied");
+                }
+                self.notify(Notice::Error(saved_not_applied(&reason)));
+                return false;
+            }
             error_line = match error {
                 // The port the engine was asked to bind, which is the saved one when the port
                 // moves and the run's own (a drawn one, say) when only a switch changed.
@@ -1171,33 +1223,32 @@ impl Backend {
                         .map_or(change.listen_port, |a| a.port()),
                     &io.to_string(),
                 ),
-                other => map::clean(&other.to_string()),
+                _ => reason,
             };
-        } else {
-            let mut connection = session.connection_settings();
-            connection.max_peers_global = change.max_connections;
-            connection.max_peers_per_torrent = change.max_connections_per_torrent;
-            connection.encryption = change.encryption.policy();
-            // PEX is the privacy section's: the run's own value, never reset by this save.
-            connection.pex_enabled = self.config.privacy.pex;
-            if let Err(error) = session.set_connection_settings(connection).await {
-                error_line = map::clean(&error.to_string());
-                // The network step succeeded and the engine is on the new network: put it back, best
-                // effort, alongside the connection settings read before the change.
-                if let Err(e) = session
-                    .set_network_settings(engine_network(
-                        &self.base_settings,
-                        &self.binding,
-                        self.config.proxy.as_ref(),
-                        self.offline,
-                    ))
-                    .await
-                {
-                    tracing::warn!(error = %e, "the connection rollback could not restore the engine");
-                }
-                if let Err(e) = session.set_connection_settings(before).await {
-                    tracing::warn!(error = %e, "the connection rollback could not restore the engine");
-                }
+        } else if let Err(error) = session
+            .set_connection_settings(connection_for(session.connection_settings()))
+            .await
+        {
+            error_line = map::clean(&error.to_string());
+            if after_failure(
+                FailedStep::AfterNetwork,
+                &asked,
+                &session.network_settings(),
+                &previous_network,
+            ) == FailedSave::Stands
+            {
+                // Rolling the network back would unbind the engine: the save stands, bound.
+                self.base_settings = next;
+                self.notify(Notice::Error(saved_partly(&error_line)));
+                return false;
+            }
+            // The network step succeeded and the engine is on the new network: put it back, best
+            // effort, alongside the connection settings read before the change.
+            if let Err(e) = session.set_network_settings(previous_network).await {
+                tracing::warn!(error = %e, "the connection rollback could not restore the engine");
+            }
+            if let Err(e) = session.set_connection_settings(before).await {
+                tracing::warn!(error = %e, "the connection rollback could not restore the engine");
             }
         }
         if error_line.is_empty() {
@@ -1261,48 +1312,63 @@ impl Backend {
         let binding = Binding::resolve(change.interface.as_deref(), &list);
         let asked = engine_network(&next, &binding, self.config.proxy.as_ref(), self.offline);
         let before = session.connection_settings();
+        let previous_network = session.network_settings();
+        let with_pex = |mut connection: fbt::ConnectionSettings| {
+            connection.pex_enabled = change.pex;
+            connection
+        };
         let mut error_line = None;
         if let Err(error) = session.set_network_settings(asked.clone()).await {
             let reason = map::clean(&error.to_string());
             tracing::warn!(error = %reason, "the privacy settings could not be applied to the engine");
-            if session.network_settings() == asked {
+            if after_failure(
+                FailedStep::Network,
+                &asked,
+                &session.network_settings(),
+                &previous_network,
+            ) == FailedSave::Stands
+            {
                 // Failed closed: the engine holds the binding it was asked for and sends nothing until
                 // it can build its network on it. That is the setting in force, so it stays saved.
                 self.base_settings = next;
                 self.binding = binding;
-                let mut connection = session.connection_settings();
-                connection.pex_enabled = change.pex;
-                if let Err(e) = session.set_connection_settings(connection).await {
+                if let Err(e) = session
+                    .set_connection_settings(with_pex(session.connection_settings()))
+                    .await
+                {
                     tracing::warn!(error = %e, "the PEX switch could not be applied");
                 }
-                let name = change.interface.as_deref().unwrap_or_default();
-                self.notify(Notice::Error(format!(
-                    "{} The engine's reason: {reason}",
-                    waiting_for(name)
-                )));
+                self.notify(Notice::Error(saved_not_applied(&reason)));
                 return false;
             }
             error_line = Some(reason);
-        } else {
-            let mut connection = session.connection_settings();
-            connection.pex_enabled = change.pex;
-            if let Err(error) = session.set_connection_settings(connection).await {
-                error_line = Some(map::clean(&error.to_string()));
-                // The network had changed: put it back, best effort, as it was.
-                if let Err(e) = session
-                    .set_network_settings(engine_network(
-                        &self.base_settings,
-                        &self.binding,
-                        self.config.proxy.as_ref(),
-                        self.offline,
-                    ))
-                    .await
-                {
-                    tracing::warn!(error = %e, "the privacy rollback could not restore the engine");
-                }
-                if let Err(e) = session.set_connection_settings(before).await {
-                    tracing::warn!(error = %e, "the privacy rollback could not restore the engine");
-                }
+        } else if let Err(error) = session
+            .set_connection_settings(with_pex(session.connection_settings()))
+            .await
+        {
+            let reason = map::clean(&error.to_string());
+            tracing::warn!(error = %reason, "the PEX switch could not be applied");
+            if after_failure(
+                FailedStep::AfterNetwork,
+                &asked,
+                &session.network_settings(),
+                &previous_network,
+            ) == FailedSave::Stands
+            {
+                // Putting the network back would unbind the engine: the save stands, bound, and the
+                // line says what the engine did not take.
+                self.base_settings = next;
+                self.binding = binding;
+                self.notify(Notice::Error(saved_partly(&reason)));
+                return false;
+            }
+            error_line = Some(reason);
+            // The network had changed: put it back, best effort, as it was.
+            if let Err(e) = session.set_network_settings(previous_network).await {
+                tracing::warn!(error = %e, "the privacy rollback could not restore the engine");
+            }
+            if let Err(e) = session.set_connection_settings(before).await {
+                tracing::warn!(error = %e, "the privacy rollback could not restore the engine");
             }
         }
         let Some(error_line) = error_line else {

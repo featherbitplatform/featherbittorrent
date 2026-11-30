@@ -720,6 +720,13 @@ impl Shared {
         Ok(())
     }
 
+    /// Sets the proxy the config this run reports from holds, for an `apply` handed to
+    /// [`write_config_then`](Self::write_config_then) whose engine holds the new proxy although the apply
+    /// failed (a bound change fails closed): the proxy route's. Called under the same guard.
+    pub(crate) fn set_running_proxy(&self, proxy: Option<fbtt_core::ProxySetting>) {
+        locked(&self.current).proxy = proxy;
+    }
+
     /// The config as the last write left it, this run's own to begin with: what a settings screen reads
     /// the downloads section from. A clone, so the caller does not hold the lock while it builds a view.
     pub(crate) fn current_config(&self) -> Config {
