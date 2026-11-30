@@ -209,7 +209,11 @@ impl PrivacyView {
             dht: config.dht,
             pex: config.pex,
             lsd: config.lsd,
-            interface: config.interface.clone(),
+            // Display-safe, as the list's names are, so the saved name is found in that list.
+            interface: config
+                .interface
+                .as_deref()
+                .map(|name| fbt::display_safe(name, fbt::MAX_DISPLAY_CHARS)),
             blocklist: config.blocklist.clone(),
             forced_off: ForcedOff::default(),
             interface_up: None,

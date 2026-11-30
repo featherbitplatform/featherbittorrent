@@ -224,9 +224,7 @@ impl Binding {
         let Some(name) = name else {
             return Binding::default();
         };
-        let addresses = list
-            .iter()
-            .find(|interface| interface.name == name)
+        let addresses = find(list, name)
             .map(|interface| {
                 interface
                     .addresses
@@ -254,15 +252,34 @@ impl Binding {
     }
 }
 
-/// Whether `list` has an interface called `name`.
+/// The interface in `list` that `name` names. Names are compared as a surface shows them
+/// ([`fbt::display_safe`] on both sides), because a name is chosen from a display-safe list and saved as
+/// shown: a name with a control character in it is still found. A name the system spells exactly as
+/// given wins over one that only matches once cleaned.
+pub fn find<'a>(list: &'a [Interface], name: &str) -> Option<&'a Interface> {
+    list.iter()
+        .find(|interface| interface.name == name)
+        .or_else(|| {
+            let wanted = shown(name);
+            list.iter()
+                .find(|interface| shown(&interface.name) == wanted)
+        })
+}
+
+/// `name` as a surface shows it.
+fn shown(name: &str) -> String {
+    fbt::display_safe(name, fbt::MAX_DISPLAY_CHARS)
+}
+
+/// Whether `list` has an interface called `name` ([`find`]'s comparison).
 pub fn exists(list: &[Interface], name: &str) -> bool {
-    list.iter().any(|interface| interface.name == name)
+    find(list, name).is_some()
 }
 
 /// The names in `list`, display-safe, for a surface to offer.
 pub fn names(list: &[Interface]) -> Vec<String> {
     list.iter()
-        .map(|interface| fbt::display_safe(&interface.name, fbt::MAX_DISPLAY_CHARS))
+        .map(|interface| shown(&interface.name))
         .collect()
 }
 
@@ -578,6 +595,23 @@ mod tests {
             OperStatus::Down
         };
         assert_eq!(oper_status(&Os::Unknown), unknown);
+    }
+
+    /// A name with a control character is found by its display-safe form, the form a surface offers.
+    #[test]
+    fn a_name_is_found_by_the_form_a_surface_shows() {
+        let list = vec![Interface {
+            name: "wg\u{7}0".to_string(),
+            addresses: vec![ip("10.0.0.2")],
+        }];
+        let shown = names(&list).remove(0);
+        assert!(!shown.contains('\u{7}'));
+        assert!(exists(&list, &shown));
+        assert!(exists(&list, "wg\u{7}0"));
+        assert_eq!(
+            Binding::resolve(Some(&shown), &list).bind(),
+            Some(vec![ip("10.0.0.2")])
+        );
     }
 
     fn network(bind: Option<Vec<IpAddr>>, dht: bool) -> fbt::NetworkSettings {

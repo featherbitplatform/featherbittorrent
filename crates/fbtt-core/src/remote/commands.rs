@@ -389,7 +389,9 @@ impl Backend {
         view.downloads.watch_problem = view.downloads.watch_problem.map(|line| clean(&line));
         view.downloads.on_complete_problem =
             view.downloads.on_complete_problem.map(|line| clean(&line));
-        // The interface names and the blocklist's complaint are the server's machine's text.
+        // The interface names and the blocklist's complaint are the server's machine's text. The
+        // configured name is cleaned the same way as the list's, so it is found in it.
+        view.privacy.interface = view.privacy.interface.map(|name| clean(&name));
         view.privacy.interfaces = view
             .privacy
             .interfaces
