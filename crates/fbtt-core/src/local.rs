@@ -301,9 +301,10 @@ where
     let seeding = crate::seeding::spawn(session.clone(), seeding_rx, channels.notices.clone());
     // The limits are applied after the seeding task subscribes, so no torrent reaches a limit unseen.
     if let Err(e) = session.set_seed_limits(config.seeding.limits()) {
-        let _ = channels
-            .notices
-            .try_send(Notice::Error(map::clean(&e.to_string())));
+        let _ = channels.notices.try_send(Notice::Error(format!(
+            "The seeding limits could not be applied: {}",
+            map::clean(&e.to_string())
+        )));
     }
 
     let backend = Backend {
@@ -555,8 +556,7 @@ impl Backend {
                     // tick that had already woken.
                     self.alt_updates = None;
                     self.alt_speed.abort();
-                    // The abort stops the task; awaiting it makes sure no removal is still in
-                    // flight when the engine saves.
+                    // The abort stops the task; awaiting it makes sure the task has stopped before the engine saves.
                     self.seeding_tx = None;
                     self.seeding.abort();
                     let _ = (&mut self.seeding).await;

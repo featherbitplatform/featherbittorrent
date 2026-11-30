@@ -220,6 +220,8 @@ impl Server {
     /// The config's `proxy:` is applied to `settings` when the engine starts, whatever they say: hand in
     /// the settings before the proxy, because they are what a proxy removed over the API goes back to.
     ///
+    /// Seed limits set on the settings passed in are ignored: the config's seeding section decides, and is applied once the seeding task is subscribed.
+    ///
     /// # Errors
     ///
     /// The same as [`start`](Self::start).
@@ -437,7 +439,7 @@ impl Server {
             fbtt_core::seeding::spawn(engine.session().clone(), seeding_rx, reports.clone());
         // The limits are applied after the seeding task subscribes, so no torrent reaches a limit unseen.
         if let Err(e) = engine.session().set_seed_limits(config.seeding.limits()) {
-            tracing::warn!("{}", e);
+            tracing::warn!("the seeding limits could not be applied: {e}");
         }
 
         let automation = Automation::spawn(
