@@ -152,6 +152,56 @@ async fn a_port_in_use_is_refused_and_rolled_back() {
         "the file keeps the old port: {}",
         file_text(&lib)
     );
+    assert_eq!(
+        session.connection_settings().max_peers_global,
+        200,
+        "the refusal changed nothing in the engine: {:?}",
+        session.connection_settings()
+    );
+
+    // A proxy save after the refusal: the base the save derives over must not claim the held port,
+    // or the removal of the proxy below would fail to bind it.
+    let proxy = ProxyChange {
+        kind: ProxyType::Socks5,
+        host: "127.0.0.1".to_string(),
+        port: closed_port(),
+        username: None,
+        password: PasswordChange::Keep,
+    };
+    assert!(
+        client.send(Command::Settings(SettingsCommand::Save(SettingsChange::Proxy(
+            proxy
+        )))),
+        "the queue takes the save"
+    );
+    let answer = notice(&mut client).await;
+    assert_eq!(info_text(answer), "Saved.");
+
+    let none = ProxyChange {
+        kind: ProxyType::None,
+        host: String::new(),
+        port: 0,
+        username: None,
+        password: PasswordChange::Keep,
+    };
+    assert!(
+        client.send(Command::Settings(SettingsCommand::Save(SettingsChange::Proxy(
+            none
+        )))),
+        "the queue takes the save"
+    );
+    let answer = notice(&mut client).await;
+    assert_eq!(
+        info_text(answer.clone()),
+        "Saved.",
+        "a proxy removed after the refusal goes back to the port the run had: {answer:?}"
+    );
+    assert_eq!(
+        session.local_addrs().first().map(|addr| addr.port()),
+        Some(old_port),
+        "the engine is back on the port it had before the refusal: {:?}",
+        session.local_addrs()
+    );
 
     drop(squatter);
     shutdown(client, task).await;
@@ -205,7 +255,14 @@ async fn encryption_and_limits_reach_the_engine() {
 async fn saving_limits_does_not_change_pex() {
     let lib = Library::new("connection_pex");
     let (mut client, task, session) = start(&lib, lib.config.clone()).await;
-    let pex_before = session.connection_settings().pex_enabled;
+    // The PEX switch is off first, the way Task 8 leaves it: a literal `true` in the save would
+    // turn it on and fail this assertion.
+    let mut before = session.connection_settings();
+    before.pex_enabled = false;
+    session
+        .set_connection_settings(before)
+        .await
+        .expect("the PEX switch is set");
     let port_before = session.local_addrs().first().map(|addr| addr.port());
 
     let answer = save_connection(
@@ -222,9 +279,9 @@ async fn saving_limits_does_not_change_pex() {
     assert_eq!(info_text(answer), "Saved.");
 
     let running = session.connection_settings();
-    assert_eq!(
-        running.pex_enabled, pex_before,
-        "the PEX switch is not this save's to move"
+    assert!(
+        !running.pex_enabled,
+        "the PEX switch is not this save's to move: {running:?}"
     );
     assert_eq!(
         session.local_addrs().first().map(|addr| addr.port()),
