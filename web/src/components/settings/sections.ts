@@ -13,6 +13,7 @@ export type SectionId =
   | 'downloads'
   | 'speed'
   | 'proxy'
+  | 'seeding'
   | 'devices'
   | 'shortcuts'
   | 'window'
@@ -32,6 +33,7 @@ const ALL: SectionDef[] = [
   { id: 'downloads', title: 'Downloads', group: 'Torrents' },
   { id: 'speed', title: 'Speed', group: 'Torrents' },
   { id: 'proxy', title: 'Proxy', group: 'Torrents' },
+  { id: 'seeding', title: 'Seeding', group: 'Torrents' },
   { id: 'devices', title: 'Devices', group: 'Access' },
   { id: 'shortcuts', title: 'Keyboard shortcuts', group: 'Access' },
   { id: 'window', title: 'Window', group: 'This app' },
@@ -44,6 +46,7 @@ export const BUILT_SECTIONS: ReadonlySet<SectionId> = new Set<SectionId>([
   'downloads',
   'speed',
   'proxy',
+  'seeding',
   'devices',
   'shortcuts',
   'window',

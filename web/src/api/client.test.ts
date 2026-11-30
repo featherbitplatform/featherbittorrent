@@ -633,6 +633,20 @@ it('save_alt_speed_puts_the_whole_section', async () => {
   expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
 })
 
+it('save_seeding_puts_the_whole_section', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  const seeding = {
+    ratio: 1.5,
+    minutes: 60,
+    action: 'remove',
+    extra: 'not sent',
+  } as unknown as { ratio: number; minutes: number; action: 'pause' | 'remove' }
+  await client.saveSeeding(seeding)
+  expect([seen[0].method, seen[0].url]).toEqual(['PUT', '/api/v1/settings/seeding'])
+  expect(JSON.parse(String(seen[0].body))).toEqual({ ratio: 1.5, minutes: 60, action: 'remove' })
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+})
+
 it('set_alt_speed_active_sends_the_switch_only', async () => {
   const { seen, client } = clientFor(200, SETTINGS_ANSWER)
   await client.setAltSpeedActive(true)

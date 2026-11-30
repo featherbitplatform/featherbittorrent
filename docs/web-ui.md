@@ -243,7 +243,7 @@ creates parent folders, and a name that already exists is refused. The server al
 The `Settings` button in the header opens the Settings page; `Back to torrents` stays at the top of it and
 returns to the list, and so does the browser's back button or a phone's back gesture.
 
-The page shows one section at a time. A list of sections is on the left, in groups: `Torrents` (Downloads, Speed, Proxy),
+The page shows one section at a time. A list of sections is on the left, in groups: `Torrents` (Downloads, Speed, Proxy, Seeding),
 `Access` (Devices, Keyboard shortcuts) and, in the desktop app only, `This app` (Window, Serve the web UI,
 Instances). Pick a section with a click, `Enter` or `Space` and its heading is focused; the arrow keys (`Home` and
 `End` go to the first and last) move through the list and open each section as they go, but keep the focus
@@ -319,6 +319,21 @@ reason) and in a button in the header of the torrent list that opens this sectio
 UDP trackers are off` is shown when the proxy answers TCP only. When the server refuses a change, its reason is shown under the
 form and what you typed is kept. A server older than the proxy setting says `This server is too old to change its settings
 here. Update it to change them.`
+
+### Seeding
+
+`Stop seeding at ratio` is the share ratio at which a torrent stops seeding: a plain number from 0 to 9999, or an empty
+field for no limit. `Stop seeding after minutes` is the seeding time in minutes at which a torrent stops seeding: a
+whole number from 1 to 525600, or an empty field for no limit. `0` is not no limit for either one. `When a limit is
+reached` says what happens: `Pause the torrent`, the engine pauses the torrent and nothing else is done, or `Remove the
+torrent, keep its files`, the torrent is removed and its files are kept. The line under the fields says
+`Limits apply to queued torrents, not to ones you started by force.`: Limits apply to torrents the queue manages. A torrent you start by force, or resume by hand after a limit paused it, seeds on past the limit. `Save` applies the limits to the running engine and writes them to the server's `config.yaml`, so the next run
+starts under the same limits.
+
+A field that is not a plain number is refused in the form, with nothing sent and the typed text kept: `The ratio must be
+a number from 0 to 9999.` and `The seeding time must be from 1 to 525600 minutes.` A refusal the server gives is shown
+under the form with the server's own words and what you typed is kept. A server older than the seeding setting says
+`This server is too old to change its settings here. Update it to change them.`
 
 ### Devices
 
