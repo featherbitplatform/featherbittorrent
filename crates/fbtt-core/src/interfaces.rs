@@ -255,14 +255,18 @@ impl Binding {
 /// The interface in `list` that `name` names. Names are compared as a surface shows them
 /// ([`fbt::display_safe`] on both sides), because a name is chosen from a display-safe list and saved as
 /// shown: a name with a control character in it is still found. A name the system spells exactly as
-/// given wins over one that only matches once cleaned.
+/// given wins over one that only matches once cleaned, and a cleaned form that two interfaces share
+/// names neither: binding to the wrong one of two lookalikes would send traffic where it must not go.
 pub fn find<'a>(list: &'a [Interface], name: &str) -> Option<&'a Interface> {
     list.iter()
         .find(|interface| interface.name == name)
         .or_else(|| {
             let wanted = shown(name);
-            list.iter()
-                .find(|interface| shown(&interface.name) == wanted)
+            let mut matches = list
+                .iter()
+                .filter(|interface| shown(&interface.name) == wanted);
+            let only = matches.next();
+            if matches.next().is_some() { None } else { only }
         })
 }
 
@@ -611,6 +615,28 @@ mod tests {
         assert_eq!(
             Binding::resolve(Some(&shown), &list).bind(),
             Some(vec![ip("10.0.0.2")])
+        );
+    }
+
+    /// Two interfaces whose names clean to the same form: the cleaned form names neither, so nothing is
+    /// bound to a lookalike, while each exact name is still found.
+    #[test]
+    fn a_cleaned_name_two_interfaces_share_names_neither() {
+        let list = vec![
+            Interface {
+                name: "vpn\u{7}".to_string(),
+                addresses: vec![ip("10.0.0.2")],
+            },
+            Interface {
+                name: "vpn\u{8}".to_string(),
+                addresses: vec![ip("192.168.1.5")],
+            },
+        ];
+        assert!(find(&list, "vpn").is_none());
+        assert_eq!(Binding::resolve(Some("vpn"), &list).bind(), Some(vec![]));
+        assert_eq!(
+            find(&list, "vpn\u{8}").map(|i| i.addresses.clone()),
+            Some(vec![ip("192.168.1.5")])
         );
     }
 

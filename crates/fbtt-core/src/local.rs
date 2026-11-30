@@ -1419,6 +1419,9 @@ impl Backend {
         let went_away = self.binding.up() && !next.up();
         self.binding = next;
         if wanted == current {
+            // The engine is where it should be (a save or its own retry got it there): a later
+            // failure with the same words is news again.
+            self.rebind_problem = None;
             return;
         }
         match session.set_network_settings(wanted).await {

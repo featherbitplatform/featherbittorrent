@@ -384,6 +384,9 @@ impl Shared {
         let went_away = was.up() && !next.up();
         self.set_binding(next);
         if wanted == current {
+            // The engine is where it should be (a save or its own retry got it there): a later
+            // failure with the same words is news again.
+            locked(&self.rebind_problem).take();
             return;
         }
         match self.session.set_network_settings(wanted).await {
