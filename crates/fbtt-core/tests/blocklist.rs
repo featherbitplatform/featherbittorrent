@@ -191,7 +191,10 @@ fn save_source(client: &Client, blocklist: Option<String>) {
 }
 
 /// Asks for the settings and waits for a blocklist state `ready` accepts.
-async fn state_until(client: &mut Client, ready: impl Fn(&BlocklistState) -> bool) -> BlocklistState {
+async fn state_until(
+    client: &mut Client,
+    ready: impl Fn(&BlocklistState) -> bool,
+) -> BlocklistState {
     assert!(client.send(Command::Settings(SettingsCommand::Load)));
     let snapshot = wait_for(client, |snapshot| match &snapshot.settings {
         SettingsState::Loaded(view) => ready(&view.privacy.blocklist_state),
@@ -312,7 +315,10 @@ async fn blocklist_gzip_bomb_is_refused_and_the_old_list_stays() {
     assert_eq!(state.updated_unix, before.updated_unix);
     let filter = session.ip_filter();
     assert!(filter.is_blocked(ip("10.1.1.1")), "the old list stays");
-    assert!(!filter.is_blocked(ip("10.9.9.9")), "nothing of the bomb went in");
+    assert!(
+        !filter.is_blocked(ip("10.9.9.9")),
+        "nothing of the bomb went in"
+    );
     shutdown(client, task).await;
 }
 
@@ -332,9 +338,15 @@ async fn blocklist_with_no_valid_line_keeps_the_old_list() {
 
     save_source(&client, Some(path_text(&junk)));
     let (state, line) = failed(&mut client).await;
-    assert_eq!(line, "Can't load the blocklist: it has no address range in it");
+    assert_eq!(
+        line,
+        "Can't load the blocklist: it has no address range in it"
+    );
     assert_eq!(state.ranges, 1, "{state:?}");
-    assert!(session.ip_filter().is_blocked(ip("10.1.1.2")), "the old list stays");
+    assert!(
+        session.ip_filter().is_blocked(ip("10.1.1.2")),
+        "the old list stays"
+    );
     shutdown(client, task).await;
 }
 
@@ -366,7 +378,10 @@ async fn blocklist_from_a_url_is_fetched() {
     .await;
     loaded(&mut client, 2).await;
     assert!(session.ip_filter().is_blocked(ip("10.3.4.5")));
-    assert_eq!(server.requests(), vec!["GET /list.p2p HTTP/1.1".to_string()]);
+    assert_eq!(
+        server.requests(),
+        vec!["GET /list.p2p HTTP/1.1".to_string()]
+    );
 
     // Update now loads it again, from the same address.
     assert!(client.send(Command::UpdateBlocklist));
@@ -386,14 +401,13 @@ async fn blocklist_from_a_url_is_fetched() {
 async fn blocklist_url_to_a_loopback_address_is_refused() {
     let lib = Library::new("blocklist_loopback");
     let server = WebServer::start(Answer::Body(Arc::new(b"10.0.0.1\n".to_vec())));
-    let (mut client, task, session) = start(
-        &lib,
-        Some(server.url("/list")),
-        EngineOptions::new(false),
-    )
-    .await;
+    let (mut client, task, session) =
+        start(&lib, Some(server.url("/list")), EngineOptions::new(false)).await;
     let (state, line) = failed(&mut client).await;
-    assert_eq!(line, "Can't load the blocklist: the address is not a public one");
+    assert_eq!(
+        line,
+        "Can't load the blocklist: the address is not a public one"
+    );
     assert_eq!(state.ranges, 0);
     assert!(session.ip_filter().is_empty());
     // The same address spelled as IPv4-mapped IPv6, and in decimal: still loopback.
@@ -452,7 +466,10 @@ async fn blocklist_redirect_to_a_loopback_address_is_refused() {
     )
     .await;
     let (_, line) = failed(&mut client).await;
-    assert_eq!(line, "Can't load the blocklist: the address is not a public one");
+    assert_eq!(
+        line,
+        "Can't load the blocklist: the address is not a public one"
+    );
     assert_eq!(first.requests().len(), 1);
     assert_eq!(target.accepted(), 0, "the redirect was never followed");
     assert!(session.ip_filter().is_empty());
@@ -465,10 +482,18 @@ async fn blocklist_redirects_stop_after_five() {
     let selfish = SelfRedirect::start();
     let fetched = Fetcher::new(Network::default())
         .allowing(selfish.addr)
-        .fetch(&format!("http://{}/again", selfish.addr).parse().expect("a url"))
+        .fetch(
+            &format!("http://{}/again", selfish.addr)
+                .parse()
+                .expect("a url"),
+        )
         .await;
     assert_eq!(fetched, Err("it redirected more than 5 times".to_string()));
-    assert_eq!(selfish.requests(), 6, "the first request and five redirects");
+    assert_eq!(
+        selfish.requests(),
+        6,
+        "the first request and five redirects"
+    );
 }
 
 /// A server that redirects every request to itself.
@@ -624,7 +649,10 @@ async fn blocklist_fetch_offline_stays_on_loopback() {
         .await;
     assert_eq!(named, Err("this run is offline".to_string()));
     assert_eq!(server.accepted(), 0);
-    let allowed = Fetcher::new(offline).allowing(server.addr).fetch(&url).await;
+    let allowed = Fetcher::new(offline)
+        .allowing(server.addr)
+        .fetch(&url)
+        .await;
     assert_eq!(allowed, Ok(b"10.0.0.1\n".to_vec()));
 }
 

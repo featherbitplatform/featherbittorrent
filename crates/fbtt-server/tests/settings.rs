@@ -4647,7 +4647,12 @@ async fn update_now_reloads() {
     let state = blocklist_state_until(&served, &client, &token, |state| state["ranges"] == 1).await;
     assert!(state["problem"].is_null(), "{state}");
     assert!(state["updated_unix"].is_u64(), "{state}");
-    assert!(served.server.ip_filter().is_blocked("10.5.0.2".parse().expect("an address")));
+    assert!(
+        served
+            .server
+            .ip_filter()
+            .is_blocked("10.5.0.2".parse().expect("an address"))
+    );
 
     fs::write(&list, "one:10.5.0.1-10.5.0.2\n10.6.0.0/16\n# note\n").expect("write the list");
     let response = post_bearer(
@@ -4660,7 +4665,12 @@ async fn update_now_reloads() {
     assert_eq!(response.status(), StatusCode::OK);
     let view = body(response).await;
     assert_eq!(view["privacy"]["blocklist_state"]["ranges"], 2, "{view}");
-    assert!(served.server.ip_filter().is_blocked("10.6.7.8".parse().expect("an address")));
+    assert!(
+        served
+            .server
+            .ip_filter()
+            .is_blocked("10.6.7.8".parse().expect("an address"))
+    );
     served.stop().await;
 }
 
@@ -4693,7 +4703,10 @@ async fn a_file_outside_the_roots_is_refused() {
         let (status, code, message) = error_of(response).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{}", path.display());
         assert_eq!(code, "outside_roots");
-        assert_eq!(message, "Choose a file inside the server's allowed folders.");
+        assert_eq!(
+            message,
+            "Choose a file inside the server's allowed folders."
+        );
     }
     assert!(!served.file().exists(), "nothing was written");
     assert!(served.server.ip_filter().is_empty());
@@ -4728,5 +4741,35 @@ async fn a_source_that_is_neither_path_nor_address_is_refused() {
         assert!(!message.contains("secret"));
     }
     assert!(!served.file().exists(), "nothing was written");
+    served.stop().await;
+}
+
+/// A blocklist file outside the allowed folders that the config file names by hand (no save checked it)
+/// is still not read: the load checks the roots again, links followed, and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_edited_file_outside_the_roots_is_not_loaded() {
+    let outside = ScratchDir::new("settings-blocklist-hand-outside");
+    let list = outside.path().join("block.p2p");
+    fs::write(&list, "10.5.0.1\n").expect("write the list");
+    let source = list.to_string_lossy().into_owned();
+    let served = Served::start("settings-blocklist-hand", move |scratch| Config {
+        privacy: PrivacyConfig {
+            blocklist: Some(source),
+            ..PrivacyConfig::default()
+        },
+        ..with_alice(scratch)
+    })
+    .await;
+    let client = http();
+    let token = bearer(&served).await;
+    let state = blocklist_state_until(&served, &client, &token, |state| {
+        !state["problem"].is_null()
+    })
+    .await;
+    assert_eq!(
+        state["problem"],
+        "Can't load the blocklist: Choose a file inside the server's allowed folders."
+    );
+    assert!(served.server.ip_filter().is_empty());
     served.stop().await;
 }

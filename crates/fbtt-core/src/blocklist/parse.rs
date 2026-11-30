@@ -37,8 +37,145 @@ pub fn parse(bytes: &[u8]) -> Parsed {
 /// [`parse`] with the cap given, and whether the list had more entries than the cap (the reading stopped
 /// at the first entry past it, so `ranges` is never above `cap`).
 pub(crate) fn parse_capped(bytes: &[u8], cap: usize) -> (Parsed, bool) {
-    let _ = (bytes, cap);
-    (Parsed::default(), false)
+    let mut parsed = Parsed::default();
+    // A BOM is not part of the first line's entry.
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    for raw in bytes.split(|byte| *byte == b'\n') {
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if raw.len() > MAX_LINE_BYTES {
+            parsed.skipped += 1;
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(raw) else {
+            parsed.skipped += 1;
+            continue;
+        };
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        let Some(range) = entry(line) else {
+            parsed.skipped += 1;
+            continue;
+        };
+        // One entry adds at most two disjoint ranges to the filter (itself and the far end of a range it
+        // splits), so the engine's own cap is checked the same way the engine checks it: the filter never
+        // silently drops an entry this count says went in.
+        if parsed.ranges >= cap || parsed.filter.len().saturating_add(2) > fbt::MAX_IP_FILTER_RANGES
+        {
+            return (parsed, true);
+        }
+        parsed.filter.block(range);
+        parsed.ranges += 1;
+    }
+    (parsed, false)
+}
+
+/// The range one line blocks, or `None` when it is not an entry this reads.
+fn entry(line: &str) -> Option<RangeInclusive<IpAddr>> {
+    if line.contains(',') {
+        return dat(line);
+    }
+    if let Some(range) = range(line) {
+        return Some(range);
+    }
+    p2p(line)
+}
+
+/// `range , level , name`: blocked only for a level of 127 or less.
+fn dat(line: &str) -> Option<RangeInclusive<IpAddr>> {
+    let mut fields = line.split(',');
+    let range = range(fields.next()?)?;
+    let level: u32 = fields.next()?.trim().parse().ok()?;
+    (level <= 127).then_some(range)
+}
+
+/// `name:range`. For IPv4 the range follows the last colon, so a name may carry colons (and may be
+/// empty). An IPv6 range has colons of its own, so the first colon that leaves a range (`a-b`) behind
+/// it ends the name, which then must not be empty: without the dash, any tail of an address would do.
+fn p2p(line: &str) -> Option<RangeInclusive<IpAddr>> {
+    if let Some((_, tail)) = line.rsplit_once(':')
+        && let Some(found) = range(tail)
+        && found.start().is_ipv4()
+    {
+        return Some(found);
+    }
+    line.match_indices(':')
+        .filter(|(at, _)| !line[..*at].trim().is_empty())
+        .map(|(at, _)| &line[at + 1..])
+        .filter(|tail| tail.contains('-'))
+        .find_map(|tail| range(tail).filter(|found| found.start().is_ipv6()))
+}
+
+/// `a - b`, `a/bits` or a single address, both ends of one family and the start not above the end.
+/// IPv4-mapped IPv6 addresses are their IPv4 address.
+fn range(text: &str) -> Option<RangeInclusive<IpAddr>> {
+    let text = text.trim();
+    let (start, end) = if let Some((start, end)) = text.split_once('-') {
+        (address(start)?, address(end)?)
+    } else if let Some((base, bits)) = text.split_once('/') {
+        cidr(address(base)?, bits.trim().parse().ok()?)?
+    } else {
+        let only = address(text)?;
+        (only, only)
+    };
+    let in_order = match (start, end) {
+        (IpAddr::V4(start), IpAddr::V4(end)) => start <= end,
+        (IpAddr::V6(start), IpAddr::V6(end)) => start <= end,
+        _ => false,
+    };
+    in_order.then_some(start..=end)
+}
+
+/// The first and last address of `base/bits`.
+fn cidr(base: IpAddr, bits: u8) -> Option<(IpAddr, IpAddr)> {
+    match base {
+        IpAddr::V4(base) => {
+            let host = 32u32.checked_sub(u32::from(bits))?;
+            let mask = u32::MAX.checked_shl(host).unwrap_or(0);
+            let start = u32::from(base) & mask;
+            Some((
+                IpAddr::V4(Ipv4Addr::from(start)),
+                IpAddr::V4(Ipv4Addr::from(start | !mask)),
+            ))
+        }
+        IpAddr::V6(base) => {
+            let host = 128u32.checked_sub(u32::from(bits))?;
+            let mask = u128::MAX.checked_shl(host).unwrap_or(0);
+            let start = u128::from(base) & mask;
+            let (start, end) = (
+                IpAddr::V6(Ipv6Addr::from(start)).to_canonical(),
+                IpAddr::V6(Ipv6Addr::from(start | !mask)).to_canonical(),
+            );
+            // A block that straddles the IPv4-mapped space is neither family: not an entry.
+            (start.is_ipv4() == end.is_ipv4()).then_some((start, end))
+        }
+    }
+}
+
+/// One address: IPv6 as the standard library reads it, IPv4 as four parts of one to three digits each,
+/// leading zeros allowed (DAT files write `001.002.003.004`).
+fn address(text: &str) -> Option<IpAddr> {
+    let text = text.trim();
+    if text.contains(':') {
+        return text
+            .parse::<Ipv6Addr>()
+            .ok()
+            .map(|v6| IpAddr::V6(v6).to_canonical());
+    }
+    let mut octets = [0u8; 4];
+    let mut parts = text.split('.');
+    for octet in &mut octets {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 3 || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        *octet = part.parse().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(IpAddr::V4(Ipv4Addr::from(octets)))
 }
 
 #[cfg(test)]
@@ -86,8 +223,14 @@ mod tests {
         assert_eq!(parsed.skipped, 3, "{parsed:?}");
         assert!(blocks(&parsed, "1.2.3.4"));
         assert!(blocks(&parsed, "9.9.9.9"));
-        assert!(!blocks(&parsed, "8.8.8.8"), "a level above 127 is not blocked");
-        assert!(!blocks(&parsed, "7.7.7.7"), "a level above 127 is not blocked");
+        assert!(
+            !blocks(&parsed, "8.8.8.8"),
+            "a level above 127 is not blocked"
+        );
+        assert!(
+            !blocks(&parsed, "7.7.7.7"),
+            "a level above 127 is not blocked"
+        );
         assert!(!blocks(&parsed, "6.6.6.6"));
     }
 
@@ -121,7 +264,10 @@ mod tests {
         assert!(blocks(&parsed, "2001:db9::80"));
         assert!(!blocks(&parsed, "2001:db9::100"));
         assert!(blocks(&parsed, "2001:dba::2"));
-        assert!(blocks(&parsed, "5.5.5.5"), "an IPv4-mapped entry blocks the IPv4 address");
+        assert!(
+            blocks(&parsed, "5.5.5.5"),
+            "an IPv4-mapped entry blocks the IPv4 address"
+        );
         assert!(blocks(&parsed, "2001:dbb::1"));
         assert!(!blocks(&parsed, "1.2.3.4"));
     }
@@ -143,7 +289,10 @@ mod tests {
         assert_eq!(parsed.ranges, 1, "{parsed:?}");
         assert_eq!(parsed.skipped, 14, "{parsed:?}");
         assert!(blocks(&parsed, "4.3.2.1"));
-        assert!(!blocks(&parsed, "1.2.3.100"), "a reversed range blocks nothing");
+        assert!(
+            !blocks(&parsed, "1.2.3.100"),
+            "a reversed range blocks nothing"
+        );
         // Random bytes of every kind, in lines of every length: never a panic.
         let mut state: u32 = 0x1234_5678;
         let mut noise = Vec::with_capacity(1 << 16);
@@ -159,8 +308,10 @@ mod tests {
 
     #[test]
     fn stops_at_the_range_cap() {
-        let (parsed, over) =
-            parse_capped(b"1.1.1.1\n2.2.2.2\n3.3.3.3\n# a comment\n4.4.4.4\n5.5.5.5\n", 3);
+        let (parsed, over) = parse_capped(
+            b"1.1.1.1\n2.2.2.2\n3.3.3.3\n# a comment\n4.4.4.4\n5.5.5.5\n",
+            3,
+        );
         assert!(over, "{parsed:?}");
         assert_eq!(parsed.ranges, 3, "{parsed:?}");
         assert!(blocks(&parsed, "3.3.3.3"));
@@ -180,7 +331,4 @@ mod tests {
         assert_eq!((parsed.ranges, parsed.skipped), (1, 1), "{parsed:?}");
         assert!(blocks(&parsed, "1.2.3.4"));
     }
-
-    #[allow(dead_code)]
-    fn unused(_: Ipv4Addr, _: Ipv6Addr, _: RangeInclusive<IpAddr>) {}
 }

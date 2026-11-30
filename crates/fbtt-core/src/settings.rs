@@ -150,8 +150,8 @@ pub struct ForcedOff {
     pub lsd: bool,
 }
 
-/// How the blocklist did when it was last loaded. Filled in by the blocklist itself (round 3, Task 9);
-/// until then always the default: nothing loaded and nothing wrong.
+/// How the blocklist did when it was last loaded ([`crate::blocklist`]): the default is nothing loaded
+/// and nothing wrong. A failed load keeps the counts of the list still in force and sets `problem`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BlocklistState {
@@ -265,13 +265,26 @@ pub fn privacy_base(base: &fbt::Settings, privacy: &PrivacyConfig) -> fbt::Setti
 
 /// Whether a submitted privacy section may be written, or which one line to answer it with: an
 /// interface that is not in `list` (the machine's interfaces now) is refused. `None` (any interface) is
-/// always allowed. The blocklist's source is not checked here (round 3, Task 9).
+/// always allowed. The blocklist's source must be an absolute file path or an `http` or `https` address
+/// ([`validate_blocklist_source`]); whether a file is inside a server's allowed folders is the server's
+/// own check.
 pub fn validate_privacy(change: &PrivacyConfig, list: &[Interface]) -> Result<(), SettingsProblem> {
     match &change.interface {
         Some(name) if !crate::interfaces::exists(list, name) => {
-            Err(SettingsProblem::NoSuchInterface)
+            return Err(SettingsProblem::NoSuchInterface);
         }
-        _ => Ok(()),
+        _ => {}
+    }
+    validate_blocklist_source(change.blocklist.as_deref())
+}
+
+/// Whether a blocklist source has a shape a load can use: none, an absolute file path, or an `http` or
+/// `https` address with no user name or password in it ([`crate::blocklist::Source::parse`]). A remote
+/// client checks this before it sends a privacy section; the server checks it again, with its roots.
+pub fn validate_blocklist_source(source: Option<&str>) -> Result<(), SettingsProblem> {
+    match source {
+        None => Ok(()),
+        Some(text) => crate::blocklist::Source::parse(text).map(|_| ()),
     }
 }
 

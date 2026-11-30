@@ -379,6 +379,23 @@ where
     let (lists_tx, interface_lists) = watch::channel(list);
     let watcher = spawn_watcher(Arc::clone(&interfaces), options.watch_every(), lists_tx);
 
+    // The blocklist loader, beside the watcher and stopped the same way. The first load starts now that
+    // the engine is up; a list that fails to load does not stop the start, it sets the state's problem.
+    // A run on this machine serves nobody, so a file source is confined to nothing.
+    let (blocklist, blocklist_task) =
+        crate::blocklist::Blocklist::spawn(session.clone(), None, options.blocklist_exempt());
+    if config.privacy.blocklist.is_some() {
+        blocklist.request(
+            config.privacy.blocklist.clone(),
+            crate::blocklist::Network {
+                proxy: config.proxy.clone(),
+                binding: binding.clone(),
+                offline: options.offline,
+            },
+        );
+    }
+    let blocklist_progress = blocklist.subscribe();
+
     let backend = Backend {
         engine,
         base_settings,
@@ -388,6 +405,9 @@ where
         rebind_problem: None,
         interface_lists,
         watcher,
+        blocklist,
+        blocklist_task,
+        blocklist_progress,
         config,
         paths: paths.clone(),
         watching: None,
@@ -531,6 +551,13 @@ struct Backend {
     /// The interface watcher ([`crate::interfaces::spawn_watcher`]), aborted and awaited on the way
     /// out like the seeding task.
     watcher: JoinHandle<()>,
+    /// The blocklist loader's handle: where a load is asked for, and its state for the view.
+    blocklist: crate::blocklist::Blocklist,
+    /// The blocklist loader ([`crate::blocklist::Blocklist::spawn`]), aborted and awaited on the way out
+    /// like the watcher.
+    blocklist_task: JoinHandle<()>,
+    /// The loader's progress, so a finished load publishes a snapshot at once.
+    blocklist_progress: watch::Receiver<crate::blocklist::Progress>,
     /// What the run started with, its download folder already rooted in the library
     /// (see [`Config::resolve`]), kept current so a missing config file has something
     /// sensible to fall back to.
@@ -616,6 +643,8 @@ impl Backend {
                 AltSpeed(bool),
                 /// The watcher listed the interfaces again.
                 Interfaces,
+                /// The blocklist loader answered a load: only a new snapshot to publish.
+                Blocklist,
             }
             let wake = tokio::select! {
                 command = commands.recv() => match command {
@@ -632,6 +661,14 @@ impl Backend {
                 changed = self.interface_lists.changed(), if !self.watcher.is_finished() => {
                     match changed {
                         Ok(()) => Wake::Interfaces,
+                        Err(_) => Wake::Tick,
+                    }
+                }
+                // A load finished. Once the loader is gone its sender is too, and the branch is switched
+                // off rather than spun on.
+                changed = self.blocklist_progress.changed(), if !self.blocklist_task.is_finished() => {
+                    match changed {
+                        Ok(()) => Wake::Blocklist,
                         Err(_) => Wake::Tick,
                     }
                 }
@@ -667,6 +704,9 @@ impl Backend {
                     // The watcher goes the same way: nothing rebinds a session being saved and closed.
                     self.watcher.abort();
                     let _ = (&mut self.watcher).await;
+                    // The blocklist loader too: no filter lands on a session being saved and closed.
+                    self.blocklist_task.abort();
+                    let _ = (&mut self.blocklist_task).await;
                     if let Some(endpoint) = self.stream.take() {
                         endpoint.shutdown().await;
                     }
@@ -675,7 +715,7 @@ impl Backend {
                 Wake::Command(command) => self.handle(command).await,
                 Wake::AltSpeed(active) => self.set_alt_speed(active).await,
                 Wake::Interfaces => self.rebind().await,
-                Wake::Tick => {}
+                Wake::Blocklist | Wake::Tick => {}
                 Wake::Save => {
                     if let Some(problem) = self.engine.save_periodic().await {
                         self.notify(problem);
@@ -762,7 +802,11 @@ impl Backend {
                 self.set_alt_speed(active).await;
             }
             Command::Settings(command) => self.settings(command).await,
-            Command::UpdateBlocklist => {}
+            Command::UpdateBlocklist => {
+                // The view carries the result, so the next snapshots carry the view.
+                self.settings_loaded = true;
+                self.load_blocklist();
+            }
             // The next publish brings this pane, so the answer is already on its way.
             Command::Watch(target) => self.watching = target,
             // The listing is the answer, and it goes where a picker reads it: see [`Self::list_dirs`].
@@ -1299,6 +1343,9 @@ impl Backend {
             return false;
         }
         let running = self.config.privacy.clone();
+        // A source that changed is loaded once the save stands (never while it is answered: the load runs
+        // on the loader's own task).
+        let reload = running.blocklist != change.blocklist;
         let saved = {
             let change = change.clone();
             self.save_config_with(move |config| {
@@ -1343,6 +1390,9 @@ impl Backend {
                 {
                     tracing::warn!(error = %e, "the PEX switch could not be applied");
                 }
+                if reload {
+                    self.load_blocklist();
+                }
                 self.notify(Notice::Error(saved_not_applied(&reason)));
                 return false;
             }
@@ -1364,6 +1414,9 @@ impl Backend {
                 // line says what the engine did not take.
                 self.base_settings = next;
                 self.binding = binding;
+                if reload {
+                    self.load_blocklist();
+                }
                 self.notify(Notice::Error(saved_partly(&reason)));
                 return false;
             }
@@ -1384,6 +1437,9 @@ impl Backend {
                 self.notify(Notice::Error(waiting_for(name)));
             }
             self.binding = binding;
+            if reload {
+                self.load_blocklist();
+            }
             return true;
         };
         // The engine kept what it had: so do the file and this run's view.
@@ -1522,13 +1578,30 @@ impl Backend {
                     .as_ref()
                     .is_some_and(|proxy| proxy.is_set()),
             },
-            privacy: PrivacyView::read(
-                &self.config.privacy,
-                self.engine.session(),
-                &self.binding,
-                &self.interface_lists.borrow(),
-            ),
+            privacy: PrivacyView {
+                blocklist_state: self.blocklist.state(),
+                ..PrivacyView::read(
+                    &self.config.privacy,
+                    self.engine.session(),
+                    &self.binding,
+                    &self.interface_lists.borrow(),
+                )
+            },
         }
+    }
+
+    /// Asks the loader for the blocklist the running privacy section names (or for an empty filter when
+    /// it names none), reached the way the engine is: through its proxy and on its interface. The load
+    /// runs on the loader's task; its result reaches the view through [`Self::blocklist`]'s state.
+    fn load_blocklist(&self) {
+        self.blocklist.request(
+            self.config.privacy.blocklist.clone(),
+            crate::blocklist::Network {
+                proxy: self.config.proxy.clone(),
+                binding: self.binding.clone(),
+                offline: self.offline,
+            },
+        );
     }
 
     /// Writes the config file after `change` has been made to it, leaving everything else in it alone: it

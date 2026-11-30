@@ -48,7 +48,7 @@ impl Backend {
             Command::ListDirs(path) => self.dirs = Some(self.list_dirs(path).await),
             Command::Devices(command) => self.devices(command).await,
             Command::Settings(command) => self.settings(command).await,
-            Command::UpdateBlocklist => {}
+            Command::UpdateBlocklist => self.update_blocklist().await,
             // Playing a file: a stream address from the server's token route, checked
             // before it reaches a player, through the relay for a gateway target.
             Command::Stream { id, file } => self.stream(&id, file).await,
@@ -309,6 +309,15 @@ impl Backend {
             ));
             return;
         }
+        // The blocklist's source is checked for its shape here (an absolute path or an http or https
+        // address, no login in it); whether a file is inside the allowed folders is the server's question.
+        if let SettingsCommand::Save(SettingsChange::Privacy(change)) = &command
+            && let Err(problem) =
+                crate::settings::validate_blocklist_source(change.blocklist.as_deref())
+        {
+            self.notify(Notice::Error(problem.message().to_owned()));
+            return;
+        }
         let request = match command {
             SettingsCommand::Load => self.api.get("/api/v1/settings"),
             SettingsCommand::Save(SettingsChange::Speed(limits)) => {
@@ -411,6 +420,19 @@ impl Backend {
         view.alt_speed = dto.alt_speed.unwrap_or_default();
         self.default_dir = view.downloads.default_dir.clone();
         self.settings = SettingsState::Loaded(view);
+    }
+
+    /// Update now: `POST /api/v1/settings/blocklist/update`, whose answer is the whole view with the
+    /// load's result in `privacy.blocklist_state` (or the state before it, when the load outlasts the
+    /// route's wait; the next settings read carries it then). A `404` names only this route: a server
+    /// from before the blocklist says so, and the settings state stays as it is.
+    pub(crate) async fn update_blocklist(&mut self) {
+        let request = self.api.post("/api/v1/settings/blocklist/update");
+        match self.api.json::<map::SettingsDto>(request).await {
+            Ok(dto) => self.loaded_view(dto),
+            Err(ApiError::NotFound(_)) => self.notify(Notice::Error(TOO_OLD.to_owned())),
+            Err(problem) => self.notify(problem.notice()),
+        }
     }
 
     /// Turn the server's alternative pair on or off: `PUT /api/v1/settings/alt-speed/active`, a

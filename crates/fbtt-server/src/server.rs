@@ -190,6 +190,9 @@ pub struct Server {
     /// The task that applies the watcher's lists through [`routes::Shared::rebind`], under the config
     /// lock. Awaited after the watcher is aborted; it ends by itself once the watcher's sender is gone.
     rebinding: JoinHandle<()>,
+    /// The blocklist loader ([`fbtt_core::blocklist::Blocklist::spawn`]). Aborted and awaited in
+    /// [`shutdown`](Self::shutdown) beside the watcher, so no filter lands on a session being written out.
+    blocklist: JoinHandle<()>,
 }
 
 impl Server {
@@ -571,6 +574,15 @@ impl Server {
         // hands out an address to stream a file from included - read the same session fbt-api is handed
         // below, and every clone of a session is the same session. It comes after the engine for that
         // reason: a route cannot be given a library that does not exist yet.
+        // The blocklist loader, on the same session. A file source must be inside the folders this server
+        // serves, checked again at every load, links followed.
+        let roots_for_blocklist: Arc<[fs::Root]> = roots.clone().into();
+        let (blocklist, blocklist_task) = fbtt_core::blocklist::Blocklist::spawn(
+            engine.session().clone(),
+            Some(roots_for_blocklist),
+            options.blocklist_exempt(),
+        );
+        let start_blocklist = config.privacy.blocklist.clone();
         let shared = Arc::new(Shared::new(
             config,
             paths.clone(),
@@ -585,7 +597,13 @@ impl Server {
             seeding_tx,
             &options,
             binding,
+            blocklist,
         ));
+        // The first load, now that the engine is up. A list that fails to load does not stop the start: it
+        // is logged and the state's problem says so.
+        if start_blocklist.is_some() {
+            shared.request_blocklist(start_blocklist);
+        }
 
         // The interface watcher lists; the task below applies each list under the config lock, the way
         // a save applies, so the two never race. It ends by itself once the watcher (the only sender) is
@@ -691,6 +709,7 @@ impl Server {
             alt_edges,
             watcher,
             rebinding,
+            blocklist: blocklist_task,
         })
     }
 
@@ -842,6 +861,7 @@ impl Server {
             alt_edges,
             watcher,
             rebinding,
+            blocklist,
         } = self;
         shared.automation().shutdown();
         api.shutdown().await;
@@ -861,6 +881,8 @@ impl Server {
         watcher.abort();
         let _ = watcher.await;
         let _ = rebinding.await;
+        blocklist.abort();
+        let _ = blocklist.await;
         let _ = alt_edges.await;
         // The save task's cue to do the last one. A full queue means it has already been told, or the
         // task is gone; either way the send has nothing to wait for.
