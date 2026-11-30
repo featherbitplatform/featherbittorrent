@@ -407,6 +407,7 @@ impl Server {
         }
         fbtt_core::apply_to_settings(&mut settings, proxy.as_ref());
         drop(proxy);
+        settings.set_seed_limits(fbt::SeedLimits::default());
         let (mut engine, start_problems) = Engine::start(settings, paths, lock)
             .await
             .map_err(ServerError::Engine)?;
@@ -434,6 +435,10 @@ impl Server {
         let (seeding_tx, seeding_rx) = tokio::sync::watch::channel(config.seeding.clone());
         let seeding =
             fbtt_core::seeding::spawn(engine.session().clone(), seeding_rx, reports.clone());
+        // The limits are applied after the seeding task subscribes, so no torrent reaches a limit unseen.
+        if let Err(e) = engine.session().set_seed_limits(config.seeding.limits()) {
+            tracing::warn!("{}", e);
+        }
 
         let automation = Automation::spawn(
             engine.session().clone(),

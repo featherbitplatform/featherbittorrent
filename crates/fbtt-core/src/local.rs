@@ -225,6 +225,7 @@ where
     let base_settings = settings.clone();
     let mut settings = settings;
     apply_to_settings(&mut settings, config.proxy.as_ref());
+    settings.set_seed_limits(fbt::SeedLimits::default());
     let (mut engine, problems) = Engine::start(settings, paths, lock).await?;
 
     // The first snapshot is taken here rather than in the task, so a client never sees
@@ -298,6 +299,10 @@ where
     // stream of edits.
     let (seeding_tx, seeding_rx) = watch::channel(config.seeding.clone());
     let seeding = crate::seeding::spawn(session.clone(), seeding_rx, channels.notices.clone());
+    // The limits are applied after the seeding task subscribes, so no torrent reaches a limit unseen.
+    if let Err(e) = session.set_seed_limits(config.seeding.limits()) {
+        let _ = channels.notices.try_send(Notice::Error(map::clean(&e.to_string())));
+    }
 
     let backend = Backend {
         engine,
