@@ -1705,7 +1705,7 @@ async fn max_connections_out_of_range_is_refused() {
     assert_eq!(bytes(&served.file()), before, "a refusal wrote nothing");
     assert_eq!(
         served.server.connection_settings().max_peers_global,
-        200,
+        fbt::Settings::default().max_peers_global,
         "or applied anything",
     );
 
@@ -1744,7 +1744,7 @@ async fn per_torrent_above_the_maximum_is_refused() {
     assert_eq!(bytes(&served.file()), before, "a refusal wrote nothing");
     assert_eq!(
         served.server.connection_settings().max_peers_per_torrent,
-        50,
+        fbt::Settings::default().max_peers_per_torrent,
         "or applied anything",
     );
 
@@ -1785,7 +1785,7 @@ async fn port_zero_is_refused() {
     assert_eq!(bytes(&served.file()), before, "a refusal wrote nothing");
     assert_eq!(
         served.server.connection_settings().max_peers_global,
-        200,
+        fbt::Settings::default().max_peers_global,
         "or applied anything",
     );
 

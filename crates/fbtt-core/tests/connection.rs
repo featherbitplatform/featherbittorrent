@@ -148,13 +148,13 @@ async fn a_port_in_use_is_refused_and_rolled_back() {
         session.local_addrs()
     );
     assert!(
-        file_text(&lib).contains("listen_port: 6881"),
+        file_text(&lib).contains(&format!("listen_port: {}", lib.config.listen_port)),
         "the file keeps the old port: {}",
         file_text(&lib)
     );
     assert_eq!(
         session.connection_settings().max_peers_global,
-        200,
+        fbt::Settings::default().max_peers_global,
         "the refusal changed nothing in the engine: {:?}",
         session.connection_settings()
     );
@@ -295,9 +295,9 @@ async fn saving_limits_does_not_change_pex() {
         ConnectionChange {
             // The file's own port, unchanged: the run is on a loopback port the OS picked, and the
             // file's number is not what the engine listens on.
-            listen_port: 6881,
+            listen_port: lib.config.listen_port,
             encryption: fbtt_core::Encryption::Preferred,
-            ..change(6881)
+            ..change(lib.config.listen_port)
         },
     )
     .await;

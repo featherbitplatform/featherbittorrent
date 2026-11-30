@@ -1603,7 +1603,7 @@ mod tests {
     /// The refusal line for a port that will not bind: the port, and the reason the operating system
     /// gave, cleaned and cut to the bound every remote string gets.
     #[test]
-    fn port_not_free_cleans_and_cuts_the_reason() {
+    fn a_hostile_bind_reason_is_display_safe() {
         let reason = "127.0.0.1:6881: Address already in use (os error 48)";
         assert_eq!(
             port_not_free(6881, reason),
@@ -1625,6 +1625,11 @@ mod tests {
             line.chars().count()
                 < long.chars().count() + "Can't listen on port 6881: ".chars().count(),
             "the line is cut to the bound: {}",
+            line.chars().count()
+        );
+        assert!(
+            line.chars().count() <= "Can't listen on port 6881: ".len() + fbt::MAX_DISPLAY_CHARS,
+            "the reason is cut to the display bound: {}",
             line.chars().count()
         );
         assert!(
