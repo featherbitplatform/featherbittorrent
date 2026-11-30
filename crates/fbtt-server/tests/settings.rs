@@ -1421,8 +1421,7 @@ async fn a_ratio_out_of_range_is_refused() {
         "the plan's own line for a ratio out of range",
     );
 
-    // The one ratio a person can send that the type itself refuses: negative, and the
-    // deserializer refuses it before the app's rule runs.
+    // A negative ratio parses and is refused by the app's own rule, the way 10000 is.
     let response = put_bearer(
         &client,
         &served.url("/api/v1/settings/seeding"),
@@ -1430,13 +1429,17 @@ async fn a_ratio_out_of_range_is_refused() {
         seeding_body(json!(-1), json!(null), "pause"),
     )
     .await;
-    let (status, code, _) = error_of(response).await;
+    let (status, code, message) = error_of(response).await;
     assert_eq!(
         status,
         StatusCode::BAD_REQUEST,
-        "a negative ratio is refused: {code}",
+        "a negative ratio is refused: {message}",
     );
-    assert_eq!(code, "invalid_request");
+    assert_eq!(code, "invalid_setting");
+    assert_eq!(
+        message, "The ratio must be a number from 0 to 9999.",
+        "the plan's own line for a ratio out of range",
+    );
 
     // JSON has no NaN literal: a string where the number goes is a badly shaped body.
     let response = put_bearer(

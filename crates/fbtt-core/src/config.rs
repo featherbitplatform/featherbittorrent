@@ -440,16 +440,17 @@ pub enum SeedAction {
 /// that carries the whole section writes the action back, which is the whole point of the
 /// section.
 ///
-/// `ratio` is refused by the deserializer when it is not finite or is negative, so the type
-/// holds only a ratio a person may mean - and a config that carries one anyway (a hand edit, an
-/// in-memory change) is clamped by [`SeedingConfig::limits`] rather than reach the engine.
+/// `ratio` is refused by the deserializer only when it is not finite; a negative one is
+/// refused by `validate_seeding` (`BadRatio`) on a save and dropped by [`SeedingConfig::limits`]
+/// when it comes from a hand-edited file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SeedingConfig {
-    /// The share ratio the engine pauses a seeding torrent at, `None` for no limit. Refused
-    /// when it is not finite or is negative (see the deserializer below), so the type holds no
-    /// NaN and [`Eq`] is sound.
-    #[serde(deserialize_with = "finite_non_negative")]
+    /// The share ratio the engine pauses a seeding torrent at, `None` for no limit. The type
+    /// refuses only non-finite ratios; a negative one is refused by `validate_seeding`
+    /// (`BadRatio`) on a save and dropped by [`SeedingConfig::limits`] when it comes from a
+    /// hand-edited file.
+    #[serde(deserialize_with = "finite")]
     pub ratio: Option<f64>,
     /// The seeding time in minutes the engine pauses a seeding torrent at, `None` for no limit.
     pub minutes: Option<u64>,
@@ -457,17 +458,17 @@ pub struct SeedingConfig {
     pub action: SeedAction,
 }
 
-/// The deserializer for [`SeedingConfig::ratio`]: refuses a ratio that is not finite or is
-/// negative, so the type cannot hold one.
-fn finite_non_negative<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+/// The deserializer for [`SeedingConfig::ratio`]: refuses a ratio that is not finite, so the
+/// type cannot hold one.
+fn finite<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = Option::<f64>::deserialize(deserializer)?;
     match value {
-        Some(ratio) if ratio.is_finite() && ratio >= 0.0 => Ok(Some(ratio)),
+        Some(ratio) if ratio.is_finite() => Ok(Some(ratio)),
         Some(ratio) => Err(serde::de::Error::custom(format!(
-            "ratio must be a finite number of zero or more, got {ratio}"
+            "ratio must be a finite number, got {ratio}"
         ))),
         None => Ok(None),
     }
@@ -486,8 +487,8 @@ impl Default for SeedingConfig {
 }
 
 // `Eq` by hand, because `PartialEq` is derived over `Option<f64>`, which has none: the
-// deserializer refuses non-finite ratios, so no value read from a file or a body holds a
-// NaN, and the derived equality is the right one.
+// deserializer refuses only non-finite ratios, so no value read from a file or a body holds
+// a NaN, and the derived equality is the right one.
 impl Eq for SeedingConfig {}
 
 impl SeedingConfig {
@@ -3657,6 +3658,73 @@ mod tests {
             }
             other => panic!("expected the partial config, got {other:?}"),
         }
+    }
+
+    /// A negative ratio parses and loads: it is the app's rule that refuses it, on a save,
+    /// and `limits()` that drops it, when it comes from a hand-edited file.
+    #[test]
+    fn a_negative_ratio_in_the_file_loads_and_means_no_limit() {
+        let dir = ScratchDir::new("config_negative_ratio");
+        let paths = library(&dir);
+        fs::write(paths.config_file(), "seeding:\n  ratio: -1\n").expect("write the file");
+        match Config::load(&paths).expect("read the negative ratio back") {
+            ConfigLoad::Loaded(loaded) => {
+                assert_eq!(loaded.seeding.ratio, Some(-1.0));
+                assert_eq!(loaded.seeding.limits(), fbt::SeedLimits::new(None, None));
+            }
+            other => panic!("a negative ratio is not a parse error, got {other:?}"),
+        }
+    }
+
+    /// `limits()` is total over a hand-edited file: a ratio the engine would refuse (negative,
+    /// not finite) and a time of zero are dropped, and a huge minute count saturates instead of
+    /// wrapping.
+    #[test]
+    fn limits_drops_what_the_engine_would_refuse() {
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            let section = SeedingConfig {
+                ratio: Some(bad),
+                ..SeedingConfig::default()
+            };
+            assert_eq!(
+                section.limits(),
+                fbt::SeedLimits::new(None, None),
+                "a ratio of {bad} is no limit",
+            );
+        }
+        let zero = SeedingConfig {
+            minutes: Some(0),
+            ..SeedingConfig::default()
+        };
+        assert_eq!(
+            zero.limits(),
+            fbt::SeedLimits::new(None, None),
+            "zero minutes is no limit",
+        );
+        let huge = SeedingConfig {
+            minutes: Some(u64::MAX),
+            ..SeedingConfig::default()
+        };
+        let limits = huge.limits();
+        assert!(limits.time.is_some(), "a huge minute count does not panic");
+    }
+
+    /// The limits a run starts under come from the section the file carries, so a config with
+    /// a ratio and a time hands the engine both.
+    #[test]
+    fn seeding_limits_reach_the_start_settings() {
+        let config = Config {
+            seeding: SeedingConfig {
+                ratio: Some(1.5),
+                minutes: Some(90),
+                ..SeedingConfig::default()
+            },
+            ..Config::default()
+        };
+        assert_eq!(
+            config.settings_before_proxy().seed_limits(),
+            fbt::SeedLimits::new(Some(1.5), Some(std::time::Duration::from_secs(5400))),
+        );
     }
 
     /// A time that is not `HH:MM` is a config problem with the plan's exact refusal, on every
