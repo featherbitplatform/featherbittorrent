@@ -1644,8 +1644,12 @@ fn seeding_form_asks_before_leaving_with_changes() {
     assert!(text.contains("Save changes") && text.contains("Discard changes"));
     assert!(model.handle_key(letter('d'), &snap).is_empty());
     assert!(model.settings.is_none());
-    // Reopened, the loaded text is back.
-    let model = open_seeding(&snap);
+    // Reopened on the same model, the loaded text is back.
+    model.handle_key(letter('S'), &snap);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Tab);
     let text = Screen::new(&model, &snap, 100, 30).text();
     assert!(!text.contains("You have unsaved"), "{text}");
     assert!(text.contains("Stop seeding at ratio"));
