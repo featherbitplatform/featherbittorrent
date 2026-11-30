@@ -434,11 +434,7 @@ pub enum SeedAction {
     Remove,
 }
 
-/// What a submitted seeding section writes into the stored one: the ratio and the minutes,
-/// never the action. The action is the one setting in the section that is not about the limits
-/// themselves, and a surface that shows it shows it as a fact about the moment it read; a save
-/// that carries the whole section writes the action back, which is the whole point of the
-/// section.
+/// The seeding limits and the action taken when one is reached; a save writes the whole section.
 ///
 /// `ratio` is refused by the deserializer only when it is not finite; a negative one is
 /// refused by `validate_seeding` (`BadRatio`) on a save and dropped by [`SeedingConfig::limits`]

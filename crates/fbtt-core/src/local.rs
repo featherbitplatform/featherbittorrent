@@ -301,7 +301,9 @@ where
     let seeding = crate::seeding::spawn(session.clone(), seeding_rx, channels.notices.clone());
     // The limits are applied after the seeding task subscribes, so no torrent reaches a limit unseen.
     if let Err(e) = session.set_seed_limits(config.seeding.limits()) {
-        let _ = channels.notices.try_send(Notice::Error(map::clean(&e.to_string())));
+        let _ = channels
+            .notices
+            .try_send(Notice::Error(map::clean(&e.to_string())));
     }
 
     let backend = Backend {
