@@ -327,9 +327,8 @@ field for no limit. `Stop seeding after minutes` is the seeding time in minutes 
 whole number from 1 to 525600, or an empty field for no limit. `0` is not no limit for either one. `When a limit is
 reached` says what happens: `Pause the torrent`, the engine pauses the torrent and nothing else is done, or `Remove the
 torrent, keep its files`, the torrent is removed and its files are kept. The line under the fields says
-`Limits apply to queued torrents, not to ones you started by force.`: a torrent you added yourself is not stopped by a
-limit. `Save` applies the limits to the running engine and writes them to the server's `config.yaml`, so the next run
-starts under the same limits. A torrent paused by a limit and resumed by hand seeds on past the limit.
+`Limits apply to queued torrents, not to ones you started by force.`: Limits apply to torrents the queue manages. A torrent you start by force, or resume by hand after a limit paused it, seeds on past the limit. `Save` applies the limits to the running engine and writes them to the server's `config.yaml`, so the next run
+starts under the same limits.
 
 A field that is not a plain number is refused in the form, with nothing sent and the typed text kept: `The ratio must be
 a number from 0 to 9999.` and `The seeding time must be from 1 to 525600 minutes.` A refusal the server gives is shown
