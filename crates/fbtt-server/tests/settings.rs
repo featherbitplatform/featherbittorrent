@@ -1858,6 +1858,76 @@ async fn a_port_in_use_is_refused() {
     served.stop().await;
 }
 
+/// A port written into the file by hand, then a save of another section, then a connection save of
+/// that same port: the save compares against the port the engine was given, not the file's number
+/// the other save read back, so the engine moves to the port and the answer is not a quiet `200`
+/// over an engine still on the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_edited_port_is_applied_by_the_next_connection_save() {
+    let served = Served::start("settings-connection-hand-edit", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    // The port the test picked can be taken by someone else between the pick and the save, so the
+    // whole round retries with a new port, up to three times.
+    let mut applied = None;
+    for _ in 0..3 {
+        let port = free_port();
+        served.save_config(&Config {
+            listen_port: port,
+            ..with_alice(served.dir.path())
+        });
+        let response = put_bearer(
+            &client,
+            &served.url("/api/v1/settings/seeding"),
+            &token,
+            seeding_body(json!(2.5), json!(90), "remove"),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the seeding save is taken"
+        );
+
+        let response = put_bearer(
+            &client,
+            &served.url("/api/v1/settings/connection"),
+            &token,
+            connection_body(port, false, false, false, 100, 10, "preferred"),
+        )
+        .await;
+        let status = response.status();
+        let value = body(response).await;
+        let refused = status == StatusCode::BAD_REQUEST
+            && value["error"]["message"]
+                .as_str()
+                .is_some_and(|line| line.contains("Can't listen on port"));
+        if !refused {
+            applied = Some((status, value, port));
+            break;
+        }
+    }
+    let (status, value, port) = applied.expect("the engine refused every port the test offered");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a connection save of the hand-edited port is taken: {value}",
+    );
+    assert_eq!(
+        served
+            .server
+            .engine_local_addrs()
+            .first()
+            .map(|addr| addr.port()),
+        Some(port),
+        "the engine is listening on the hand-edited port the save named: {:?}",
+        served.server.engine_local_addrs()
+    );
+
+    served.stop().await;
+}
+
 /// A proxy saved after a port change must not bring the old port back: the base the proxy save
 /// derives over carries the port the connection save moved.
 #[tokio::test(flavor = "multi_thread")]

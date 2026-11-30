@@ -794,22 +794,17 @@ pub(super) async fn put_connection(
         return Err(problem_error(problem));
     }
     // What the change step hands the apply step, both inside the same serialized save: the file's
-    // previous two values, and the config as the engine ran it, for the port comparison.
+    // previous two values, for the rollback.
     let previous: Arc<Mutex<Option<(u16, fbtt_core::ConnectionConfig)>>> = Arc::default();
-    let old_config: Arc<Mutex<Option<Config>>> = Arc::default();
     let applying = Arc::clone(&shared);
     let previous_for_change = Arc::clone(&previous);
-    let old_config_for_change = Arc::clone(&old_config);
-    let applying_for_change = Arc::clone(&applying);
     let previous_for_apply = Arc::clone(&previous);
-    let old_config_for_apply = Arc::clone(&old_config);
     let applying_for_apply = Arc::clone(&applying);
     let config = shared
         .write_config_running(
             move |mut config| async move {
                 let previous_file = (config.listen_port, config.connection);
                 *locked(&previous_for_change) = Some(previous_file);
-                *locked(&old_config_for_change) = Some(applying_for_change.current_config());
                 config.listen_port = change.listen_port;
                 config.connection = change.config();
                 Ok(config)
@@ -819,9 +814,10 @@ pub(super) async fn put_connection(
                 let proxy = config.proxy.clone();
                 let listen_port = config.listen_port;
                 async move {
-                    let old_config = locked(&old_config_for_apply)
-                        .clone()
-                        .expect("the change step ran");
+                    // What the engine was last given, not the file: every save of any section reads the
+                    // file back into the current config, so after a hand edit of the port the file's
+                    // number is one the engine never listened on.
+                    let (old_port, old_connection) = applying_for_apply.running_connection();
                     let session = applying_for_apply.session().clone();
                     // The base the network settings are derived over: the run's own settings, with the
                     // switches this save chose and the port this save moves, if any. The addresses keep
@@ -829,10 +825,7 @@ pub(super) async fn put_connection(
                     let next = next_base(
                         &applying_for_apply.base_settings(),
                         &connection,
-                        port_change(
-                            (old_config.listen_port, &old_config.connection),
-                            (listen_port, &connection),
-                        ),
+                        port_change((old_port, &old_connection), (listen_port, &connection)),
                     );
                     // The engine's own connection settings, before the change, so a failed limits step can
                     // put them back: the PEX switch lives in this value and is not this save's to move.
@@ -868,6 +861,7 @@ pub(super) async fn put_connection(
                     }
                     if error_line.is_empty() {
                         applying_for_apply.set_base_settings(next);
+                        applying_for_apply.set_running_connection(listen_port, connection);
                         return Ok(());
                     }
                     // The file and this run's view go back to what they were. The file's own previous

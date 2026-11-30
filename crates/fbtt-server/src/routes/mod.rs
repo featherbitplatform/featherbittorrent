@@ -144,6 +144,11 @@ pub(crate) struct Shared {
     /// turned off rather than leaving them off until a restart. A connection save replaces it with the
     /// switches and port it just applied, and only after the engine took them.
     base_settings: Mutex<fbt::Settings>,
+    /// The port and the connection section the engine was last given: the start config's, until a
+    /// connection save replaces them, after the engine took the save. What a connection save compares
+    /// against to decide whether the port moves, rather than the file's values, which every save of any
+    /// section reads back and which a hand edit can have moved without the engine following.
+    running_connection: Mutex<(u16, fbtt_core::ConnectionConfig)>,
     /// Where the proxy password is kept instead of `config.yaml`, on the desktop app's engine
     /// ([`crate::DesktopAccess::proxy_password`]); `None` on any other server. Not in a `Debug` printing.
     proxy_password: Option<Arc<crate::KeychainWorker>>,
@@ -247,6 +252,7 @@ impl Shared {
         // request that carries it name the program a finished torrent runs (see `program_editable`).
         let program_editable = launch.is_some();
         let current = Mutex::new(config.clone());
+        let running_connection = Mutex::new((config.listen_port, config.connection));
         Shared {
             auth: Arc::new(match launch {
                 Some((secret, only)) => FbttAuth::new(&server).with_launch_secret(secret, only),
@@ -262,6 +268,7 @@ impl Shared {
             roots: roots.into(),
             session,
             base_settings: Mutex::new(base_settings),
+            running_connection,
             proxy_password,
             automation,
             alt_updates,
@@ -300,6 +307,22 @@ impl Shared {
     /// engine took the settings it derived from it.
     pub(crate) fn set_base_settings(&self, settings: fbt::Settings) {
         *locked(&self.base_settings) = settings;
+    }
+
+    /// The port and the connection section the engine was last given, as a copy, so the caller does
+    /// not hold the lock while it awaits the engine.
+    pub(crate) fn running_connection(&self) -> (u16, fbtt_core::ConnectionConfig) {
+        *locked(&self.running_connection)
+    }
+
+    /// Replaces the port and the connection section the engine was last given: what a connection save
+    /// writes, beside the base, after the engine took them.
+    pub(crate) fn set_running_connection(
+        &self,
+        port: u16,
+        connection: fbtt_core::ConnectionConfig,
+    ) {
+        *locked(&self.running_connection) = (port, connection);
     }
 
     /// The keychain the proxy password is kept in, when this is the desktop app's engine on a system that
