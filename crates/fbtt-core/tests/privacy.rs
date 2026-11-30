@@ -534,7 +534,10 @@ async fn a_file_without_privacy_gives_todays_engine_settings() {
 
     let fake = FakeInterfaces::new(Vec::new());
     let (client, task, session) = start(&lib, config, with_fake(&fake, false)).await;
-    assert_eq!(session.network_settings().bind, None);
+    let network = session.network_settings();
+    assert_eq!(network.bind, None);
+    assert_eq!(network.dht_enabled, engine.dht_enabled, "{network:?}");
+    assert_eq!(network.enable_lsd, engine.enable_lsd, "{network:?}");
     assert_eq!(
         session.connection_settings().pex_enabled,
         engine.pex_enabled
