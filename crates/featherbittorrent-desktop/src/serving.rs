@@ -1003,11 +1003,12 @@ mod tests {
         let restart = app.lifecycle.restart_this_computer(&app.state, || async {
             inside.notify_one();
             release.notified().await;
-            match crate::local::start_with(
+            match crate::local::start_with_options(
                 &paths,
                 true,
                 crate::local::tests::memory_store(),
                 offline,
+                fbtt_core::EngineOptions::new(true),
             )
             .await
             {

@@ -325,20 +325,38 @@ impl Server {
         lock: LibraryLock,
         access: DesktopAccess,
     ) -> Result<Self, ServerError> {
+        Self::start_desktop_with_options(
+            settings,
+            config,
+            paths,
+            lock,
+            access,
+            EngineOptions::default(),
+        )
+        .await
+    }
+
+    /// [`start_desktop`](Self::start_desktop) with the run's options: what the desktop app's tests start
+    /// on, `offline` on, so every save they make keeps discovery and port forwarding off and every socket
+    /// on loopback, as `serve --offline` does.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`start_desktop`](Self::start_desktop).
+    pub async fn start_desktop_with_options(
+        settings: Settings,
+        config: Config,
+        paths: &Paths,
+        lock: LibraryLock,
+        access: DesktopAccess,
+        options: EngineOptions,
+    ) -> Result<Self, ServerError> {
         // Checked before anything starts. Counted in characters, as the secret is text; the app's own is
         // ASCII, so this is its byte length too.
         if access.launch_secret.chars().count() < MIN_LAUNCH_SECRET_CHARS {
             return Err(ServerError::LaunchSecret);
         }
-        Self::build(
-            settings,
-            config,
-            paths,
-            lock,
-            Some(access),
-            EngineOptions::default(),
-        )
-        .await
+        Self::build(settings, config, paths, lock, Some(access), options).await
     }
 
     /// The three starts, which differ only in where the settings came from and in the desktop
