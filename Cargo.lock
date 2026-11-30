@@ -1952,6 +1952,7 @@ dependencies = [
  "directories",
  "fbt",
  "fbt-api",
+ "flate2",
  "futures-core",
  "futures-util",
  "getrandom 0.4.3",
@@ -1968,6 +1969,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "url",
  "zeroize",
 ]
 

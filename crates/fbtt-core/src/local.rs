@@ -762,6 +762,7 @@ impl Backend {
                 self.set_alt_speed(active).await;
             }
             Command::Settings(command) => self.settings(command).await,
+            Command::UpdateBlocklist => {}
             // The next publish brings this pane, so the answer is already on its way.
             Command::Watch(target) => self.watching = target,
             // The listing is the answer, and it goes where a picker reads it: see [`Self::list_dirs`].

@@ -495,6 +495,9 @@ pub enum Command {
     },
     /// Read or change the settings; see [`SettingsCommand`].
     Settings(SettingsCommand),
+    /// Load the blocklist again from the source the privacy settings name (Update now). The result
+    /// reaches the screen as the settings view's `privacy.blocklist_state`.
+    UpdateBlocklist,
     /// Save everything and stop. Dropping every [`Client`] is the same as this.
     Shutdown,
 }

@@ -15,6 +15,7 @@
 
 pub mod alt_speed;
 pub mod auth;
+pub mod blocklist;
 pub mod client;
 pub mod config;
 pub mod downloads;

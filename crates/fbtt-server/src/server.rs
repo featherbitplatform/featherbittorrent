@@ -812,6 +812,13 @@ impl Server {
         self.shared.session().connection_settings()
     }
 
+    /// The engine's IP filter right now, as a test reads it: what the blocklist last put in force. Only a
+    /// test reads this.
+    #[cfg(feature = "test-support")]
+    pub fn ip_filter(&self) -> fbt::IpFilter {
+        self.shared.session().ip_filter()
+    }
+
     /// Stops serving, saves, and releases the library. Returns once every connection is closed, the last
     /// save has been written or failed to be, and the lock has gone with it - so another
     /// featherbittorrent may start on this library as soon as this returns.

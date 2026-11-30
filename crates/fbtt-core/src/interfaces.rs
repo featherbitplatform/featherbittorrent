@@ -136,6 +136,10 @@ pub struct EngineOptions {
     interfaces: Arc<dyn Interfaces>,
     /// How often the watcher reads it.
     watch_every: Duration,
+    /// The one address a blocklist may be fetched from although it is not a public one: a test's
+    /// loopback server. Only [`with_blocklist_from`](Self::with_blocklist_from) sets it, and that needs
+    /// the `test-support` feature, so a release build always has `None` here.
+    blocklist_exempt: Option<SocketAddr>,
 }
 
 impl EngineOptions {
@@ -145,6 +149,7 @@ impl EngineOptions {
             offline,
             interfaces: Arc::new(SystemInterfaces),
             watch_every: WATCH_EVERY,
+            blocklist_exempt: None,
         }
     }
 
@@ -159,6 +164,19 @@ impl EngineOptions {
         self.interfaces = interfaces;
         self.watch_every = every;
         self
+    }
+
+    /// The same options with a blocklist allowed from `addr` (a test's loopback server, by address and
+    /// port), which a run would otherwise refuse as not public. Needs the `test-support` feature.
+    #[cfg(feature = "test-support")]
+    pub fn with_blocklist_from(mut self, addr: SocketAddr) -> EngineOptions {
+        self.blocklist_exempt = Some(addr);
+        self
+    }
+
+    /// The one non-public address a blocklist may come from: `None` outside tests.
+    pub fn blocklist_exempt(&self) -> Option<SocketAddr> {
+        self.blocklist_exempt
     }
 
     /// Where the interface list comes from.

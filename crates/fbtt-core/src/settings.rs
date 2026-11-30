@@ -606,6 +606,11 @@ pub enum SettingsProblem {
     BadMaxPerTorrent,
     /// A network interface this machine does not have.
     NoSuchInterface,
+    /// A blocklist source that is neither an absolute file path nor an `http` or `https` address
+    /// (or one that carries a user name or password).
+    BadBlocklistSource,
+    /// A blocklist file that is not inside the server's allowed folders.
+    BlocklistOutsideRoots,
 }
 
 impl SettingsProblem {
@@ -639,6 +644,10 @@ impl SettingsProblem {
                 "Connections per torrent must be from 1 to the maximum connections."
             }
             SettingsProblem::NoSuchInterface => "No such network interface on this machine.",
+            SettingsProblem::BadBlocklistSource => "Write a file path or an http or https address.",
+            SettingsProblem::BlocklistOutsideRoots => {
+                "Choose a file inside the server's allowed folders."
+            }
         }
     }
 }
