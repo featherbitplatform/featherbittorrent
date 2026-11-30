@@ -1664,8 +1664,8 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 mod tests {
     use super::{
         AltSpeedConfig, AuthConfig, BAD_CLOCK_TIME, BAD_FILE_SUFFIX, ClockTime, Config,
-        ConfigError, ConfigLoad, CookieSecure, DOWNLOADS_DIR_NAME, Day, DeviceEntry,
-        ConnectionConfig, DownloadsConfig, Encryption, Limits, LogoSetting, PlayerConfig, Schedule,
+        ConfigError, ConfigLoad, ConnectionConfig, CookieSecure, DOWNLOADS_DIR_NAME, Day,
+        DeviceEntry, DownloadsConfig, Encryption, Limits, LogoSetting, PlayerConfig, Schedule,
         SeedAction, SeedingConfig, ServerConfig, UserEntry, all_days, dynamic_port, suffixed,
         user_download_dir, web_ui_env_override,
     };
@@ -3851,7 +3851,7 @@ mod tests {
             ConfigLoad::Loaded(loaded) => {
                 let engine = fbt::Settings::default();
                 assert_eq!(loaded.connection.max_connections, 42);
-                assert_eq!(loaded.connection.random_port, false);
+                assert!(!loaded.connection.random_port);
                 assert_eq!(loaded.connection.upnp, engine.enable_upnp);
                 assert_eq!(loaded.connection.natpmp, engine.enable_natpmp);
                 assert_eq!(
@@ -3881,9 +3881,16 @@ mod tests {
         assert_eq!(settings.max_peers_per_torrent, engine.max_peers_per_torrent);
         assert_eq!(settings.encryption, engine.encryption);
         assert_eq!(settings.pex_enabled, engine.pex_enabled);
-        let ports: Vec<u16> = settings.listen_addrs.iter().map(|addr| addr.port()).collect();
+        let ports: Vec<u16> = settings
+            .listen_addrs
+            .iter()
+            .map(|addr| addr.port())
+            .collect();
         let engine_ports: Vec<u16> = engine.listen_addrs.iter().map(|addr| addr.port()).collect();
-        assert_eq!(ports, engine_ports, "the port is the file's own, as it always was");
+        assert_eq!(
+            ports, engine_ports,
+            "the port is the file's own, as it always was"
+        );
     }
 
     /// A `max_connections: 0` a person left in the file is not a limit the session may refuse: it

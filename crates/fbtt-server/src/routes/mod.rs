@@ -141,8 +141,9 @@ pub(crate) struct Shared {
     session: fbt::Session,
     /// The engine settings this run started on before its proxy was applied: what a proxy saved over the
     /// API is derived over ([`fbtt_core::network_for`]), so removing one brings back the switches it had
-    /// turned off rather than leaving them off until a restart. Never changed after the start.
-    base_settings: fbt::Settings,
+    /// turned off rather than leaving them off until a restart. A connection save replaces it with the
+    /// switches and port it just applied, and only after the engine took them.
+    base_settings: Mutex<fbt::Settings>,
     /// Where the proxy password is kept instead of `config.yaml`, on the desktop app's engine
     /// ([`crate::DesktopAccess::proxy_password`]); `None` on any other server. Not in a `Debug` printing.
     proxy_password: Option<Arc<crate::KeychainWorker>>,
@@ -230,6 +231,8 @@ impl Shared {
         session: fbt::Session,
         base_settings: fbt::Settings,
         launch: Option<(String, bool)>,
+        // Built here, not in the caller: the field is a lock, and the lock is not a thing a caller
+        // should construct per call.
         proxy_password: Option<Arc<crate::KeychainWorker>>,
         automation: fbtt_core::downloads::AutomationHandle,
         alt_updates: mpsc::UnboundedSender<(fbtt_core::Schedule, bool)>,
@@ -258,7 +261,7 @@ impl Shared {
             paths,
             roots: roots.into(),
             session,
-            base_settings,
+            base_settings: Mutex::new(base_settings),
             proxy_password,
             automation,
             alt_updates,
@@ -286,10 +289,17 @@ impl Shared {
         &self.session
     }
 
-    /// The engine settings this run started on before its proxy was applied: what the proxy route
-    /// derives a saved proxy's network settings over.
-    pub(crate) fn base_settings(&self) -> &fbt::Settings {
-        &self.base_settings
+    /// The engine settings this run started on before its proxy was applied: what the proxy and
+    /// connection routes derive a saved network over. A clone, so the caller does not hold the lock
+    /// while it builds a network settings value or awaits the engine.
+    pub(crate) fn base_settings(&self) -> fbt::Settings {
+        locked(&self.base_settings).clone()
+    }
+
+    /// Replaces the base the routes derive a network over: what a connection save writes, after the
+    /// engine took the settings it derived from it.
+    pub(crate) fn set_base_settings(&self, settings: fbt::Settings) {
+        *locked(&self.base_settings) = settings;
     }
 
     /// The keychain the proxy password is kept in, when this is the desktop app's engine on a system that
@@ -391,6 +401,32 @@ impl Shared {
             },
         )
         .await
+    }
+
+    /// [`write_config`](Self::write_config) with an `apply` that is a future and may fail, and the
+    /// proxy the engine runs kept as the proxy the config this run reports from holds: the
+    /// connection save's, whose apply waits on the engine to close the connections made under the
+    /// old network stack.
+    ///
+    /// Like [`write_config_then`](Self::write_config_then) this waits on the engine inside the
+    /// same lock the file was written under; unlike it, the `proxy:` the config this run reports
+    /// from takes is the proxy the engine runs, not the proxy the file holds, so a `proxy:` edited
+    /// in `config.yaml` by hand takes effect at the next start and not before.
+    ///
+    /// An apply that fails leaves the file and the config this run reports from holding the change,
+    /// so an apply that has to undo it does so itself, still under the guard, with
+    /// [`rewrite_from_apply`](Self::rewrite_from_apply), before it fails.
+    pub(crate) async fn write_config_running<C, F>(
+        self: &Arc<Self>,
+        change: impl FnOnce(Config) -> C + Send + 'static,
+        apply: impl FnOnce(&Config) -> F + Send + 'static,
+    ) -> Result<Config, RouteError>
+    where
+        C: std::future::Future<Output = Result<Config, RouteError>> + Send,
+        F: std::future::Future<Output = Result<(), RouteError>> + Send,
+    {
+        self.write_config_with(ProxyFrom::Running, change, apply)
+            .await
     }
 
     /// [`write_config`](Self::write_config) with an `apply` that is a future and may fail: the proxy's,
@@ -1596,6 +1632,12 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
         .route(
             "/api/v1/settings/seeding",
             put(settings::put_seeding).layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
+        )
+        // The connection settings: the port, the two forwarding switches, the two peer limits and the
+        // encryption policy, saved to `config.yaml` and applied to the running engine without a restart.
+        .route(
+            "/api/v1/settings/connection",
+            put(settings::put_connection).layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
         )
         .with_state(shared)
 }

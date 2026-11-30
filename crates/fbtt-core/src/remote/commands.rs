@@ -269,7 +269,11 @@ impl Backend {
         // all of those and answers their view without the section.
         let alt_speed_only = matches!(
             command,
-            SettingsCommand::Save(SettingsChange::AltSpeed(_) | SettingsChange::Seeding(_))
+            SettingsCommand::Save(
+                SettingsChange::AltSpeed(_)
+                    | SettingsChange::Seeding(_)
+                    | SettingsChange::Connection(_)
+            )
         );
         // A seeding section that is not a section the app may write is refused before the request is
         // built: a NaN ratio would go out as `null`, the server would read it as no limit and
@@ -307,6 +311,12 @@ impl Backend {
             // from marking the whole settings state unsupported.
             SettingsCommand::Save(SettingsChange::Seeding(section)) => {
                 self.api.put_json("/api/v1/settings/seeding", &section)
+            }
+            // The connection settings, in the server's own shape: the port and the section. A server
+            // from before this route answers `404`, which the guard above keeps from marking the whole
+            // settings state unsupported.
+            SettingsCommand::Save(SettingsChange::Connection(change)) => {
+                self.api.put_json("/api/v1/settings/connection", &change)
             }
         };
         match self.api.json::<map::SettingsDto>(request).await {

@@ -35,10 +35,11 @@ use crate::engine::{Engine, SAVE_EVERY, map, prefer_for_playback};
 use crate::fs_list;
 use crate::lock::LibraryLock;
 use crate::paths::Paths;
-use crate::proxy::{apply_now, apply_to_settings, not_applied, not_rolled_back};
+use crate::proxy::{apply_now, apply_to_settings, network_for, not_applied, not_rolled_back};
 use crate::settings::{
-    AltSpeedView, DownloadsChange, DownloadsView, OnCompleteView, PasswordStorage, ProxyChange,
-    ProxyView, SeedingView, SettingsView, validate_alt_speed, validate_downloads, validate_seeding,
+    AltSpeedView, ConnectionChange, ConnectionView, DownloadsChange, DownloadsView, OnCompleteView,
+    PasswordStorage, ProxyChange, ProxyView, SeedingView, SettingsView, next_base, port_change,
+    port_not_free, validate_alt_speed, validate_connection, validate_downloads, validate_seeding,
 };
 use crate::stream::local::{Choice, LocalEndpoint, choose_file, local_source};
 
@@ -838,6 +839,12 @@ impl Backend {
                     self.notify(Notice::Info(SAVED.to_owned()));
                 }
             }
+            SettingsCommand::Save(SettingsChange::Connection(change)) => {
+                self.settings_loaded = true;
+                if self.save_connection(change).await {
+                    self.notify(Notice::Info(SAVED.to_owned()));
+                }
+            }
         }
     }
 
@@ -989,6 +996,102 @@ impl Backend {
         true
     }
 
+    /// A connection section saved: checked, then written, then applied to the running engine, in that
+    /// order and all inside this one task. The file holds the two keys the save moves - the port and
+    /// the whole `connection:` section - and the write is one rename, so both land or neither.
+    ///
+    /// The engine is put under the network first (the port and the two forwarding switches), because
+    /// that is the step that can fail and it changes nothing when it does; the limits and the
+    /// encryption go in after, which is the step that closes peers on a lowered limit. A failure
+    /// puts the file and this run's view back, and, when the network had already changed, the engine
+    /// too. The port moves only when the switch is off and either the number moved or the run was on a
+    /// drawn port: turning `random_port` on keeps the port the engine has until the next start, and the
+    /// file keeps the number the person wrote.
+    async fn save_connection(&mut self, change: ConnectionChange) -> bool {
+        let running = self.config.clone();
+        if let Err(problem) = validate_connection(&change) {
+            self.notify(Notice::Error(problem.message().to_owned()));
+            return false;
+        }
+        let saved = self
+            .save_config_with(move |config| {
+                let previous = (config.listen_port, config.connection);
+                config.listen_port = change.listen_port;
+                config.connection = change.config();
+                Ok((change, previous))
+            })
+            .await;
+        let Some((change, previous)) = saved else {
+            return false;
+        };
+        self.config.listen_port = change.listen_port;
+        self.config.connection = change.config();
+        let session = self.engine.session().clone();
+        // The engine's own connection settings, before the change, so a failed limits step can put
+        // them back: the PEX switch lives in this value and is not this save's to move.
+        let before = session.connection_settings();
+        // The base the network settings are derived over: the run's own settings, with the switches
+        // this save chose and the port this save moves, if any. The addresses keep their own IP -
+        // loopback in a test, wildcards in a run - and only the port changes.
+        let next = next_base(
+            &self.base_settings,
+            &change.config(),
+            port_change(
+                (running.listen_port, &running.connection),
+                (change.listen_port, &change.config()),
+            ),
+        );
+        let network_applied = session
+            .set_network_settings(network_for(self.config.proxy.as_ref(), &next))
+            .await;
+        let mut error_line = String::new();
+        if let Err(error) = network_applied {
+            error_line = match error {
+                SessionError::Bind(io) => port_not_free(change.listen_port, &io.to_string()),
+                other => map::clean(&other.to_string()),
+            };
+        } else {
+            let mut connection = session.connection_settings();
+            connection.max_peers_global = change.max_connections;
+            connection.max_peers_per_torrent = change.max_connections_per_torrent;
+            connection.encryption = change.encryption.policy();
+            if let Err(error) = session.set_connection_settings(connection).await {
+                error_line = map::clean(&error.to_string());
+                // The network step succeeded and the engine is on the new network: put it back, best
+                // effort, alongside the connection settings read before the change.
+                let _ = session
+                    .set_network_settings(network_for(
+                        self.config.proxy.as_ref(),
+                        &self.base_settings,
+                    ))
+                    .await;
+                let _ = session.set_connection_settings(before).await;
+            }
+        }
+        if error_line.is_empty() {
+            self.base_settings = next;
+            return true;
+        }
+        // A failure after the write: the file and this run's view go back to what they were, and the
+        // line says what happened. The file's own previous values are restored, which may differ
+        // from this run's after a hand edit.
+        self.config.listen_port = running.listen_port;
+        self.config.connection = running.connection;
+        let rollback = self
+            .write_config_with(move |config| {
+                config.listen_port = previous.0;
+                config.connection = previous.1;
+                Ok(())
+            })
+            .await;
+        let line = match rollback {
+            Ok(()) => error_line,
+            Err(reason) => format!("{error_line} The file could not be put back: {reason}"),
+        };
+        self.notify(Notice::Error(line));
+        false
+    }
+
     /// A downloads section saved: validated, then written, then applied, in that order, so a section the
     /// file could not take changes nothing in this run. A run driving its own engine serves no folders to
     /// anybody else, so it is confined to nothing (`roots` is `None`) and may name the program.
@@ -1047,6 +1150,26 @@ impl Backend {
             proxy: ProxyView::of(self.config.proxy.as_ref(), PasswordStorage::ConfigFile),
             alt_speed: self.config.alt_speed.clone(),
             seeding: self.config.seeding.clone(),
+            connection: ConnectionView {
+                listen_port: self.config.listen_port,
+                port_in_use: self
+                    .engine
+                    .session()
+                    .local_addrs()
+                    .first()
+                    .map(|addr| addr.port()),
+                random_port: self.config.connection.random_port,
+                upnp: self.config.connection.upnp,
+                natpmp: self.config.connection.natpmp,
+                max_connections: self.config.connection.max_connections,
+                max_connections_per_torrent: self.config.connection.max_connections_per_torrent,
+                encryption: self.config.connection.encryption,
+                incoming_off_for_proxy: self
+                    .config
+                    .proxy
+                    .as_ref()
+                    .is_some_and(|proxy| proxy.is_set()),
+            },
         }
     }
 
