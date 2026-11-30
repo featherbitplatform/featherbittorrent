@@ -815,6 +815,29 @@ mod tests {
         }
     }
 
+    /// A proxy change carries the listen addresses the run started on: `network_for`
+    /// derives from the base's network, so a non-default listen port survives, with and without
+    /// a proxy.
+    #[test]
+    fn applying_a_proxy_keeps_the_listen_addresses() {
+        let config = crate::Config {
+            listen_port: 51413,
+            ..crate::Config::default()
+        };
+        let base = config.settings_before_proxy();
+        let proxy = socks5("proxy.example", 1080);
+        assert_eq!(
+            network_for(Some(&proxy), &base).listen_addrs,
+            base.listen_addrs,
+            "a proxy change keeps the listen addresses"
+        );
+        assert_eq!(
+            network_for(None, &base).listen_addrs,
+            base.listen_addrs,
+            "no proxy keeps the listen addresses either"
+        );
+    }
+
     /// A base that already carries a proxy does not leak it into a run that has none: `network_for`
     /// with no proxy is the engine's default proxy, whatever the base said.
     #[test]

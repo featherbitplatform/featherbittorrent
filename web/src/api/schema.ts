@@ -820,7 +820,8 @@ export interface components {
              * @description Why: `self_connection`, `info_hash_mismatch`,
              *     `handshake_timeout`, `idle_timeout`, `encryption`, `protocol`,
              *     `io`, `closed`, `shutdown`, `duplicate`, `bad_metadata`,
-             *     `upload_only`, `blocked`, `network_changed` or `unknown`.
+             *     `upload_only`, `blocked`, `network_changed`, `settings_changed`
+             *     or `unknown`.
              */
             reason: string;
             /** @description The torrent's id. */

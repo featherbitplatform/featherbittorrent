@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Settings shows one section at a time with a section list, in the web UI and the desktop app. ([#48](https://github.com/featherbitplatform/featherbittorrent/pull/48))
 - Saving settings keeps top-level keys in `config.yaml` that this version does not know about (keys inside a section it knows, such as `limits:`, are not kept). ([#44](https://github.com/featherbitplatform/featherbittorrent/pull/44))
 - Built on fbt-lib 0.13.0. ([#46](https://github.com/featherbitplatform/featherbittorrent/pull/46))
+- Built on fbt-lib 0.14.0. ([#NN](https://github.com/featherbitplatform/featherbittorrent/pull/NN))
 
 ### Fixed
 
