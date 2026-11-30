@@ -169,9 +169,9 @@ async fn a_port_in_use_is_refused_and_rolled_back() {
         password: PasswordChange::Keep,
     };
     assert!(
-        client.send(Command::Settings(SettingsCommand::Save(SettingsChange::Proxy(
-            proxy
-        )))),
+        client.send(Command::Settings(SettingsCommand::Save(
+            SettingsChange::Proxy(proxy)
+        ))),
         "the queue takes the save"
     );
     let answer = notice(&mut client).await;
@@ -185,9 +185,9 @@ async fn a_port_in_use_is_refused_and_rolled_back() {
         password: PasswordChange::Keep,
     };
     assert!(
-        client.send(Command::Settings(SettingsCommand::Save(SettingsChange::Proxy(
-            none
-        )))),
+        client.send(Command::Settings(SettingsCommand::Save(
+            SettingsChange::Proxy(none)
+        ))),
         "the queue takes the save"
     );
     let answer = notice(&mut client).await;
