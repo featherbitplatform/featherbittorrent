@@ -553,12 +553,11 @@ impl Backend {
                     // tick that had already woken.
                     self.alt_updates = None;
                     self.alt_speed.abort();
-                    // The seeding task is aborted beside the scheduler for the same reason: it
-                    // acts on the same session, and a removal it is about to make must not land
-                    // while the session is being saved and closed. Dropping the sender ends the
-                    // task on its own too; the abort covers a tick in flight.
+                    // The abort stops the task; awaiting it makes sure no removal is still in
+                    // flight when the engine saves.
                     self.seeding_tx = None;
                     self.seeding.abort();
+                    let _ = (&mut self.seeding).await;
                     if let Some(endpoint) = self.stream.take() {
                         endpoint.shutdown().await;
                     }
