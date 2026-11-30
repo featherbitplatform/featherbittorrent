@@ -957,8 +957,10 @@ pub(crate) struct SeedingForm {
 
 impl SeedingForm {
     fn new(view: &SeedingConfig) -> SeedingForm {
+        // A negative ratio or -0 (a hand-edited file) means no limit on the server: an empty field.
         let ratio = view
             .ratio
+            .filter(|ratio| !ratio.is_sign_negative())
             .map(|ratio| ratio.to_string())
             .unwrap_or_default();
         let minutes = view
@@ -1030,7 +1032,10 @@ impl SeedingForm {
             SeedAction::Pause => SeedAction::Remove,
             SeedAction::Remove => SeedAction::Pause,
         };
-        self.invalid = None;
+        // Only the action row's own mark goes; a red field elsewhere stays red.
+        if self.invalid == Some(SeedingRow::Action) {
+            self.invalid = None;
+        }
     }
 
     /// Marks the row and moves the cursor to it.
