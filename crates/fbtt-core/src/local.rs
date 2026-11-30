@@ -1047,7 +1047,14 @@ impl Backend {
         let mut error_line = String::new();
         if let Err(error) = network_applied {
             error_line = match error {
-                SessionError::Bind(io) => port_not_free(change.listen_port, &io.to_string()),
+                // The port the engine was asked to bind, which is the saved one when the port
+                // moves and the run's own (a drawn one, say) when only a switch changed.
+                SessionError::Bind(io) => port_not_free(
+                    next.listen_addrs
+                        .first()
+                        .map_or(change.listen_port, |a| a.port()),
+                    &io.to_string(),
+                ),
                 other => map::clean(&other.to_string()),
             };
         } else {
@@ -1059,13 +1066,18 @@ impl Backend {
                 error_line = map::clean(&error.to_string());
                 // The network step succeeded and the engine is on the new network: put it back, best
                 // effort, alongside the connection settings read before the change.
-                let _ = session
+                if let Err(e) = session
                     .set_network_settings(network_for(
                         self.config.proxy.as_ref(),
                         &self.base_settings,
                     ))
-                    .await;
-                let _ = session.set_connection_settings(before).await;
+                    .await
+                {
+                    tracing::warn!(error = %e, "the connection rollback could not restore the engine");
+                }
+                if let Err(e) = session.set_connection_settings(before).await {
+                    tracing::warn!(error = %e, "the connection rollback could not restore the engine");
+                }
             }
         }
         if error_line.is_empty() {

@@ -840,7 +840,15 @@ pub(super) async fn put_connection(
                     if let Err(error) = network_applied {
                         bind_failure = matches!(error, SessionError::Bind(_));
                         error_line = match error {
-                            SessionError::Bind(io) => port_not_free(listen_port, &io.to_string()),
+                            // The port the engine was asked to bind, which is the saved one when
+                            // the port moves and the run's own (a drawn one, say) when only a
+                            // switch changed.
+                            SessionError::Bind(io) => port_not_free(
+                                next.listen_addrs
+                                    .first()
+                                    .map_or(listen_port, |a| a.port()),
+                                &io.to_string(),
+                            ),
                             other => clean(&other.to_string()),
                         };
                     } else {
@@ -853,10 +861,15 @@ pub(super) async fn put_connection(
                             // The network step succeeded and the engine is on the new network: put it
                             // back, best effort, alongside the connection settings read before the change.
                             let base = applying_for_apply.base_settings();
-                            let _ = session
+                            if let Err(e) = session
                                 .set_network_settings(fbtt_core::network_for(proxy.as_ref(), &base))
-                                .await;
-                            let _ = session.set_connection_settings(before).await;
+                                .await
+                            {
+                                tracing::warn!(error = %e, "the connection rollback could not restore the engine");
+                            }
+                            if let Err(e) = session.set_connection_settings(before).await {
+                                tracing::warn!(error = %e, "the connection rollback could not restore the engine");
+                            }
                         }
                     }
                     if error_line.is_empty() {
