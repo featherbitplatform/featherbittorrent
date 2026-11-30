@@ -18,8 +18,8 @@ use fbtt_core::proxy::ProxyHealth;
 use fbtt_core::{
     AltSpeedConfig, ClockTime, Command, Day, DownloadsChange, DownloadsView, LiveLimits, Notice,
     OnCompleteSet, PasswordChange, PasswordStorage, ProxyChange, ProxyType, ProxyView, Schedule,
-    SettingsChange, SettingsCommand, SettingsProblem, SettingsState, SettingsView, Snapshot,
-    validate_alt_speed,
+    SeedAction, SeedingConfig, SettingsChange, SettingsCommand, SettingsProblem, SettingsState,
+    SettingsView, Snapshot, validate_alt_speed, validate_seeding,
 };
 
 use crate::modal::{Input, Masked, type_into, type_into_masked};
@@ -39,11 +39,17 @@ pub enum TuiSection {
     Speed,
     /// The proxy: its type, address and login.
     Proxy,
+    /// The seeding limits and the action taken when one is reached.
+    Seeding,
 }
 
 /// Every section, top to bottom.
-pub(crate) const SECTIONS: [TuiSection; 3] =
-    [TuiSection::Downloads, TuiSection::Speed, TuiSection::Proxy];
+pub(crate) const SECTIONS: [TuiSection; 4] = [
+    TuiSection::Downloads,
+    TuiSection::Speed,
+    TuiSection::Proxy,
+    TuiSection::Seeding,
+];
 
 /// What the proxy section says when the host is empty.
 pub(crate) const NO_HOST: &str = "Enter the proxy's host name or address.";
@@ -60,6 +66,9 @@ pub(crate) const HTTP_HELP: &str =
 /// Shown when the proxy answers TCP but will not relay UDP.
 pub(crate) const UDP_LINE: &str =
     "This proxy does not relay UDP, so the DHT and UDP trackers are off";
+/// What the seeding section says about the limits.
+pub(crate) const SEEDING_HELP: &str =
+    "Limits apply to queued torrents, not to ones you started by force.";
 
 impl TuiSection {
     /// The title the list and the section's heading show.
@@ -68,6 +77,7 @@ impl TuiSection {
             TuiSection::Downloads => "Downloads",
             TuiSection::Speed => "Speed",
             TuiSection::Proxy => "Proxy",
+            TuiSection::Seeding => "Seeding",
         }
     }
 }
@@ -114,6 +124,8 @@ enum SentValues {
     Downloads([String; 4], bool),
     /// The proxy's texts, and what was done with the password. Never the password itself.
     Proxy(ProxyBase, PasswordSent),
+    /// The seeding section's texts and the action.
+    Seeding(SeedingBase),
 }
 
 /// What a notice did to the screen: whether the screen should close, and the command it owes
@@ -235,6 +247,23 @@ const DAYS: [Day; 7] = [
     Day::Sat,
     Day::Sun,
 ];
+
+/// One row of the seeding section a cursor can stand on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeedingRow {
+    Ratio,
+    Minutes,
+    Action,
+    Save,
+}
+
+/// The seeding section's texts and the action, as a form was filled with them and as a save carried them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SeedingBase {
+    ratio: String,
+    minutes: String,
+    action: SeedAction,
+}
 
 /// The values of the alternative half as a form was filled with them, and as a save carried them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -867,6 +896,189 @@ fn empty_proxy() -> ProxyView {
     ProxyView::default()
 }
 
+/// A decimal number as the seeding form types it: digits with an optional `.` and digits.
+fn is_plain_ratio(text: &str) -> bool {
+    let mut parts = text.split('.');
+    let Some(whole) = parts.next() else {
+        return false;
+    };
+    if whole.is_empty() || !whole.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(fraction) => {
+            !fraction.is_empty()
+                && fraction.chars().all(|c| c.is_ascii_digit())
+                && parts.next().is_none()
+        }
+    }
+}
+
+/// The ratio field: empty is no limit; anything else is a plain decimal number.
+fn parse_ratio(text: &str) -> Result<Option<f64>, ()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if !is_plain_ratio(text) {
+        return Err(());
+    }
+    // The pattern above guarantees a finite decimal the parser accepts.
+    let value: f64 = text.parse().map_err(|_| ())?;
+    Ok(Some(value))
+}
+
+/// The minutes field: empty is no limit; anything else is digits only, a whole number.
+fn parse_minutes(text: &str) -> Result<Option<u64>, ()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if !text.chars().all(|c| c.is_ascii_digit()) {
+        return Err(());
+    }
+    let value: u64 = text.parse().map_err(|_| ())?;
+    Ok(Some(value))
+}
+
+/// The seeding section: two optional limits and the action taken when one is reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeedingForm {
+    pub(crate) ratio: Input,
+    pub(crate) minutes: Input,
+    pub(crate) action: SeedAction,
+    base: SeedingBase,
+    /// The row refused last, drawn red.
+    pub(crate) invalid: Option<SeedingRow>,
+    /// The row the cursor is on, as an index into [`SeedingForm::rows`].
+    pub(crate) row: usize,
+}
+
+impl SeedingForm {
+    fn new(view: &SeedingConfig) -> SeedingForm {
+        // A negative ratio or -0 (a hand-edited file) means no limit on the server: an empty field.
+        let ratio = view
+            .ratio
+            .filter(|ratio| !ratio.is_sign_negative())
+            .map(|ratio| ratio.to_string())
+            .unwrap_or_default();
+        let minutes = view
+            .minutes
+            .map(|minutes| minutes.to_string())
+            .unwrap_or_default();
+        let base = SeedingBase {
+            ratio: ratio.clone(),
+            minutes: minutes.clone(),
+            action: view.action,
+        };
+        SeedingForm {
+            ratio: Input::new(base.ratio.clone()),
+            minutes: Input::new(base.minutes.clone()),
+            action: view.action,
+            base,
+            invalid: None,
+            row: 0,
+        }
+    }
+
+    /// The rows the cursor visits: the two fields, the action, then `Save`.
+    pub(crate) fn rows(&self) -> Vec<SeedingRow> {
+        vec![
+            SeedingRow::Ratio,
+            SeedingRow::Minutes,
+            SeedingRow::Action,
+            SeedingRow::Save,
+        ]
+    }
+
+    pub(crate) fn current(&self) -> SeedingRow {
+        let rows = self.rows();
+        rows[self.row.min(rows.len() - 1)]
+    }
+
+    fn input_mut(&mut self, row: SeedingRow) -> Option<&mut Input> {
+        match row {
+            SeedingRow::Ratio => Some(&mut self.ratio),
+            SeedingRow::Minutes => Some(&mut self.minutes),
+            _ => None,
+        }
+    }
+
+    fn values(&self) -> SeedingBase {
+        SeedingBase {
+            ratio: self.ratio.text.clone(),
+            minutes: self.minutes.text.clone(),
+            action: self.action,
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.values() != self.base
+    }
+
+    fn discard(&mut self) {
+        let row = self.row;
+        self.ratio = Input::new(self.base.ratio.clone());
+        self.minutes = Input::new(self.base.minutes.clone());
+        self.action = self.base.action;
+        self.invalid = None;
+        self.row = row;
+    }
+
+    /// The action flips between the two choices: the proxy form's Left and Right cycle.
+    fn cycle_action(&mut self) {
+        self.action = match self.action {
+            SeedAction::Pause => SeedAction::Remove,
+            SeedAction::Remove => SeedAction::Pause,
+        };
+        // Only the action row's own mark goes; a red field elsewhere stays red.
+        if self.invalid == Some(SeedingRow::Action) {
+            self.invalid = None;
+        }
+    }
+
+    /// Marks the row and moves the cursor to it.
+    fn mark(&mut self, row: SeedingRow) {
+        self.invalid = Some(row);
+        self.row = self.rows().iter().position(|r| *r == row).unwrap_or(0);
+    }
+
+    /// The section as a change, or the refusal and the row it is about. The syntax of the two
+    /// fields is checked here, the ranges through the core's own check, so the line a person reads
+    /// is the same one the backend would answer with.
+    fn change(&mut self) -> Result<SeedingConfig, &'static str> {
+        let ratio = match parse_ratio(&self.ratio.text) {
+            Ok(ratio) => ratio,
+            Err(()) => {
+                self.mark(SeedingRow::Ratio);
+                return Err(SettingsProblem::BadRatio.message());
+            }
+        };
+        let minutes = match parse_minutes(&self.minutes.text) {
+            Ok(minutes) => minutes,
+            Err(()) => {
+                self.mark(SeedingRow::Minutes);
+                return Err(SettingsProblem::BadSeedMinutes.message());
+            }
+        };
+        let config = SeedingConfig {
+            ratio,
+            minutes,
+            action: self.action,
+        };
+        if let Err(problem) = validate_seeding(&config) {
+            match problem {
+                SettingsProblem::BadRatio => self.mark(SeedingRow::Ratio),
+                SettingsProblem::BadSeedMinutes => self.mark(SeedingRow::Minutes),
+                _ => {}
+            }
+            return Err(problem.message());
+        }
+        Ok(config)
+    }
+}
+
 /// The settings screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsScreen {
@@ -877,10 +1089,13 @@ pub struct SettingsScreen {
     pub(crate) speed: SpeedForm,
     pub(crate) downloads: DownloadsForm,
     pub(crate) proxy: ProxyForm,
+    pub(crate) seeding: SeedingForm,
     /// How the proxy is doing, as the last snapshot said.
     pub(crate) health: ProxyHealth,
     /// Whether the proxy values have arrived.
     pub(crate) proxy_loaded: bool,
+    /// Whether the seeding values have arrived.
+    pub(crate) seeding_loaded: bool,
     /// Whether the downloads values have arrived.
     pub(crate) downloads_loaded: bool,
     /// Whether the speed values have arrived.
@@ -917,8 +1132,10 @@ impl SettingsScreen {
             speed: SpeedForm::new(&zero_limits(), None),
             downloads: DownloadsForm::new(&empty_downloads()),
             proxy: ProxyForm::new(&empty_proxy()),
+            seeding: SeedingForm::new(&SeedingConfig::default()),
             health: ProxyHealth::Off,
             proxy_loaded: false,
+            seeding_loaded: false,
             downloads_loaded: false,
             speed_loaded: false,
             unsupported: false,
@@ -1027,6 +1244,14 @@ impl SettingsScreen {
             };
         }
         self.proxy_loaded = true;
+        let fresh = SeedingForm::new(&view.seeding);
+        if !self.seeding.dirty() && (!self.seeding_loaded || fresh.base != self.seeding.base) {
+            self.seeding = SeedingForm {
+                row: self.seeding.row,
+                ..fresh
+            };
+        }
+        self.seeding_loaded = true;
         self.load_error = None;
     }
 
@@ -1060,6 +1285,7 @@ impl SettingsScreen {
             TuiSection::Downloads => self.downloads.dirty(),
             TuiSection::Speed => self.speed.dirty(),
             TuiSection::Proxy => self.proxy.dirty(),
+            TuiSection::Seeding => self.seeding.dirty(),
         }
     }
 
@@ -1074,6 +1300,7 @@ impl SettingsScreen {
             TuiSection::Downloads => self.downloads_loaded && !self.unsupported,
             TuiSection::Speed => self.speed_loaded,
             TuiSection::Proxy => self.proxy_loaded && !self.unsupported,
+            TuiSection::Seeding => self.seeding_loaded && !self.unsupported,
         }
     }
 
@@ -1161,6 +1388,7 @@ impl SettingsScreen {
             TuiSection::Downloads => self.downloads.discard(),
             TuiSection::Speed => self.speed.discard(),
             TuiSection::Proxy => self.proxy.discard(),
+            TuiSection::Seeding => self.seeding.discard(),
         }
     }
 
@@ -1214,6 +1442,7 @@ impl SettingsScreen {
             TuiSection::Downloads => self.downloads.rows().len(),
             TuiSection::Speed => self.speed.rows().len(),
             TuiSection::Proxy => self.proxy.rows().len(),
+            TuiSection::Seeding => self.seeding.rows().len(),
         }
     }
 
@@ -1222,6 +1451,7 @@ impl SettingsScreen {
             TuiSection::Downloads => &mut self.downloads.row,
             TuiSection::Speed => &mut self.speed.row,
             TuiSection::Proxy => &mut self.proxy.row,
+            TuiSection::Seeding => &mut self.seeding.row,
         }
     }
 
@@ -1250,8 +1480,12 @@ impl SettingsScreen {
                 self.toggle();
                 ScreenAnswer::Stay
             }
-            KeyCode::Left | KeyCode::Right if self.on_proxy_type() => {
-                self.proxy.cycle_kind();
+            KeyCode::Left | KeyCode::Right if self.on_proxy_type() || self.on_seeding_action() => {
+                if self.section == TuiSection::Proxy {
+                    self.proxy.cycle_kind();
+                } else {
+                    self.seeding.cycle_action();
+                }
                 self.error = None;
                 ScreenAnswer::Stay
             }
@@ -1263,6 +1497,11 @@ impl SettingsScreen {
     /// Whether the cursor is on the proxy type.
     fn on_proxy_type(&self) -> bool {
         self.section == TuiSection::Proxy && self.proxy.current() == ProxyRow::Type
+    }
+
+    /// Whether the cursor is on the seeding action.
+    fn on_seeding_action(&self) -> bool {
+        self.section == TuiSection::Seeding && self.seeding.current() == SeedingRow::Action
     }
 
     /// Space: flips the switch when the cursor is on it, or the proxy type or `Clear password`.
@@ -1297,6 +1536,10 @@ impl SettingsScreen {
                 _ => {}
             }
         }
+        if self.section == TuiSection::Seeding && self.seeding.current() == SeedingRow::Action {
+            self.seeding.cycle_action();
+            self.error = None;
+        }
     }
 
     /// Chooses `Clear password`: the stored password is removed with the next save.
@@ -1322,6 +1565,11 @@ impl SettingsScreen {
             TuiSection::Proxy => match self.proxy.current() {
                 ProxyRow::Save => return self.save(None),
                 ProxyRow::Type | ProxyRow::ClearPassword => self.toggle(),
+                _ => self.editing = true,
+            },
+            TuiSection::Seeding => match self.seeding.current() {
+                SeedingRow::Save => return self.save(None),
+                SeedingRow::Action => self.toggle(),
                 _ => self.editing = true,
             },
         }
@@ -1373,6 +1621,17 @@ impl SettingsScreen {
                         };
                         if typed && self.proxy.invalid == Some(row) {
                             self.proxy.invalid = None;
+                        }
+                        typed
+                    }
+                    TuiSection::Seeding => {
+                        let row = self.seeding.current();
+                        let typed = self
+                            .seeding
+                            .input_mut(row)
+                            .is_some_and(|field| type_into(field, key));
+                        if typed && self.seeding.invalid == Some(row) {
+                            self.seeding.invalid = None;
                         }
                         typed
                     }
@@ -1485,6 +1744,21 @@ impl SettingsScreen {
                     }
                 }
             }
+            TuiSection::Seeding => {
+                if self.unsupported || !self.seeding_loaded {
+                    return ScreenAnswer::Stay;
+                }
+                match self.seeding.change() {
+                    Ok(config) => (
+                        Command::Settings(SettingsCommand::Save(SettingsChange::Seeding(config))),
+                        SentValues::Seeding(self.seeding.values()),
+                    ),
+                    Err(refusal) => {
+                        self.error = Some(refusal.to_string());
+                        return ScreenAnswer::Stay;
+                    }
+                }
+            }
         };
         self.in_flight = Some(InFlight {
             section: self.section,
@@ -1523,6 +1797,7 @@ impl SettingsScreen {
                     }
                 }
             }
+            SentValues::Seeding(base) => self.seeding.base = base,
         }
         // The normal half was answered well: the alternative half, if it is still dirty, goes out
         // now, and the screen does not close until it has been answered too.
@@ -1555,6 +1830,7 @@ impl SettingsScreen {
             TuiSection::Downloads => !self.downloads.dirty(),
             TuiSection::Speed => !self.speed.dirty(),
             TuiSection::Proxy => !self.proxy.dirty(),
+            TuiSection::Seeding => !self.seeding.dirty(),
         };
         match pending {
             Some(Pending::Leave) if clean => return NoticeAnswer::close(),
@@ -1604,6 +1880,7 @@ impl SettingsScreen {
                 && !self.speed_loaded
                 && !self.proxy_loaded
                 && !self.downloads_loaded
+                && !self.seeding_loaded
                 && !self.unsupported
             {
                 self.load_error = Some(text.clone());

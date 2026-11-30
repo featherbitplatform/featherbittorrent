@@ -17,7 +17,8 @@ use crate::modal::{Input, Masked, keys_hint};
 use crate::model::Model;
 use crate::settings::{
     DAY_NAMES, DownloadsRow, Focus, HTTP_HELP, NEW_ADDRESS, PROXY_HELP, ProxyRow, SECTIONS,
-    SET_IN_CONFIG, SettingsScreen, SpeedRow, TOO_OLD, TuiSection, UDP_LINE, normal_row,
+    SEEDING_HELP, SET_IN_CONFIG, SeedingRow, SettingsScreen, SpeedRow, TOO_OLD, TuiSection,
+    UDP_LINE, normal_row,
 };
 use crate::theme;
 
@@ -497,6 +498,7 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> (Vec<Line<'static>>, 
             lines.push(save_row(on(SpeedRow::Save), screen.saving()));
         }
         TuiSection::Proxy => proxy_lines(&mut lines, screen, width, room, &mut cursor_line),
+        TuiSection::Seeding => seeding_lines(&mut lines, screen, width, room, &mut cursor_line),
     }
     (lines, cursor_line)
 }
@@ -565,6 +567,63 @@ fn password_row(form: &Masked, saved: bool, on_row: bool, editing: bool) -> Line
         spans.push(Span::styled("*".repeat(before + at_cursor), text));
     }
     Line::from(spans)
+}
+
+/// The seeding section: two optional limits and the action taken when one is reached.
+fn seeding_lines(
+    lines: &mut Vec<Line<'static>>,
+    screen: &SettingsScreen,
+    width: usize,
+    room: usize,
+    cursor_line: &mut usize,
+) {
+    let form = &screen.seeding;
+    let fields = screen.focus == Focus::Fields;
+    let editing = screen.editing;
+    let at = form.current();
+    let on = |row: SeedingRow| fields && at == row;
+
+    if at == SeedingRow::Ratio {
+        *cursor_line = lines.len();
+    }
+    lines.push(field(
+        "Stop seeding at ratio",
+        &form.ratio,
+        on(SeedingRow::Ratio),
+        editing,
+        form.invalid == Some(SeedingRow::Ratio),
+        room,
+    ));
+    if at == SeedingRow::Minutes {
+        *cursor_line = lines.len();
+    }
+    lines.push(field(
+        "Stop seeding after minutes",
+        &form.minutes,
+        on(SeedingRow::Minutes),
+        editing,
+        form.invalid == Some(SeedingRow::Minutes),
+        room,
+    ));
+    if at == SeedingRow::Action {
+        *cursor_line = lines.len();
+    }
+    let action = match form.action {
+        fbtt_core::SeedAction::Pause => "Pause the torrent",
+        fbtt_core::SeedAction::Remove => "Remove the torrent, keep its files",
+    };
+    lines.push(choice_row(
+        "When a limit is reached",
+        action,
+        on(SeedingRow::Action),
+    ));
+    lines.push(Line::default());
+    lines.extend(wrapped(SEEDING_HELP, width, theme::INK_400));
+    lines.push(Line::default());
+    if at == SeedingRow::Save {
+        *cursor_line = lines.len();
+    }
+    lines.push(save_row(on(SeedingRow::Save), screen.saving()));
 }
 
 fn proxy_lines(

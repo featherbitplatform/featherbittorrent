@@ -75,6 +75,17 @@ it('the_proxy_section_is_the_proxy_form', async () => {
   expect(await screen.findByLabelText('Proxy type')).toBeTruthy()
 })
 
+it('the_seeding_section_is_the_seeding_form', async () => {
+  const { client } = fakeClient()
+  const seeding = { ratio: 1.5, minutes: 60, action: 'pause' }
+  ;(client as unknown as { settings: () => Promise<unknown> }).settings = () =>
+    Promise.resolve({ speed: { ...SPEED }, downloads: {}, seeding })
+  render(<Settings client={client} onBack={() => {}} section="seeding" />)
+  expect(await screen.findByLabelText('Stop seeding at ratio')).toBeTruthy()
+  expect(screen.getByLabelText('Stop seeding after minutes')).toBeTruthy()
+  expect(screen.getByLabelText('When a limit is reached')).toBeTruthy()
+})
+
 it('arrow_keys_move_and_focus_the_heading', async () => {
   await open()
   const speed = within(list()).getByRole('button', { name: 'Speed' })

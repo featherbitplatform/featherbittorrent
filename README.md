@@ -96,7 +96,7 @@ off switch are in [docs/web-ui.md](docs/web-ui.md).
 | `m` | minimal |
 | `a` | add |
 | `d` | delete |
-| `S` | settings (Downloads, Speed, Proxy) |
+| `S` | settings (Downloads, Speed, Proxy, Seeding) |
 | `A` | use alternative limits |
 | `c` | connect |
 | `K` | devices |
@@ -145,7 +145,7 @@ cache_size_mib: 32                   # the engine's write cache, in MiB
 
 Rates are whole KiB/s and the cache whole MiB, because that is how people state them. A queue count left out of the file takes the number above (the engine's own); write `null` for no limit. Both address families listen on the one port, and `0` asks the operating system for one instead of claiming 6881; a run that gets no listener at all prints why it could not start and exits 1.
 
-`S` opens a full-screen Settings view with a section list on the left (Downloads, Speed) and the open section's fields on the right: `Tab` moves between the two, `Enter` edits a field, `Space` flips `Start torrents paused`, `Ctrl+S` saves the section and `Esc` goes back, asking first when there are unsaved changes. Saving applies the section to the running session and writes it back to this file, so it is still there next run; connected to a server, it writes that server's settings instead. On a server, `Run a program on completion` is read-only here and is set in the server's config file. Top-level keys this version does not know are kept when the app rewrites the file (keys inside a section it knows, such as `limits:`, are not). Comments are not kept, so an annotated file is worth keeping your own copy of.
+`S` opens a full-screen Settings view with a section list on the left (Downloads, Speed, Proxy, Seeding) and the open section's fields on the right: `Tab` moves between the two, `Enter` edits a field, `Space` flips `Start torrents paused`, `Ctrl+S` saves the section and `Esc` goes back, asking first when there are unsaved changes. Saving applies the section to the running session and writes it back to this file, so it is still there next run; connected to a server, it writes that server's settings instead. On a server, `Run a program on completion` is read-only here and is set in the server's config file. Top-level keys this version does not know are kept when the app rewrites the file (keys inside a section it knows, such as `limits:`, are not). Comments are not kept, so an annotated file is worth keeping your own copy of.
 
 The Speed section also shows the alternative limits: the alternative download and upload caps, and the schedule underneath them (the switch on a schedule, the window it opens and closes at, and the days it covers). Saving the normal fields and the alternative fields sends two changes, the normal limits first and the alternative pair after it is answered. `A` switches the alternative limits on and off without opening Settings, and the header says `Alternative limits on` while they are in force.
 
