@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use fbtt_core::{
     Client, Command, Config, ConnectionChange, LibraryLock, LocalBackend, Notice, PasswordChange,
-    ProxyChange, ProxySetting, ProxyType, SettingsChange, SettingsCommand,
+    ProxyChange, ProxySetting, ProxyType, SettingsChange, SettingsCommand, SettingsState,
 };
 use tokio::task::JoinHandle;
 
 mod support;
-use support::{Library, error_text, info_text, loopback, notice, shutdown, within};
+use support::{Library, error_text, info_text, loopback, notice, shutdown, wait_for, within};
 
 /// A loopback port with nothing listening on it: bound and released, so a dial to it is refused the
 /// way a port that is taken refuses a bind.
@@ -158,6 +158,31 @@ async fn a_port_in_use_is_refused_and_rolled_back() {
         "the refusal changed nothing in the engine: {:?}",
         session.connection_settings()
     );
+
+    // The view after the refusal is the one before it: the in-memory config went back too.
+    assert!(
+        client.send(Command::Settings(SettingsCommand::Load)),
+        "the queue takes the load"
+    );
+    let snapshot = wait_for(&mut client, |snapshot| {
+        matches!(&snapshot.settings, SettingsState::Loaded(_))
+    })
+    .await;
+    let SettingsState::Loaded(view) = &snapshot.settings else {
+        unreachable!("the wait above only returns a loaded view")
+    };
+    assert_eq!(
+        view.connection.listen_port, lib.config.listen_port,
+        "the view keeps the file's old port after a refused save: {:?}",
+        view.connection
+    );
+    assert_eq!(
+        view.connection.port_in_use,
+        Some(old_port),
+        "the view says the engine is still on the port it had: {:?}",
+        view.connection
+    );
+    drop(snapshot);
 
     // A proxy save after the refusal: the base the save derives over must not claim the held port,
     // or the removal of the proxy below would fail to bind it.

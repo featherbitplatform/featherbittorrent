@@ -1805,6 +1805,8 @@ async fn a_port_in_use_is_refused() {
         .first()
         .map(|addr| addr.port())
         .expect("the engine is listening");
+    // The config the server started on: no save has written a file yet.
+    let before = with_alice(served.dir.path());
 
     // The test holds the port for the whole test: a bind that would succeed has nowhere to go.
     let squatter = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
@@ -1841,8 +1843,15 @@ async fn a_port_in_use_is_refused() {
     assert!(
         String::from_utf8(bytes(&served.file()))
             .expect("the file is text")
-            .contains("listen_port: 6881"),
+            .contains(&format!("listen_port: {}", before.listen_port)),
         "the file keeps the old port",
+    );
+
+    // The view after the refusal is the one before it: the in-memory config went back too.
+    let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+    assert_eq!(
+        view["connection"]["listen_port"], before.listen_port,
+        "the view keeps the file's old port after a refused save: {view}"
     );
 
     drop(squatter);
