@@ -1,0 +1,410 @@
+//! The network interfaces a run can bind its engine to, and the one order every override is applied in.
+//!
+//! A privacy section that names an interface asks for traffic to leave only through it: the engine's
+//! `bind` is that interface's addresses, and its listen addresses are those addresses on the listening
+//! port. An interface that is missing, or has no address the engine can use, gives `bind = Some(vec![])`
+//! and no listen address, which is no traffic at all: the engine never falls back to the default route
+//! while a name is configured. Host names are still looked up by the system's resolver, which is not
+//! bound (fbt-lib's own rule).
+//!
+//! The binding depends on what the machine has now, so it is never part of the stored base the saves
+//! derive over: it is applied over that base, from the current interface list, every time an engine
+//! starts or changes ([`engine_network`]). The watcher ([`spawn_watcher`]) lists the interfaces every
+//! few seconds and hands the list to whoever owns the engine; that owner re-applies the binding through
+//! the same path its saves take, so a watcher tick and a save never race.
+//!
+//! Every path that builds or applies network settings applies the overrides in one order: the config
+//! (the base), then the interface binding, then the proxy rule, then `serve --offline`. `--offline`
+//! wins over everything: discovery and port forwarding stay off and every socket stays on loopback.
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::proxy::{ProxySetting, apply_proxy};
+
+/// How often the watcher lists the machine's interfaces.
+pub const WATCH_EVERY: Duration = Duration::from_secs(5);
+
+/// One network interface as the machine has it now: its name and every address it carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Interface {
+    /// The interface's name (`en0`, `wg0`, `Ethernet 2`).
+    pub name: String,
+    /// Every address it carries, in the order the system gave them, without repeats.
+    pub addresses: Vec<IpAddr>,
+}
+
+/// Where the interface list comes from: the machine itself in a run ([`SystemInterfaces`]), a list a
+/// test controls in a test.
+pub trait Interfaces: Send + Sync {
+    /// The interfaces the machine has right now. A system that cannot answer gives an empty list,
+    /// which binds a configured interface to nothing: no traffic rather than the default route.
+    fn list(&self) -> Vec<Interface>;
+}
+
+/// The machine's own interfaces, read with `if-addrs`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemInterfaces;
+
+impl Interfaces for SystemInterfaces {
+    fn list(&self) -> Vec<Interface> {
+        let Ok(found) = if_addrs::get_if_addrs() else {
+            return Vec::new();
+        };
+        let mut list: Vec<Interface> = Vec::new();
+        for entry in found {
+            let ip = entry.ip();
+            match list.iter_mut().find(|known| known.name == entry.name) {
+                Some(known) => {
+                    if !known.addresses.contains(&ip) {
+                        known.addresses.push(ip);
+                    }
+                }
+                None => list.push(Interface {
+                    name: entry.name,
+                    addresses: vec![ip],
+                }),
+            }
+        }
+        list
+    }
+}
+
+/// What a run adds on top of the settings its config gives: whether it is offline, where the interface
+/// list comes from, and how often the watcher reads it.
+#[derive(Clone)]
+pub struct EngineOptions {
+    /// `serve --offline` (a debug build's switch): DHT, LSD, UPnP and NAT-PMP off and every socket on
+    /// loopback, whatever is saved. It wins over every other override.
+    pub offline: bool,
+    /// Where the interface list comes from.
+    interfaces: Arc<dyn Interfaces>,
+    /// How often the watcher reads it.
+    watch_every: Duration,
+}
+
+impl EngineOptions {
+    /// A run's options: the machine's own interfaces, read every [`WATCH_EVERY`].
+    pub fn new(offline: bool) -> EngineOptions {
+        EngineOptions {
+            offline,
+            interfaces: Arc::new(SystemInterfaces),
+            watch_every: WATCH_EVERY,
+        }
+    }
+
+    /// The same options with a list a test controls, read every `every` instead of every five seconds.
+    /// Needs the `test-support` feature.
+    #[cfg(feature = "test-support")]
+    pub fn with_interfaces(
+        mut self,
+        interfaces: Arc<dyn Interfaces>,
+        every: Duration,
+    ) -> EngineOptions {
+        self.interfaces = interfaces;
+        self.watch_every = every;
+        self
+    }
+
+    /// Where the interface list comes from.
+    pub fn interfaces(&self) -> &Arc<dyn Interfaces> {
+        &self.interfaces
+    }
+
+    /// How often the watcher reads it.
+    pub fn watch_every(&self) -> Duration {
+        self.watch_every
+    }
+}
+
+impl Default for EngineOptions {
+    /// Online, on the machine's own interfaces.
+    fn default() -> Self {
+        EngineOptions::new(false)
+    }
+}
+
+impl fmt::Debug for EngineOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EngineOptions")
+            .field("offline", &self.offline)
+            .field("watch_every", &self.watch_every)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether the engine can send from `ip`: the addresses fbt-lib refuses in `bind` are left out
+/// (unspecified, multicast, broadcast, IPv4-mapped IPv6, and link-local IPv6, which needs a scope the
+/// setting cannot carry).
+pub fn usable(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !(v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()),
+        IpAddr::V6(v6) => {
+            let link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            !(v6.is_unspecified()
+                || v6.is_multicast()
+                || link_local
+                || v6.to_ipv4_mapped().is_some())
+        }
+    }
+}
+
+/// The interface a run is bound to and the addresses of it the engine was last given.
+///
+/// `name: None` is no binding at all (any interface). With a name, `addresses` are the usable
+/// addresses of that interface in the list it was resolved against: empty when the interface is
+/// missing or carries nothing usable, which the engine takes as "send nothing".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Binding {
+    /// The interface's name, as configured.
+    pub name: Option<String>,
+    /// Its usable addresses.
+    pub addresses: Vec<IpAddr>,
+}
+
+impl Binding {
+    /// The binding `name` asks for in `list`.
+    pub fn resolve(name: Option<&str>, list: &[Interface]) -> Binding {
+        let Some(name) = name else {
+            return Binding::default();
+        };
+        let addresses = list
+            .iter()
+            .find(|interface| interface.name == name)
+            .map(|interface| {
+                interface
+                    .addresses
+                    .iter()
+                    .copied()
+                    .filter(|ip| usable(*ip))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Binding {
+            name: Some(name.to_string()),
+            addresses,
+        }
+    }
+
+    /// The engine's `bind` for this binding: `None` with no interface, the addresses (maybe none)
+    /// otherwise. Never `None` while a name is set.
+    pub fn bind(&self) -> Option<Vec<IpAddr>> {
+        self.name.as_ref().map(|_| self.addresses.clone())
+    }
+
+    /// Whether the interface is there with at least one usable address.
+    pub fn up(&self) -> bool {
+        !self.addresses.is_empty()
+    }
+}
+
+/// Whether `list` has an interface called `name`.
+pub fn exists(list: &[Interface], name: &str) -> bool {
+    list.iter().any(|interface| interface.name == name)
+}
+
+/// The names in `list`, display-safe, for a surface to offer.
+pub fn names(list: &[Interface]) -> Vec<String> {
+    list.iter()
+        .map(|interface| fbt::display_safe(&interface.name, fbt::MAX_DISPLAY_CHARS))
+        .collect()
+}
+
+/// `list` as a surface may show it: every name display-safe.
+pub fn display_safe(list: Vec<Interface>) -> Vec<Interface> {
+    list.into_iter()
+        .map(|interface| Interface {
+            name: fbt::display_safe(&interface.name, fbt::MAX_DISPLAY_CHARS),
+            addresses: interface.addresses,
+        })
+        .collect()
+}
+
+/// The line a run shows while its interface is away.
+pub fn waiting_for(name: &str) -> String {
+    format!(
+        "Waiting for {}: no traffic until it is back",
+        fbt::display_safe(name, fbt::MAX_DISPLAY_CHARS)
+    )
+}
+
+/// The port the base listens on: the first listen address's, 0 (the system picks) when it has none.
+fn port_of(base: &fbt::Settings) -> u16 {
+    base.listen_addrs.first().map_or(0, SocketAddr::port)
+}
+
+/// The engine's network settings, every override applied in the one order: `base` (what the config
+/// gives, before anything else), then `binding` (the interface's addresses as `bind` and as the listen
+/// addresses on the base's port), then the proxy rule ([`crate::proxy::network_for`]'s), then
+/// `offline`, which wins over everything: DHT, LSD, UPnP and NAT-PMP off, and one listen address on
+/// loopback (with `bind` on loopback too while an interface is configured, so `bind` is never `None`
+/// while a name is set).
+pub fn engine_network(
+    base: &fbt::Settings,
+    binding: &Binding,
+    proxy: Option<&ProxySetting>,
+    offline: bool,
+) -> fbt::NetworkSettings {
+    let port = port_of(base);
+    let mut network = base.network();
+    if let Some(bind) = binding.bind() {
+        network.listen_addrs = bind.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
+        network.bind = Some(bind);
+    }
+    apply_proxy(&mut network, proxy);
+    if offline {
+        network.dht_enabled = false;
+        network.enable_lsd = false;
+        network.enable_upnp = false;
+        network.enable_natpmp = false;
+        network.listen_addrs = vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)];
+        if network.bind.is_some() {
+            network.bind = Some(vec![Ipv4Addr::LOCALHOST.into()]);
+        }
+    }
+    network
+}
+
+/// `current` (what the engine holds now) with the binding's two fields - `bind` and the listen
+/// addresses - as [`engine_network`] gives them for `binding`, and everything else untouched: what the
+/// watcher applies when an interface's addresses change, so a watcher tick never moves the proxy or a
+/// switch.
+pub fn rebound(
+    current: &fbt::NetworkSettings,
+    base: &fbt::Settings,
+    binding: &Binding,
+    offline: bool,
+) -> fbt::NetworkSettings {
+    let wanted = engine_network(base, binding, None, offline);
+    let mut next = current.clone();
+    next.bind = wanted.bind;
+    next.listen_addrs = wanted.listen_addrs;
+    next
+}
+
+/// Lists the interfaces every `every` and hands each list to `lists`, on a task of its own.
+///
+/// The first list goes out one period after the start (the start resolved the binding from a list of
+/// its own). The list is read on the blocking pool, since asking the system is a system call. The task
+/// ends when every receiver is gone; a run aborts it and awaits it at shutdown, beside the seeding task.
+/// It never applies anything itself: the owner of the engine does, under the same lock or in the same
+/// task its saves use.
+pub fn spawn_watcher(
+    interfaces: Arc<dyn Interfaces>,
+    every: Duration,
+    lists: watch::Sender<Vec<Interface>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The interval's first tick is at once; the start has just resolved its own list.
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            if lists.is_closed() {
+                return;
+            }
+            let source = Arc::clone(&interfaces);
+            let Ok(list) = tokio::task::spawn_blocking(move || source.list()).await else {
+                continue;
+            };
+            // Every tick goes out, changed or not: the owner compares against what the engine holds,
+            // so a change the engine could not take is tried again on the next tick.
+            lists.send_replace(list);
+        }
+    })
+}
+
+/// Lists the interfaces on the blocking pool: what a save and a route ask before they decide. A pool
+/// that would not run the call answers an empty list.
+pub async fn list_now(interfaces: &Arc<dyn Interfaces>) -> Vec<Interface> {
+    let source = Arc::clone(interfaces);
+    tokio::task::spawn_blocking(move || source.list())
+        .await
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().expect("an address")
+    }
+
+    #[test]
+    fn link_local_and_unusable_addresses_are_left_out() {
+        let list = vec![Interface {
+            name: "wg0".to_string(),
+            addresses: vec![
+                ip("10.0.0.2"),
+                ip("fe80::1"),
+                ip("fd00::2"),
+                ip("::ffff:10.0.0.3"),
+                ip("0.0.0.0"),
+            ],
+        }];
+        let binding = Binding::resolve(Some("wg0"), &list);
+        assert_eq!(binding.addresses, vec![ip("10.0.0.2"), ip("fd00::2")]);
+    }
+
+    #[test]
+    fn a_missing_interface_binds_to_nothing_never_to_none() {
+        let binding = Binding::resolve(Some("wg0"), &[]);
+        assert_eq!(binding.bind(), Some(vec![]));
+        let mut base = fbt::Settings::default();
+        base.listen_addrs = vec!["0.0.0.0:6881".parse().expect("an address")];
+        let network = engine_network(&base, &binding, None, false);
+        assert_eq!(network.bind, Some(vec![]));
+        assert!(network.listen_addrs.is_empty());
+        let offline = engine_network(&base, &binding, None, true);
+        assert_eq!(offline.bind, Some(vec![ip("127.0.0.1")]));
+        assert_eq!(
+            offline.listen_addrs,
+            vec!["127.0.0.1:6881".parse::<SocketAddr>().expect("an address")]
+        );
+    }
+
+    #[test]
+    fn no_interface_leaves_the_base_alone() {
+        let base = fbt::Settings::default();
+        let network = engine_network(&base, &Binding::default(), None, false);
+        assert_eq!(network.bind, None);
+        assert_eq!(network.listen_addrs, base.listen_addrs);
+    }
+
+    #[test]
+    fn offline_wins_over_the_switches() {
+        let mut base = fbt::Settings::default();
+        base.dht_enabled = true;
+        base.enable_lsd = true;
+        base.enable_upnp = true;
+        base.enable_natpmp = true;
+        let network = engine_network(&base, &Binding::default(), None, true);
+        assert!(!network.dht_enabled && !network.enable_lsd);
+        assert!(!network.enable_upnp && !network.enable_natpmp);
+        assert!(
+            network
+                .listen_addrs
+                .iter()
+                .all(|addr| addr.ip().is_loopback())
+        );
+    }
+
+    #[test]
+    fn hostile_names_are_display_safe() {
+        let list = vec![Interface {
+            name: "wg0\u{1b}[31mred".to_string(),
+            addresses: vec![],
+        }];
+        assert!(names(&list).iter().all(|name| !name.contains('\u{1b}')));
+        assert!(!waiting_for("a\u{7}b").contains('\u{7}'));
+    }
+}

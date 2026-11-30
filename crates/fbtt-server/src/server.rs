@@ -29,7 +29,7 @@ use fbt::{SessionError, Settings};
 use fbt_api::{ApiConfig, ApiError, ApiServer, Auth};
 use fbtt_core::downloads::Automation;
 use fbtt_core::engine::SAVE_EVERY;
-use fbtt_core::{Config, Engine, LibraryLock, Notice, Paths};
+use fbtt_core::{Config, Engine, EngineOptions, LibraryLock, Notice, Paths};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -183,6 +183,13 @@ pub struct Server {
     /// and it ends on its own once the loop's sender is gone, so this cannot wait on anything that is not
     /// already running.
     alt_edges: JoinHandle<()>,
+    /// The interface watcher ([`fbtt_core::interfaces::spawn_watcher`]): it lists the machine's
+    /// interfaces every few seconds. Aborted and awaited in [`shutdown`](Self::shutdown) beside the
+    /// seeding task.
+    watcher: JoinHandle<()>,
+    /// The task that applies the watcher's lists through [`routes::Shared::rebind`], under the config
+    /// lock. Awaited after the watcher is aborted; it ends by itself once the watcher's sender is gone.
+    rebinding: JoinHandle<()>,
 }
 
 impl Server {
@@ -205,7 +212,15 @@ impl Server {
         paths: &Paths,
         lock: LibraryLock,
     ) -> Result<Self, ServerError> {
-        Self::build(config.settings_before_proxy(), config, paths, lock, None).await
+        Self::build(
+            config.settings_before_proxy(),
+            config,
+            paths,
+            lock,
+            None,
+            EngineOptions::default(),
+        )
+        .await
     }
 
     /// [`start`](Self::start) with the engine's settings given rather than taken from the config.
@@ -231,7 +246,33 @@ impl Server {
         paths: &Paths,
         lock: LibraryLock,
     ) -> Result<Self, ServerError> {
-        Self::build(settings, config, paths, lock, None).await
+        Self::build(
+            settings,
+            config,
+            paths,
+            lock,
+            None,
+            EngineOptions::default(),
+        )
+        .await
+    }
+
+    /// [`start_with_settings`](Self::start_with_settings) with the run's options: `serve --offline`
+    /// (discovery and port forwarding off and every socket on loopback, over every saved setting and on
+    /// every later change), and where the interface list comes from. `serve` starts here in every build,
+    /// with `offline` false in a release build.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`start`](Self::start).
+    pub async fn start_with_options(
+        settings: Settings,
+        config: Config,
+        paths: &Paths,
+        lock: LibraryLock,
+        options: EngineOptions,
+    ) -> Result<Self, ServerError> {
+        Self::build(settings, config, paths, lock, None, options).await
     }
 
     /// [`start_with_settings`](Self::start_with_settings) with the alt-speed scheduler's tick and
@@ -251,7 +292,17 @@ impl Server {
     where
         C: Fn() -> (fbtt_core::Day, fbtt_core::ClockTime) + Send + 'static,
     {
-        Self::build_with_clock(settings, config, paths, lock, None, tick, clock).await
+        Self::build_with_clock(
+            settings,
+            config,
+            paths,
+            lock,
+            None,
+            tick,
+            clock,
+            EngineOptions::default(),
+        )
+        .await
     }
 
     /// The engine the desktop app starts for its own window: [`start_with_settings`](Self::start_with_settings)
@@ -279,7 +330,15 @@ impl Server {
         if access.launch_secret.chars().count() < MIN_LAUNCH_SECRET_CHARS {
             return Err(ServerError::LaunchSecret);
         }
-        Self::build(settings, config, paths, lock, Some(access)).await
+        Self::build(
+            settings,
+            config,
+            paths,
+            lock,
+            Some(access),
+            EngineOptions::default(),
+        )
+        .await
     }
 
     /// The three starts, which differ only in where the settings came from and in the desktop
@@ -291,6 +350,7 @@ impl Server {
         paths: &Paths,
         lock: LibraryLock,
         desktop: Option<DesktopAccess>,
+        options: EngineOptions,
     ) -> Result<Self, ServerError> {
         Self::build_with_clock(
             settings,
@@ -300,6 +360,7 @@ impl Server {
             desktop,
             fbtt_core::alt_speed::SCHEDULER_TICK,
             fbtt_core::alt_speed::clock_now,
+            options,
         )
         .await
     }
@@ -308,6 +369,8 @@ impl Server {
     /// minute and [`fbtt_core::alt_speed::clock_now`], and the `test-support` constructor starts a
     /// server on a test's short tick and moving clock, so schedule edges land on the next reading
     /// rather than on the next real minute (see [`fbtt_core::alt_speed::spawn`]).
+    // Each argument is one thing a start hands over once.
+    #[allow(clippy::too_many_arguments)]
     async fn build_with_clock<C>(
         settings: Settings,
         config: Config,
@@ -316,6 +379,7 @@ impl Server {
         desktop: Option<DesktopAccess>,
         tick: Duration,
         clock: C,
+        options: EngineOptions,
     ) -> Result<Self, ServerError>
     where
         C: Fn() -> (fbtt_core::Day, fbtt_core::ClockTime) + Send + 'static,
@@ -407,8 +471,24 @@ impl Server {
                 setting.username = None;
             }
         }
-        fbtt_core::apply_to_settings(&mut settings, proxy.as_ref());
+        // The overrides in the one order every path uses ([`fbtt_core::engine_network`]): the interface
+        // binding from the list the machine has now, the proxy, then `--offline`. A configured interface
+        // that is missing binds the engine to nothing: the server starts and sends nothing.
+        let interfaces = Arc::clone(options.interfaces());
+        let list = fbtt_core::interfaces::list_now(&interfaces).await;
+        let binding = fbtt_core::Binding::resolve(config.privacy.interface.as_deref(), &list);
+        settings.set_network(fbtt_core::engine_network(
+            &base_settings,
+            &binding,
+            proxy.as_ref(),
+            options.offline,
+        ));
         drop(proxy);
+        if let Some(name) = binding.name.as_deref()
+            && !binding.up()
+        {
+            tracing::warn!("{}", fbtt_core::interfaces::waiting_for(name));
+        }
         settings.set_seed_limits(fbt::SeedLimits::default());
         let (mut engine, start_problems) = Engine::start(settings, paths, lock)
             .await
@@ -485,7 +565,30 @@ impl Server {
             automation,
             alt_updates_tx,
             seeding_tx,
+            &options,
+            binding,
         ));
+
+        // The interface watcher lists; the task below applies each list under the config lock, the way
+        // a save applies, so the two never race. It ends by itself once the watcher (the only sender) is
+        // gone.
+        let (lists_tx, mut lists_rx) = tokio::sync::watch::channel(list);
+        let watcher =
+            fbtt_core::interfaces::spawn_watcher(interfaces, options.watch_every(), lists_tx);
+        // A weak handle: a server dropped without `shutdown` lets go of its state, this task ends at the
+        // next list, and the watcher with it once its receiver is gone.
+        let rebinding = {
+            let shared = Arc::downgrade(&shared);
+            tokio::spawn(async move {
+                while lists_rx.changed().await.is_ok() {
+                    let list = lists_rx.borrow_and_update().clone();
+                    let Some(shared) = shared.upgrade() else {
+                        return;
+                    };
+                    shared.rebind(list).await;
+                }
+            })
+        };
 
         // An edge the window computed is applied by the same code a hand on the switch drives, through the
         // same write: the loop never touches the file or the engine itself, so a schedule flip and a browser
@@ -568,6 +671,8 @@ impl Server {
             alt_speed,
             seeding,
             alt_edges,
+            watcher,
+            rebinding,
         })
     }
 
@@ -710,6 +815,8 @@ impl Server {
             alt_speed,
             seeding,
             alt_edges,
+            watcher,
+            rebinding,
         } = self;
         shared.automation().shutdown();
         api.shutdown().await;
@@ -724,6 +831,11 @@ impl Server {
         // being saved and closed.
         seeding.abort();
         let _ = seeding.await;
+        // The watcher too: nothing rebinds a session being written out. The task applying its lists
+        // finishes the one it took, if any, and ends with the watcher's sender.
+        watcher.abort();
+        let _ = watcher.await;
+        let _ = rebinding.await;
         let _ = alt_edges.await;
         // The save task's cue to do the last one. A full queue means it has already been told, or the
         // task is gone; either way the send has nothing to wait for.

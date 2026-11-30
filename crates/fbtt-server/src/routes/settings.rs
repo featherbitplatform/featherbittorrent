@@ -49,12 +49,14 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderMap, StatusCode};
 use fbt::{RateLimit, Session, SessionError};
 use fbtt_core::fs_list::inside_roots;
+use fbtt_core::interfaces::{Interface, list_now, waiting_for};
 use fbtt_core::proxy::ProxyHealth;
 use fbtt_core::{
-    AltSpeedConfig, Config, ConnectionChange, ConnectionView, DownloadsChange, DownloadsView,
-    LiveLimits, OnCompleteView, ProxyChange, ProxyProblem, ProxySetting, ProxyType, ProxyView,
-    SeedingConfig, SettingsProblem, SettingsView, next_base, port_change, port_not_free,
-    validate_alt_speed, validate_connection, validate_downloads, validate_seeding,
+    AltSpeedConfig, Binding, Config, ConnectionChange, ConnectionView, DownloadsChange,
+    DownloadsView, LiveLimits, OnCompleteView, PrivacyConfig, PrivacyView, ProxyChange,
+    ProxyProblem, ProxySetting, ProxyType, ProxyView, SeedingConfig, SettingsProblem, SettingsView,
+    engine_network, next_base, port_change, port_not_free, privacy_base, validate_alt_speed,
+    validate_connection, validate_downloads, validate_privacy, validate_seeding,
 };
 use serde::Deserialize;
 
@@ -390,6 +392,8 @@ pub(super) async fn put_proxy(
                     applying.session(),
                     engine.as_ref(),
                     &base,
+                    &applying.binding(),
+                    applying.offline(),
                 )
                 .await
                 else {
@@ -642,6 +646,12 @@ async fn view(
             encryption: config.connection.encryption,
             incoming_off_for_proxy: config.proxy.as_ref().is_some_and(|proxy| proxy.is_set()),
         },
+        privacy: PrivacyView::read(
+            &config.privacy,
+            shared.session(),
+            &shared.binding(),
+            &list_now(shared.interfaces()).await,
+        ),
     })
 }
 
@@ -813,6 +823,8 @@ pub(super) async fn put_connection(
                 let connection = config.connection;
                 let proxy = config.proxy.clone();
                 let listen_port = config.listen_port;
+                // PEX is the privacy section's: the value the file now holds, never reset here.
+                let pex = config.privacy.pex;
                 async move {
                     // What the engine was last given, not the file: every save of any section reads the
                     // file back into the current config, so after a hand edit of the port the file's
@@ -830,8 +842,12 @@ pub(super) async fn put_connection(
                     // The engine's own connection settings, before the change, so a failed limits step can
                     // put them back: the PEX switch lives in this value and is not this save's to move.
                     let before = session.connection_settings();
+                    // The overrides in the one order: the interface binding the engine is on, the proxy,
+                    // then `--offline`, which keeps forwarding off whatever this save turned on.
+                    let binding = applying_for_apply.binding();
+                    let offline = applying_for_apply.offline();
                     let network_applied = session
-                        .set_network_settings(fbtt_core::network_for(proxy.as_ref(), &next))
+                        .set_network_settings(engine_network(&next, &binding, proxy.as_ref(), offline))
                         .await;
                     let mut error_line = String::new();
                     // A bind failure is the one engine error that is a fact about the port, and the
@@ -856,13 +872,19 @@ pub(super) async fn put_connection(
                         current.max_peers_global = connection.max_connections;
                         current.max_peers_per_torrent = connection.max_connections_per_torrent;
                         current.encryption = connection.encryption.policy();
+                        current.pex_enabled = pex;
                         if let Err(error) = session.set_connection_settings(current).await {
                             error_line = clean(&error.to_string());
                             // The network step succeeded and the engine is on the new network: put it
                             // back, best effort, alongside the connection settings read before the change.
                             let base = applying_for_apply.base_settings();
                             if let Err(e) = session
-                                .set_network_settings(fbtt_core::network_for(proxy.as_ref(), &base))
+                                .set_network_settings(engine_network(
+                                    &base,
+                                    &binding,
+                                    proxy.as_ref(),
+                                    offline,
+                                ))
                                 .await
                             {
                                 tracing::warn!(error = %e, "the connection rollback could not restore the engine");
@@ -904,6 +926,148 @@ pub(super) async fn put_connection(
                         )
                     };
                     Err(error)
+                }
+            },
+        )
+        .await
+        .map_err(|error| error.named(CONFIG_UNREADABLE))?;
+    Ok(Json(view(&shared, &config, &headers).await?))
+}
+
+/// `GET /api/v1/settings/interfaces`: the network interfaces the engine's machine has now, each with its
+/// addresses (`[{"name": "...", "addresses": ["..."]}]`), names display-safe: what a surface offers
+/// beside `Any` for the Privacy section's interface.
+pub(super) async fn get_interfaces(State(shared): State<Arc<Shared>>) -> Json<Vec<Interface>> {
+    Json(fbtt_core::interfaces::display_safe(
+        list_now(shared.interfaces()).await,
+    ))
+}
+
+/// `PUT /api/v1/settings/privacy`: the DHT, PEX and local peer discovery switches, the network interface
+/// and the blocklist's source, saved to `config.yaml` and applied to the running engine without a
+/// restart, answered as the view the save left behind.
+///
+/// Checked first: an interface this machine does not have is `400 invalid_setting`
+/// (`No such network interface on this machine.`), and nothing is written. Then, under the config lock:
+/// the file; the network (the two discovery switches, the interface binding from the list the machine
+/// has now and the listen addresses it implies, with the proxy rule and `--offline` applied after them,
+/// so they win); PEX; and only then the base and the binding this run derives later changes over.
+/// Limits and encryption are not touched.
+///
+/// The network step is the one that can fail. A refusal that left the engine as it was puts the file
+/// back and answers `500 privacy_not_applied` with the engine's reason. A change that binds to an
+/// interface fails closed instead: the engine keeps the value it was asked for and sends nothing until
+/// it can build its network on it. The file then keeps the new section too, since that is what the
+/// engine holds, and the answer is `500 interface_not_applied` saying no traffic goes out until then.
+/// Which of the two happened is read back from the engine.
+pub(super) async fn put_privacy(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    given: Result<Json<PrivacyConfig>, JsonRejection>,
+) -> Result<Json<SettingsView>, RouteError> {
+    let Json(change) = given?;
+    let list = list_now(shared.interfaces()).await;
+    if let Err(problem) = validate_privacy(&change, &list) {
+        return Err(problem_error(problem));
+    }
+    let previous: Arc<Mutex<Option<PrivacyConfig>>> = Arc::default();
+    let previous_for_change = Arc::clone(&previous);
+    let applying = Arc::clone(&shared);
+    let saved = change.clone();
+    let config = shared
+        .write_config_running(
+            move |mut config| async move {
+                *locked(&previous_for_change) = Some(config.privacy.clone());
+                config.privacy = saved;
+                Ok(config)
+            },
+            move |config: &Config| {
+                let proxy = config.proxy.clone();
+                async move {
+                    let session = applying.session().clone();
+                    // The list again, now that the lock is held: what the engine is bound to is the
+                    // interface as it is at this moment.
+                    let list = list_now(applying.interfaces()).await;
+                    let binding = Binding::resolve(change.interface.as_deref(), &list);
+                    let old_base = applying.base_settings();
+                    let old_binding = applying.binding();
+                    let next = privacy_base(&old_base, &change);
+                    let offline = applying.offline();
+                    let asked = engine_network(&next, &binding, proxy.as_ref(), offline);
+                    let before = session.connection_settings();
+                    let mut error_line = None;
+                    if let Err(error) = session.set_network_settings(asked.clone()).await {
+                        let reason = clean(&error.to_string());
+                        tracing::warn!(error = %reason, "the privacy settings could not be applied to the engine");
+                        if session.network_settings() == asked {
+                            // Failed closed: the engine holds the binding it was asked for and sends
+                            // nothing until it can build its network on it. That is the setting in
+                            // force, so the file keeps it.
+                            applying.set_base_settings(next);
+                            applying.set_binding(binding);
+                            let mut connection = session.connection_settings();
+                            connection.pex_enabled = change.pex;
+                            if let Err(e) = session.set_connection_settings(connection).await {
+                                tracing::warn!(error = %e, "the PEX switch could not be applied");
+                            }
+                            let name = change.interface.as_deref().unwrap_or_default();
+                            return Err(RouteError::new(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "interface_not_applied",
+                                format!("{} The engine's reason: {reason}", waiting_for(name)),
+                            ));
+                        }
+                        error_line = Some(reason);
+                    } else {
+                        let mut connection = session.connection_settings();
+                        connection.pex_enabled = change.pex;
+                        if let Err(error) = session.set_connection_settings(connection).await {
+                            error_line = Some(clean(&error.to_string()));
+                            // The network had changed: put it back, best effort, as it was.
+                            if let Err(e) = session
+                                .set_network_settings(engine_network(
+                                    &old_base,
+                                    &old_binding,
+                                    proxy.as_ref(),
+                                    offline,
+                                ))
+                                .await
+                            {
+                                tracing::warn!(error = %e, "the privacy rollback could not restore the engine");
+                            }
+                            if let Err(e) = session.set_connection_settings(before).await {
+                                tracing::warn!(error = %e, "the privacy rollback could not restore the engine");
+                            }
+                        }
+                    }
+                    let Some(error_line) = error_line else {
+                        if let Some(name) = binding.name.as_deref()
+                            && !binding.up()
+                        {
+                            tracing::warn!("{}", waiting_for(name));
+                        }
+                        applying.set_base_settings(next);
+                        applying.set_binding(binding);
+                        return Ok(());
+                    };
+                    // The engine kept what it had: so do the file and this run's view.
+                    let privacy = locked(&previous)
+                        .clone()
+                        .expect("the change step ran");
+                    let rollback = applying
+                        .rewrite_from_apply(move |config| config.privacy = privacy)
+                        .await;
+                    let line = match rollback {
+                        Ok(()) => error_line,
+                        Err(reason) => {
+                            format!("{error_line} The file could not be put back: {reason}")
+                        }
+                    };
+                    Err(RouteError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "privacy_not_applied",
+                        line,
+                    ))
                 }
             },
         )

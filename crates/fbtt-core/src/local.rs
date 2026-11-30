@@ -29,17 +29,24 @@ use crate::client::{
     LiveLimits, Notice, PlaySource, SettingsChange, SettingsCommand, SettingsState, Snapshot,
     TorrentId, TorrentRow, Totals,
 };
-use crate::config::{Config, ConfigError, ConfigLoad, Limits, Schedule, SeedingConfig};
+use crate::config::{
+    Config, ConfigError, ConfigLoad, Limits, PrivacyConfig, Schedule, SeedingConfig,
+};
 use crate::downloads::{Automation, AutomationHandle};
 use crate::engine::{Engine, SAVE_EVERY, map, prefer_for_playback};
 use crate::fs_list;
+use crate::interfaces::{
+    Binding, EngineOptions, Interface, Interfaces, engine_network, list_now, rebound,
+    spawn_watcher, waiting_for,
+};
 use crate::lock::LibraryLock;
 use crate::paths::Paths;
-use crate::proxy::{apply_now, apply_to_settings, network_for, not_applied, not_rolled_back};
+use crate::proxy::{apply_now, not_applied, not_rolled_back};
 use crate::settings::{
     AltSpeedView, ConnectionChange, ConnectionView, DownloadsChange, DownloadsView, OnCompleteView,
-    PasswordStorage, ProxyChange, ProxyView, SeedingView, SettingsView, next_base, port_change,
-    port_not_free, validate_alt_speed, validate_connection, validate_downloads, validate_seeding,
+    PasswordStorage, PrivacyView, ProxyChange, ProxyView, SeedingView, SettingsView, next_base,
+    port_change, port_not_free, privacy_base, validate_alt_speed, validate_connection,
+    validate_downloads, validate_privacy, validate_seeding,
 };
 use crate::stream::local::{Choice, LocalEndpoint, choose_file, local_source};
 
@@ -90,7 +97,14 @@ impl LocalBackend {
         // `crate::downloads`).
         // The settings before the proxy: `spawn` applies the config's proxy itself and keeps these as the
         // base a proxy changed at runtime is derived over.
-        let (client, task, ..) = spawn(config.settings_before_proxy(), config, paths, lock).await?;
+        let (client, task, ..) = spawn(
+            config.settings_before_proxy(),
+            config,
+            paths,
+            lock,
+            EngineOptions::default(),
+        )
+        .await?;
         Ok((client, task))
     }
 
@@ -106,7 +120,8 @@ impl LocalBackend {
         paths: &Paths,
         lock: LibraryLock,
     ) -> Result<(Client, JoinHandle<Result<(), String>>), SessionError> {
-        let (client, task, ..) = spawn(settings, config, paths, lock).await?;
+        let (client, task, ..) =
+            spawn(settings, config, paths, lock, EngineOptions::default()).await?;
         Ok((client, task))
     }
 
@@ -129,7 +144,29 @@ impl LocalBackend {
         ),
         SessionError,
     > {
-        spawn(settings, config, paths, lock).await
+        spawn(settings, config, paths, lock, EngineOptions::default()).await
+    }
+
+    /// [`start_for_test`](Self::start_for_test) with the run's options given: `--offline`, and an
+    /// interface list the test controls, read by the watcher on the test's own short period (see
+    /// [`EngineOptions::with_interfaces`]). Needs the `test-support` feature.
+    #[cfg(feature = "test-support")]
+    pub async fn start_for_test_with_options(
+        settings: Settings,
+        config: Config,
+        paths: &Paths,
+        lock: LibraryLock,
+        options: EngineOptions,
+    ) -> Result<
+        (
+            Client,
+            JoinHandle<Result<(), String>>,
+            Session,
+            AutomationHandle,
+        ),
+        SessionError,
+    > {
+        spawn(settings, config, paths, lock, options).await
     }
 
     /// [`start_for_test`](Self::start_for_test) with the alt-speed scheduler's tick and clock
@@ -156,7 +193,16 @@ impl LocalBackend {
     where
         C: Fn() -> (crate::Day, crate::ClockTime) + Send + 'static,
     {
-        spawn_with_clock(settings, config, paths, lock, tick, clock).await
+        spawn_with_clock(
+            settings,
+            config,
+            paths,
+            lock,
+            tick,
+            clock,
+            EngineOptions::default(),
+        )
+        .await
     }
 }
 
@@ -168,6 +214,7 @@ async fn spawn(
     config: Config,
     paths: &Paths,
     lock: LibraryLock,
+    options: EngineOptions,
 ) -> Result<
     (
         Client,
@@ -184,6 +231,7 @@ async fn spawn(
         lock,
         crate::alt_speed::SCHEDULER_TICK,
         crate::alt_speed::clock_now,
+        options,
     )
     .await
 }
@@ -204,6 +252,7 @@ async fn spawn_with_clock<C>(
     lock: LibraryLock,
     tick: Duration,
     clock: C,
+    options: EngineOptions,
 ) -> Result<
     (
         Client,
@@ -223,9 +272,21 @@ where
     // The settings as handed in are the base a proxy changed at runtime is derived over; the engine
     // starts on them with this config's proxy applied, so a run never starts on a proxy-less session
     // because a caller forgot to apply one.
+    //
+    // The overrides go on in the one order every path uses (`crate::interfaces::engine_network`): the
+    // interface binding from the list the machine has now, the proxy, then `--offline`. A configured
+    // interface that is missing binds the engine to nothing, so the run starts and sends nothing.
     let base_settings = settings.clone();
+    let interfaces = Arc::clone(options.interfaces());
+    let list = list_now(&interfaces).await;
+    let binding = Binding::resolve(config.privacy.interface.as_deref(), &list);
     let mut settings = settings;
-    apply_to_settings(&mut settings, config.proxy.as_ref());
+    settings.set_network(engine_network(
+        &base_settings,
+        &binding,
+        config.proxy.as_ref(),
+        options.offline,
+    ));
     settings.set_seed_limits(fbt::SeedLimits::default());
     let (mut engine, problems) = Engine::start(settings, paths, lock).await?;
 
@@ -254,6 +315,11 @@ where
     // add, which is how many there can be.
     for notice in problems {
         let _ = channels.notices.try_send(notice);
+    }
+    if let Some(name) = binding.name.as_deref()
+        && !binding.up()
+    {
+        let _ = channels.notices.try_send(Notice::Error(waiting_for(name)));
     }
     // A save that leaves a torrent out says so torrent by torrent, and those lines belong on the
     // screen beside everything else this backend reports.
@@ -308,9 +374,19 @@ where
         )));
     }
 
+    // The interface watcher, beside the scheduler and stopped the same way. It only lists; this task
+    // applies, between commands, so a watcher tick and a save never interleave.
+    let (lists_tx, interface_lists) = watch::channel(list);
+    let watcher = spawn_watcher(Arc::clone(&interfaces), options.watch_every(), lists_tx);
+
     let backend = Backend {
         engine,
         base_settings,
+        offline: options.offline,
+        interfaces,
+        binding,
+        interface_lists,
+        watcher,
         config,
         paths: paths.clone(),
         watching: None,
@@ -438,6 +514,19 @@ struct Backend {
     /// runtime is derived over ([`crate::proxy::network_for`]), so removing one brings back the
     /// switches it had turned off.
     base_settings: Settings,
+    /// `--offline`: discovery and port forwarding off and every socket on loopback, over everything.
+    offline: bool,
+    /// Where the interface list comes from: the machine's, or a test's.
+    interfaces: Arc<dyn Interfaces>,
+    /// The interface this run is bound to (the running privacy section's) and the addresses of it the
+    /// engine was last given. Changed only by a privacy save and by the watcher's lists, both in this
+    /// task.
+    binding: Binding,
+    /// The watcher's lists, newest last; `None` once the watcher has stopped for good.
+    interface_lists: watch::Receiver<Vec<Interface>>,
+    /// The interface watcher ([`crate::interfaces::spawn_watcher`]), aborted and awaited on the way
+    /// out like the seeding task.
+    watcher: JoinHandle<()>,
     /// What the run started with, its download folder already rooted in the library
     /// (see [`Config::resolve`]), kept current so a missing config file has something
     /// sensible to fall back to.
@@ -521,6 +610,8 @@ impl Backend {
                 /// piece of news, and it takes the same path a hand on the switch takes (see
                 /// [`Backend::set_alt_speed`]).
                 AltSpeed(bool),
+                /// The watcher listed the interfaces again.
+                Interfaces,
             }
             let wake = tokio::select! {
                 command = commands.recv() => match command {
@@ -532,6 +623,14 @@ impl Backend {
                 // An edge from the scheduler. When the loop has stopped for good its sender is
                 // gone and this branch closes itself; nothing else ever sends here.
                 Some(active) = self.alt_edges.recv() => Wake::AltSpeed(active),
+                // A list from the watcher. Once the watcher is gone its sender is too, `changed`
+                // answers an error at once, and the branch is switched off rather than spun on.
+                changed = self.interface_lists.changed(), if !self.watcher.is_finished() => {
+                    match changed {
+                        Ok(()) => Wake::Interfaces,
+                        Err(_) => Wake::Tick,
+                    }
+                }
                 _ = tick.tick() => Wake::Tick,
                 _ = save.tick() => Wake::Save,
             };
@@ -561,6 +660,9 @@ impl Backend {
                     self.seeding_tx = None;
                     self.seeding.abort();
                     let _ = (&mut self.seeding).await;
+                    // The watcher goes the same way: nothing rebinds a session being saved and closed.
+                    self.watcher.abort();
+                    let _ = (&mut self.watcher).await;
                     if let Some(endpoint) = self.stream.take() {
                         endpoint.shutdown().await;
                     }
@@ -568,6 +670,7 @@ impl Backend {
                 }
                 Wake::Command(command) => self.handle(command).await,
                 Wake::AltSpeed(active) => self.set_alt_speed(active).await,
+                Wake::Interfaces => self.rebind().await,
                 Wake::Tick => {}
                 Wake::Save => {
                     if let Some(problem) = self.engine.save_periodic().await {
@@ -845,6 +948,12 @@ impl Backend {
                     self.notify(Notice::Info(SAVED.to_owned()));
                 }
             }
+            SettingsCommand::Save(SettingsChange::Privacy(change)) => {
+                self.settings_loaded = true;
+                if self.save_privacy(change).await {
+                    self.notify(Notice::Info(SAVED.to_owned()));
+                }
+            }
         }
     }
 
@@ -890,6 +999,8 @@ impl Backend {
             self.engine.session(),
             resolved.as_ref(),
             &self.base_settings,
+            &self.binding,
+            self.offline,
         )
         .await;
         let Err(problem) = applied else {
@@ -1042,7 +1153,12 @@ impl Backend {
             ),
         );
         let network_applied = session
-            .set_network_settings(network_for(self.config.proxy.as_ref(), &next))
+            .set_network_settings(engine_network(
+                &next,
+                &self.binding,
+                self.config.proxy.as_ref(),
+                self.offline,
+            ))
             .await;
         let mut error_line = String::new();
         if let Err(error) = network_applied {
@@ -1062,14 +1178,18 @@ impl Backend {
             connection.max_peers_global = change.max_connections;
             connection.max_peers_per_torrent = change.max_connections_per_torrent;
             connection.encryption = change.encryption.policy();
+            // PEX is the privacy section's: the run's own value, never reset by this save.
+            connection.pex_enabled = self.config.privacy.pex;
             if let Err(error) = session.set_connection_settings(connection).await {
                 error_line = map::clean(&error.to_string());
                 // The network step succeeded and the engine is on the new network: put it back, best
                 // effort, alongside the connection settings read before the change.
                 if let Err(e) = session
-                    .set_network_settings(network_for(
-                        self.config.proxy.as_ref(),
+                    .set_network_settings(engine_network(
                         &self.base_settings,
+                        &self.binding,
+                        self.config.proxy.as_ref(),
+                        self.offline,
                     ))
                     .await
                 {
@@ -1102,6 +1222,141 @@ impl Backend {
         };
         self.notify(Notice::Error(line));
         false
+    }
+
+    /// A privacy section saved: checked against the interfaces the machine has now, written, then
+    /// applied to the running engine - the network first (the DHT and local peer discovery switches,
+    /// the interface binding and the listen addresses it implies), then PEX - and only then stored as
+    /// what this run is on. The overrides go on in the one order ([`engine_network`]), so a proxy or
+    /// `--offline` still keeps off what they keep off. Limits and encryption are not touched.
+    ///
+    /// The network step is the one that can fail. When it fails and the engine kept what it had (a
+    /// refusal before anything changed), the file and this run's view go back, as for any refused save.
+    /// A change that binds to an interface fails closed instead: the engine keeps the value it was
+    /// asked for and sends nothing until it can build its network on it, so the save stands - the file
+    /// says what the engine holds - and the line says that nothing goes out until then. Which of the two
+    /// happened is read back from the engine, never assumed.
+    async fn save_privacy(&mut self, change: PrivacyConfig) -> bool {
+        let list = list_now(&self.interfaces).await;
+        if let Err(problem) = validate_privacy(&change, &list) {
+            self.notify(Notice::Error(problem.message().to_owned()));
+            return false;
+        }
+        let running = self.config.privacy.clone();
+        let saved = {
+            let change = change.clone();
+            self.save_config_with(move |config| {
+                let previous = config.privacy.clone();
+                config.privacy = change;
+                Ok(previous)
+            })
+            .await
+        };
+        let Some(previous) = saved else {
+            return false;
+        };
+        self.config.privacy = change.clone();
+        let session = self.engine.session().clone();
+        let next = privacy_base(&self.base_settings, &change);
+        let binding = Binding::resolve(change.interface.as_deref(), &list);
+        let asked = engine_network(&next, &binding, self.config.proxy.as_ref(), self.offline);
+        let before = session.connection_settings();
+        let mut error_line = None;
+        if let Err(error) = session.set_network_settings(asked.clone()).await {
+            let reason = map::clean(&error.to_string());
+            tracing::warn!(error = %reason, "the privacy settings could not be applied to the engine");
+            if session.network_settings() == asked {
+                // Failed closed: the engine holds the binding it was asked for and sends nothing until
+                // it can build its network on it. That is the setting in force, so it stays saved.
+                self.base_settings = next;
+                self.binding = binding;
+                let mut connection = session.connection_settings();
+                connection.pex_enabled = change.pex;
+                if let Err(e) = session.set_connection_settings(connection).await {
+                    tracing::warn!(error = %e, "the PEX switch could not be applied");
+                }
+                let name = change.interface.as_deref().unwrap_or_default();
+                self.notify(Notice::Error(format!(
+                    "{} The engine's reason: {reason}",
+                    waiting_for(name)
+                )));
+                return false;
+            }
+            error_line = Some(reason);
+        } else {
+            let mut connection = session.connection_settings();
+            connection.pex_enabled = change.pex;
+            if let Err(error) = session.set_connection_settings(connection).await {
+                error_line = Some(map::clean(&error.to_string()));
+                // The network had changed: put it back, best effort, as it was.
+                if let Err(e) = session
+                    .set_network_settings(engine_network(
+                        &self.base_settings,
+                        &self.binding,
+                        self.config.proxy.as_ref(),
+                        self.offline,
+                    ))
+                    .await
+                {
+                    tracing::warn!(error = %e, "the privacy rollback could not restore the engine");
+                }
+                if let Err(e) = session.set_connection_settings(before).await {
+                    tracing::warn!(error = %e, "the privacy rollback could not restore the engine");
+                }
+            }
+        }
+        let Some(error_line) = error_line else {
+            self.base_settings = next;
+            if let Some(name) = binding.name.as_deref()
+                && !binding.up()
+            {
+                self.notify(Notice::Error(waiting_for(name)));
+            }
+            self.binding = binding;
+            return true;
+        };
+        // The engine kept what it had: so do the file and this run's view.
+        self.config.privacy = running;
+        let rollback = self
+            .write_config_with(move |config| {
+                config.privacy = previous;
+                Ok(())
+            })
+            .await;
+        let line = match rollback {
+            Ok(()) => error_line,
+            Err(reason) => format!("{error_line} The file could not be put back: {reason}"),
+        };
+        self.notify(Notice::Error(line));
+        false
+    }
+
+    /// The watcher listed the interfaces: when the configured interface's addresses are not the ones
+    /// the engine holds, the engine is moved onto them - only `bind` and the listen addresses, nothing
+    /// else - and while it is missing, onto none. Runs in this task, between commands, and reads the
+    /// configured name now, so it never races a save. A change the engine could not take is tried again
+    /// with the next list, because the comparison is with what the engine holds.
+    async fn rebind(&mut self) {
+        let list = self.interface_lists.borrow_and_update().clone();
+        let next = Binding::resolve(self.config.privacy.interface.as_deref(), &list);
+        let Some(name) = next.name.clone() else {
+            self.binding = next;
+            return;
+        };
+        let session = self.engine.session().clone();
+        let current = session.network_settings();
+        let wanted = rebound(&current, &self.base_settings, &next, self.offline);
+        let went_away = self.binding.up() && !next.up();
+        self.binding = next;
+        if wanted == current {
+            return;
+        }
+        if let Err(e) = session.set_network_settings(wanted).await {
+            tracing::warn!(error = %e, "the engine could not move to the interface's new addresses");
+        }
+        if went_away {
+            self.notify(Notice::Error(waiting_for(&name)));
+        }
     }
 
     /// A downloads section saved: validated, then written, then applied, in that order, so a section the
@@ -1182,6 +1437,12 @@ impl Backend {
                     .as_ref()
                     .is_some_and(|proxy| proxy.is_set()),
             },
+            privacy: PrivacyView::read(
+                &self.config.privacy,
+                self.engine.session(),
+                &self.binding,
+                &self.interface_lists.borrow(),
+            ),
         }
     }
 

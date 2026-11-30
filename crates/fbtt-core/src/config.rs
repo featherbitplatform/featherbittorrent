@@ -606,6 +606,52 @@ impl ConnectionConfig {
     }
 }
 
+/// The privacy settings: the three discovery switches, the network interface traffic is bound to, and
+/// the blocklist's source.
+///
+/// The switches start from the engine's own values, read rather than written out, so a config written
+/// before this section existed runs exactly as it did. `interface` names the one network interface the
+/// engine sends and listens from (`None`: any); while that interface is missing the engine sends nothing
+/// at all. `blocklist` is a file path or an `http`/`https` address the blocklist is loaded from; this
+/// section only stores it. The whole section is left out of the file while it is the default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacyConfig {
+    /// Run a DHT node.
+    pub dht: bool,
+    /// Exchange peers with connected peers (PEX).
+    pub pex: bool,
+    /// Local peer discovery.
+    pub lsd: bool,
+    /// The network interface traffic is bound to, by name. `None`: any interface.
+    pub interface: Option<String>,
+    /// Where the blocklist is loaded from: a file path or an `http` or `https` address.
+    pub blocklist: Option<String>,
+}
+
+impl Default for PrivacyConfig {
+    /// The engine's own switches, no interface and no blocklist: the section a config has before
+    /// anybody has asked for privacy settings, and the one a config written before this feature
+    /// existed reads as.
+    fn default() -> Self {
+        let engine = fbt::Settings::default();
+        PrivacyConfig {
+            dht: engine.dht_enabled,
+            pex: engine.pex_enabled,
+            lsd: engine.enable_lsd,
+            interface: None,
+            blocklist: None,
+        }
+    }
+}
+
+impl PrivacyConfig {
+    /// Whether this is the whole default section, in which case a save leaves the `privacy:` key out.
+    fn is_default(&self) -> bool {
+        self == &PrivacyConfig::default()
+    }
+}
+
 /// Where downloads go besides the download folder, and what finishes one.
 ///
 /// The four settings the settings screen's Downloads section shows. Each is left out of the file until
@@ -854,6 +900,12 @@ pub struct Config {
     /// shape and its behaviour.
     #[serde(skip_serializing_if = "ConnectionConfig::is_default")]
     pub connection: ConnectionConfig,
+    /// The privacy settings: the DHT, PEX and local peer discovery switches, the network interface
+    /// traffic is bound to, and the blocklist's source. See [`PrivacyConfig`]. Left out of the file
+    /// entirely while it is the default section, so a config written before this feature existed keeps
+    /// its shape and its behaviour.
+    #[serde(skip_serializing_if = "PrivacyConfig::is_default")]
+    pub privacy: PrivacyConfig,
     /// The proxy every connection goes through, when one is set. Absent, or `type: none`, means no
     /// proxy and today's direct behaviour. See [`ProxySetting`].
     ///
@@ -964,6 +1016,8 @@ impl Config {
             // No connection settings either: the engine's own defaults are the section, exactly as
             // a run worked before this feature existed.
             connection: ConnectionConfig::default(),
+            // No privacy settings either: the engine's own switches, any interface, no blocklist.
+            privacy: PrivacyConfig::default(),
             // No proxy: every connection is made directly, exactly as before this setting existed.
             proxy: None,
             unknown_keys: BTreeMap::new(),
@@ -1234,10 +1288,15 @@ impl Config {
         settings.cache_size = self.cache_size_mib.saturating_mul(MIB);
         settings.enable_upnp = self.connection.upnp;
         settings.enable_natpmp = self.connection.natpmp;
-        // The two limits and the encryption policy, starting from the engine's own connection settings
-        // so the PEX switch keeps the engine's value: Task 8 owns it. A zero limit in a hand-edited
+        // The two discovery switches the privacy section owns. The interface binding is not here: it
+        // depends on the interfaces the machine has right now, so it is applied over these settings
+        // when an engine starts or changes ([`crate::interfaces::engine_network`]).
+        settings.dht_enabled = self.privacy.dht;
+        settings.enable_lsd = self.privacy.lsd;
+        // The two limits, the encryption policy and the PEX switch. A zero limit in a hand-edited
         // file falls back to the engine's, which is what the session must be able to start with.
         let mut connection = settings.connection();
+        connection.pex_enabled = self.privacy.pex;
         if self.connection.max_connections > 0 {
             connection.max_peers_global = self.connection.max_connections;
         }
@@ -1665,9 +1724,9 @@ mod tests {
     use super::{
         AltSpeedConfig, AuthConfig, BAD_CLOCK_TIME, BAD_FILE_SUFFIX, ClockTime, Config,
         ConfigError, ConfigLoad, ConnectionConfig, CookieSecure, DOWNLOADS_DIR_NAME, Day,
-        DeviceEntry, DownloadsConfig, Encryption, Limits, LogoSetting, PlayerConfig, Schedule,
-        SeedAction, SeedingConfig, ServerConfig, UserEntry, all_days, dynamic_port, suffixed,
-        user_download_dir, web_ui_env_override,
+        DeviceEntry, DownloadsConfig, Encryption, Limits, LogoSetting, PlayerConfig, PrivacyConfig,
+        Schedule, SeedAction, SeedingConfig, ServerConfig, UserEntry, all_days, dynamic_port,
+        suffixed, user_download_dir, web_ui_env_override,
     };
     use crate::paths::Paths;
     use crate::proxy::{ProxySetting, ProxyType};
@@ -2899,6 +2958,7 @@ mod tests {
             alt_speed: AltSpeedConfig::default(),
             seeding: SeedingConfig::default(),
             connection: ConnectionConfig::default(),
+            privacy: PrivacyConfig::default(),
             unknown_keys: Default::default(),
         };
         assert_eq!(
@@ -3891,6 +3951,53 @@ mod tests {
             ports, engine_ports,
             "the port is the file's own, as it always was"
         );
+    }
+
+    /// The privacy section round-trips through the file, and a default section is left out of it, so
+    /// a config written before this feature existed keeps its shape.
+    #[test]
+    fn privacy_round_trips_and_is_absent_when_default() {
+        let dir = ScratchDir::new("config-privacy");
+        let file = dir.path().join("config.yaml");
+        Config::default().save(&file).expect("save the default");
+        let written = fs::read_to_string(&file).expect("the file");
+        assert!(!written.contains("privacy"), "{written}");
+
+        let config = Config {
+            privacy: PrivacyConfig {
+                dht: false,
+                pex: false,
+                lsd: true,
+                interface: Some("wg0".to_string()),
+                blocklist: Some("/srv/blocklist.p2p".to_string()),
+            },
+            ..Config::default()
+        };
+        config.save(&file).expect("save the section");
+        let read = Config::load_for_edit(&file)
+            .expect("reads")
+            .expect("is there");
+        assert_eq!(read.privacy, config.privacy);
+        let settings = read.settings_before_proxy();
+        assert!(!settings.dht_enabled);
+        assert!(!settings.pex_enabled);
+        assert!(settings.enable_lsd);
+        assert_eq!(
+            settings.bind, None,
+            "the binding is applied over the base, not in it"
+        );
+    }
+
+    /// A config that names no `privacy:` section runs the engine's own discovery switches, as it did
+    /// before this section existed.
+    #[test]
+    fn a_file_without_privacy_keeps_the_engine_switches() {
+        let engine = fbt::Settings::default();
+        let settings = Config::default().settings_before_proxy();
+        assert_eq!(settings.dht_enabled, engine.dht_enabled);
+        assert_eq!(settings.enable_lsd, engine.enable_lsd);
+        assert_eq!(settings.pex_enabled, engine.pex_enabled);
+        assert_eq!(settings.bind, engine.bind);
     }
 
     /// A `max_connections: 0` a person left in the file is not a limit the session may refuse: it

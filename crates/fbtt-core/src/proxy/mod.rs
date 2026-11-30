@@ -388,11 +388,18 @@ impl fmt::Debug for ProxySetting {
 /// setting does not have to guess.
 pub fn network_for(proxy: Option<&ProxySetting>, base: &fbt::Settings) -> fbt::NetworkSettings {
     let mut network = base.network();
+    apply_proxy(&mut network, proxy);
+    network
+}
+
+/// The proxy rule of [`network_for`], applied to `network` in place: the step
+/// [`crate::interfaces::engine_network`] takes between the interface binding and `--offline`.
+pub fn apply_proxy(network: &mut fbt::NetworkSettings, proxy: Option<&ProxySetting>) {
     let Some(setting) = proxy.filter(|setting| setting.is_set()) else {
         // No proxy: the engine's default, whatever `base` carried. A base that names a proxy of its
         // own must not leak it into a run that has none.
         network.proxy = fbt::ProxyConfig::default();
-        return network;
+        return;
     };
     network.proxy = setting.to_engine();
     network.enable_incoming_tcp = false;
@@ -404,7 +411,6 @@ pub fn network_for(proxy: Option<&ProxySetting>, base: &fbt::Settings) -> fbt::N
         network.dht_enabled = false;
         network.enable_outgoing_utp = false;
     }
-    network
 }
 
 /// Puts the network settings `proxy` implies onto `settings`, in place: what

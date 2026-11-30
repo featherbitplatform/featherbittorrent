@@ -273,6 +273,7 @@ impl Backend {
                 SettingsChange::AltSpeed(_)
                     | SettingsChange::Seeding(_)
                     | SettingsChange::Connection(_)
+                    | SettingsChange::Privacy(_)
             )
         );
         // A seeding section that is not a section the app may write is refused before the request is
@@ -291,6 +292,20 @@ impl Backend {
             && let Err(problem) = crate::settings::validate_connection(change)
         {
             self.notify(Notice::Error(problem.message().to_owned()));
+            return;
+        }
+        // A privacy change can only be checked so far here: whether the interface exists is the
+        // server's machine's question. A name that is empty is no interface on any machine, so it is
+        // refused before it is sent.
+        if let SettingsCommand::Save(SettingsChange::Privacy(change)) = &command
+            && change
+                .interface
+                .as_deref()
+                .is_some_and(|name| name.trim().is_empty())
+        {
+            self.notify(Notice::Error(
+                crate::SettingsProblem::NoSuchInterface.message().to_owned(),
+            ));
             return;
         }
         let request = match command {
@@ -326,6 +341,11 @@ impl Backend {
             // settings state unsupported.
             SettingsCommand::Save(SettingsChange::Connection(change)) => {
                 self.api.put_json("/api/v1/settings/connection", &change)
+            }
+            // The privacy section, in the server's own shape. A server from before this route answers
+            // `404`, which the guard above keeps from marking the whole settings state unsupported.
+            SettingsCommand::Save(SettingsChange::Privacy(change)) => {
+                self.api.put_json("/api/v1/settings/privacy", &change)
             }
         };
         match self.api.json::<map::SettingsDto>(request).await {
@@ -369,6 +389,18 @@ impl Backend {
         view.downloads.watch_problem = view.downloads.watch_problem.map(|line| clean(&line));
         view.downloads.on_complete_problem =
             view.downloads.on_complete_problem.map(|line| clean(&line));
+        // The interface names and the blocklist's complaint are the server's machine's text.
+        view.privacy.interfaces = view
+            .privacy
+            .interfaces
+            .iter()
+            .map(|name| clean(name))
+            .collect();
+        view.privacy.blocklist_state.problem = view
+            .privacy
+            .blocklist_state
+            .problem
+            .map(|line| clean(&line));
         // An absent key means this server's view has no alternative pair, so the switch is not
         // known here - not off, and not to be guessed - and the 60 s watch has nothing to keep
         // current on such a server (see [`Self::poll_alt_speed`]).

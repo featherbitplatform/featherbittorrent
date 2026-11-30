@@ -669,6 +669,40 @@ fn serve_stops_cleanly() {
     assert!(released.is_ok(), "the lock went with the server");
 }
 
+/// `serve --offline` keeps discovery off whatever the file says: a config with the DHT and local peer
+/// discovery on is served with both forced off, and the server's own settings view says so. The
+/// override is the run's, kept for every later change, not folded into the settings it started on.
+#[test]
+fn serve_offline_keeps_discovery_off_whatever_the_file_says() {
+    if !cfg!(debug_assertions) {
+        eprintln!("serve_offline_keeps_discovery_off: skipped - a release build has no --offline");
+        return;
+    }
+    let scratch = Scratch::new("serve_offline_privacy");
+    fs::write(
+        scratch.config_file(),
+        "listen_port: 0\nserver:\n  bind: 127.0.0.1:0\nprivacy:\n  dht: true\n  lsd: true\n",
+    )
+    .expect("write a config file");
+    let mut run = Run::start(&scratch, &["serve"], "", "offline_privacy");
+    let stderr = run.wait_for_stderr("listening on ");
+    let address = stderr
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("listening on "))
+        .expect("the first line is the address")
+        .trim()
+        .to_string();
+    let (status, body) = http_get_body(&address, "/api/v1/settings");
+    assert_eq!(status, 200, "{body}");
+    let view: serde_json::Value = serde_json::from_str(&body).expect("a JSON view");
+    assert_eq!(view["privacy"]["dht"], true, "{view}");
+    assert_eq!(view["privacy"]["forced_off"]["dht"], true, "{view}");
+    assert_eq!(view["privacy"]["forced_off"]["lsd"], true, "{view}");
+    let (code, _, stderr) = run.stop();
+    assert_eq!(code, 0, "{stderr}");
+}
+
 /// `serve` on a library something else is using says who, and leaves without
 /// opening an engine on somebody else's resume data.
 #[test]
@@ -716,6 +750,32 @@ fn http_get(address: &str, path: &str) -> u16 {
     let mut rest = String::new();
     let _ = reader.read_to_string(&mut rest);
     code
+}
+
+/// [`http_get`], with the body: the status code and the body text, read to the end of a
+/// `Connection: close` answer (no chunked encoding is asked for or expected from these routes).
+fn http_get_body(address: &str, path: &str) -> (u16, String) {
+    let mut socket = TcpStream::connect(address).expect("the server accepts a connection");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("a read timeout");
+    write!(
+        socket,
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .expect("write a request");
+    let mut answer = String::new();
+    let _ = BufReader::new(socket).read_to_string(&mut answer);
+    let code = answer
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .expect("a status code in the status line");
+    let body = answer
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    (code, body)
 }
 
 /// A scratch library: its own config and data directories, removed at the end.

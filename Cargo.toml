@@ -88,6 +88,12 @@ thiserror = "2"
 # dev-dependencies too.
 tokio = { version = "1", default-features = false }
 
+# The network interfaces the privacy settings bind the engine to (settings round 3): the names and
+# addresses the machine has now, listed every few seconds by the interface watcher. Pure Rust over
+# `getifaddrs` on Unix and `GetAdaptersAddresses` on Windows, through libc and windows-sys, which are
+# already in the tree; no default features to turn off.
+if-addrs = "0.15"
+
 # The server's login stack (Task 2): Argon2id password hashes, Ed25519 device keys and `sshsig`
 # login signatures, session tokens and challenge nonces, and the base64 they are spelled in.
 argon2 = "0.6"

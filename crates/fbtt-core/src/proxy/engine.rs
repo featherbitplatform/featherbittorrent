@@ -16,12 +16,15 @@
 
 use fbt::{Event, ProxyState, Session, Settings};
 
-use super::{ProxyHealth, ProxySetting, network_for};
+use super::{ProxyHealth, ProxySetting};
+use crate::interfaces::{Binding, engine_network};
 
 /// Applies `proxy` to a running session at once, over the switches `base` describes.
 ///
 /// `base` is the session's settings without the proxy: the network switches
-/// [`network_for`] takes as today's values and overrides with what the proxy implies. Equal to what
+/// [`super::network_for`] takes as today's values and overrides with what the proxy implies. The
+/// interface `binding` and `offline` are applied around the proxy rule in the one order every path
+/// uses ([`engine_network`]). Equal to what
 /// the session runs already, this is a no-op. A change closes the connections made under the old
 /// proxy and installs the new stack on the same addresses; no connection is made directly in
 /// between. `Err` is the engine's own one line, display-safe: a proxy or switch combination it
@@ -35,9 +38,11 @@ pub async fn apply_now(
     session: &Session,
     proxy: Option<&ProxySetting>,
     base: &Settings,
+    binding: &Binding,
+    offline: bool,
 ) -> Result<(), String> {
     session
-        .set_network_settings(network_for(proxy, base))
+        .set_network_settings(engine_network(base, binding, proxy, offline))
         .await
         // Display-safe, because this one line goes to a screen and into a response as it is.
         .map_err(|problem| fbt::display_safe(&problem.to_string(), fbt::MAX_DISPLAY_CHARS))
