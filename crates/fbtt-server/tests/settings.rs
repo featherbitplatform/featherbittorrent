@@ -19,8 +19,9 @@ use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use fbtt_core::config::Limits;
 use fbtt_core::scratch::ScratchDir;
 use fbtt_core::{
-    AltSpeedConfig, AuthConfig, ClockTime, Config, Day, DeviceEntry, DownloadsConfig, LibraryLock,
-    Paths, ProxySetting, ProxyType, Schedule, SeedAction, SeedingConfig, ServerConfig, UserEntry,
+    AltSpeedConfig, AuthConfig, ClockTime, Config, ConnectionConfig, Day, DeviceEntry,
+    DownloadsConfig, LibraryLock, Paths, ProxySetting, ProxyType, Schedule, SeedAction,
+    SeedingConfig, ServerConfig, UserEntry,
 };
 use fbtt_server::LOGIN_NAMESPACE;
 use fbtt_server::auth::password;
@@ -504,6 +505,76 @@ fn file_seeding(served: &Served) -> SeedingConfig {
         .expect("the config reads back")
         .expect("a file was written")
         .seeding
+}
+
+/// The connection section as the API takes it: the port and the whole section, flat.
+fn connection_body(
+    listen_port: u16,
+    random_port: bool,
+    upnp: bool,
+    natpmp: bool,
+    max_connections: usize,
+    max_connections_per_torrent: usize,
+    encryption: &str,
+) -> Value {
+    json!({
+        "listen_port": listen_port,
+        "random_port": random_port,
+        "upnp": upnp,
+        "natpmp": natpmp,
+        "max_connections": max_connections,
+        "max_connections_per_torrent": max_connections_per_torrent,
+        "encryption": encryption,
+    })
+}
+
+/// The connection section `config.yaml` holds now, as a run reads it.
+fn file_connection(served: &Served) -> ConnectionConfig {
+    Config::load_for_edit(&served.file())
+        .expect("the config reads back")
+        .expect("a file was written")
+        .connection
+}
+
+/// A loopback port with nothing listening on it, so a bind to it succeeds the way a free port
+/// should.
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+    let port = listener.local_addr().expect("its address").port();
+    drop(listener);
+    port
+}
+
+/// Sends a connection save, retrying with a new port when the engine refused the bind: a port the
+/// test picked can be taken between the pick and the save. Returns the answer to the port that was
+/// saved, and the port it was saved with.
+async fn save_connection(
+    client: &reqwest::Client,
+    served: &Served,
+    token: &str,
+    base: impl Fn(u16) -> Value,
+) -> (StatusCode, Value, u16) {
+    let mut port = free_port();
+    for _ in 0..3 {
+        let response = put_bearer(
+            client,
+            &served.url("/api/v1/settings/connection"),
+            token,
+            base(port),
+        )
+        .await;
+        let status = response.status();
+        let value = body(response).await;
+        let refused = status == StatusCode::BAD_REQUEST
+            && value["error"]["message"]
+                .as_str()
+                .is_some_and(|line| line.contains("Can't listen on port"));
+        if !refused {
+            return (status, value, port);
+        }
+        port = free_port();
+    }
+    panic!("the engine refused every port the test offered")
 }
 
 /// The downloads section as the API takes it. `program` is the one key that may be absent: `None` leaves
@@ -1502,6 +1573,434 @@ async fn minutes_zero_is_refused() {
         served.server.seed_limits(),
         fbt::SeedLimits::new(None, None),
         "or applied anything",
+    );
+
+    served.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// Connection: saved and applied to the running engine
+// ---------------------------------------------------------------------------
+
+/// The connection route answers the view the save left behind, puts the engine under the limits it
+/// wrote, and writes the file the next run reads back.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_connection_saves_and_applies() {
+    let served = Served::start("settings-connection-save", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    // The port the test picked can be taken by someone else between the pick and the save, so the
+    // save retries with a new port when the engine refuses the bind.
+    let (status, view, port) = save_connection(&client, &served, &token, |port| {
+        connection_body(port, false, false, false, 100, 10, "disabled")
+    })
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a connection save answers the settings it made",
+    );
+    assert_eq!(view["connection"]["listen_port"], port, "{view}");
+    assert_eq!(view["connection"]["port_in_use"], port, "{view}");
+    assert_eq!(view["connection"]["max_connections"], 100, "{view}");
+    assert_eq!(
+        view["connection"]["max_connections_per_torrent"], 10,
+        "{view}"
+    );
+    assert_eq!(view["connection"]["encryption"], "disabled", "{view}");
+    assert_eq!(view["connection"]["random_port"], false, "{view}");
+    assert_eq!(view["connection"]["upnp"], false, "{view}");
+    assert_eq!(view["connection"]["natpmp"], false, "{view}");
+
+    // The engine follows the save: the limits and the encryption the person just wrote are the
+    // ones the run is under, not the ones the run started with.
+    assert_eq!(
+        served.server.connection_settings().max_peers_global,
+        100,
+        "the save put the engine under the limits it wrote",
+    );
+    assert_eq!(
+        served.server.connection_settings().max_peers_per_torrent,
+        10,
+        "the per-torrent limit reached the engine",
+    );
+    assert_eq!(
+        served.server.connection_settings().encryption,
+        fbt::EncryptionPolicy::Disabled,
+        "the encryption reached the engine",
+    );
+
+    // The file holds the port and the section the save wrote.
+    assert_eq!(
+        Config::load_for_edit(&served.file())
+            .expect("the config reads back")
+            .expect("a file was written")
+            .listen_port,
+        port,
+        "the file holds the port the save wrote",
+    );
+    let stored = file_connection(&served);
+    assert_eq!(
+        stored,
+        ConnectionConfig {
+            random_port: false,
+            upnp: false,
+            natpmp: false,
+            max_connections: 100,
+            max_connections_per_torrent: 10,
+            encryption: fbtt_core::Encryption::Disabled,
+        },
+        "the file holds the section the save wrote",
+    );
+
+    // Stop and serve the same library again: the next run reads the same port and section back.
+    let served = served.restart().await;
+    let client = http();
+    let token = bearer(&served).await;
+    let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+    assert_eq!(view["connection"]["listen_port"], port, "{view}");
+    assert_eq!(view["connection"]["max_connections"], 100, "{view}");
+    assert_eq!(view["connection"]["encryption"], "disabled", "{view}");
+    assert_eq!(
+        served.server.connection_settings().max_peers_global,
+        100,
+        "the restarted run starts under the limits the file holds",
+    );
+
+    served.stop().await;
+}
+
+/// A maximum outside the plan's range is refused in the plan's own words, with nothing written or
+/// applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn max_connections_out_of_range_is_refused() {
+    let served = Served::start("settings-connection-range", with_alice).await;
+    served.save_config(&with_alice(served.dir.path()));
+    let client = http();
+    let token = bearer(&served).await;
+    let before = bytes(&served.file());
+
+    for maximum in [1, 10001] {
+        let response = put_bearer(
+            &client,
+            &served.url("/api/v1/settings/connection"),
+            &token,
+            connection_body(6881, false, false, false, maximum, 10, "preferred"),
+        )
+        .await;
+        let (status, code, message) = error_of(response).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "a maximum of {maximum} is a refusal: {message}",
+        );
+        assert_eq!(code, "invalid_setting");
+        assert_eq!(
+            message, "Maximum connections must be from 2 to 10000.",
+            "the plan's own line for a maximum out of range",
+        );
+    }
+
+    assert_eq!(bytes(&served.file()), before, "a refusal wrote nothing");
+    assert_eq!(
+        served.server.connection_settings().max_peers_global,
+        fbt::Settings::default().max_peers_global,
+        "or applied anything",
+    );
+
+    served.stop().await;
+}
+
+/// A per-torrent limit above the maximum is refused in the plan's own words, with nothing written
+/// or applied: an equal pair is the plan's ceiling and is not a refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn per_torrent_above_the_maximum_is_refused() {
+    let served = Served::start("settings-connection-per-torrent", with_alice).await;
+    served.save_config(&with_alice(served.dir.path()));
+    let client = http();
+    let token = bearer(&served).await;
+    let before = bytes(&served.file());
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/connection"),
+        &token,
+        connection_body(6881, false, false, false, 100, 101, "preferred"),
+    )
+    .await;
+    let (status, code, message) = error_of(response).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a per-torrent limit above the maximum is a refusal: {message}",
+    );
+    assert_eq!(code, "invalid_setting");
+    assert_eq!(
+        message, "Connections per torrent must be from 1 to the maximum connections.",
+        "the plan's own line for a per-torrent limit out of range",
+    );
+
+    assert_eq!(bytes(&served.file()), before, "a refusal wrote nothing");
+    assert_eq!(
+        served.server.connection_settings().max_peers_per_torrent,
+        fbt::Settings::default().max_peers_per_torrent,
+        "or applied anything",
+    );
+
+    served.stop().await;
+}
+
+/// A port of zero is refused in the plan's own words, with nothing written or applied: a hand-edited
+/// file reads it as "the operating system picks one", but a save that asked for it is a save that
+/// has to say what it meant.
+#[tokio::test(flavor = "multi_thread")]
+async fn port_zero_is_refused() {
+    let served = Served::start("settings-connection-zero-port", with_alice).await;
+    served.save_config(&with_alice(served.dir.path()));
+    let client = http();
+    let token = bearer(&served).await;
+    let before = bytes(&served.file());
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/connection"),
+        &token,
+        connection_body(0, false, false, false, 100, 10, "preferred"),
+        // The port is the one being refused: the check runs before the port is used.
+    )
+    .await;
+    let (status, code, message) = error_of(response).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a port of zero is a refusal: {message}",
+    );
+    assert_eq!(code, "invalid_setting");
+    assert_eq!(
+        message, "The port must be a number from 1 to 65535.",
+        "the plan's own line for a port of zero",
+    );
+
+    assert_eq!(bytes(&served.file()), before, "a refusal wrote nothing");
+    assert_eq!(
+        served.server.connection_settings().max_peers_global,
+        fbt::Settings::default().max_peers_global,
+        "or applied anything",
+    );
+
+    served.stop().await;
+}
+
+/// A port the test holds is refused: the engine keeps the port it had, the file keeps the old one,
+/// and the answer says the port and the reason the operating system gave.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_in_use_is_refused() {
+    let served = Served::start("settings-connection-refused", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+    let old_port = served
+        .server
+        .engine_local_addrs()
+        .first()
+        .map(|addr| addr.port())
+        .expect("the engine is listening");
+    // The config the server started on: no save has written a file yet.
+    let before = with_alice(served.dir.path());
+
+    // The test holds the port for the whole test: a bind that would succeed has nowhere to go.
+    let squatter = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+    let held_port = squatter.local_addr().expect("its address").port();
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/connection"),
+        &token,
+        connection_body(held_port, false, false, false, 100, 10, "preferred"),
+    )
+    .await;
+    let (status, code, message) = error_of(response).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a taken port is refused: {message}",
+    );
+    assert_eq!(code, "invalid_setting");
+    assert!(
+        message.starts_with(&format!("Can't listen on port {held_port}: ")),
+        "the refusal names the port and the reason: {message}",
+    );
+
+    assert_eq!(
+        served
+            .server
+            .engine_local_addrs()
+            .first()
+            .map(|addr| addr.port()),
+        Some(old_port),
+        "the engine is still on the port it had before the save",
+    );
+    assert!(
+        String::from_utf8(bytes(&served.file()))
+            .expect("the file is text")
+            .contains(&format!("listen_port: {}", before.listen_port)),
+        "the file keeps the old port",
+    );
+
+    // The view after the refusal is the one before it: the in-memory config went back too.
+    let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+    assert_eq!(
+        view["connection"]["listen_port"], before.listen_port,
+        "the view keeps the file's old port after a refused save: {view}"
+    );
+
+    drop(squatter);
+    served.stop().await;
+}
+
+/// A port written into the file by hand, then a save of another section, then a connection save of
+/// that same port: the save compares against the port the engine was given, not the file's number
+/// the other save read back, so the engine moves to the port and the answer is not a quiet `200`
+/// over an engine still on the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_edited_port_is_applied_by_the_next_connection_save() {
+    let served = Served::start("settings-connection-hand-edit", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    // The port the test picked can be taken by someone else between the pick and the save, so the
+    // whole round retries with a new port, up to three times.
+    let mut applied = None;
+    for _ in 0..3 {
+        let port = free_port();
+        served.save_config(&Config {
+            listen_port: port,
+            ..with_alice(served.dir.path())
+        });
+        let response = put_bearer(
+            &client,
+            &served.url("/api/v1/settings/seeding"),
+            &token,
+            seeding_body(json!(2.5), json!(90), "remove"),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the seeding save is taken"
+        );
+
+        let response = put_bearer(
+            &client,
+            &served.url("/api/v1/settings/connection"),
+            &token,
+            connection_body(port, false, false, false, 100, 10, "preferred"),
+        )
+        .await;
+        let status = response.status();
+        let value = body(response).await;
+        let refused = status == StatusCode::BAD_REQUEST
+            && value["error"]["message"]
+                .as_str()
+                .is_some_and(|line| line.contains("Can't listen on port"));
+        if !refused {
+            applied = Some((status, value, port));
+            break;
+        }
+    }
+    let (status, value, port) = applied.expect("the engine refused every port the test offered");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a connection save of the hand-edited port is taken: {value}",
+    );
+    assert_eq!(
+        served
+            .server
+            .engine_local_addrs()
+            .first()
+            .map(|addr| addr.port()),
+        Some(port),
+        "the engine is listening on the hand-edited port the save named: {:?}",
+        served.server.engine_local_addrs()
+    );
+
+    served.stop().await;
+}
+
+/// A proxy saved after a port change must not bring the old port back: the base the proxy save
+/// derives over carries the port the connection save moved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_change_after_a_port_change_keeps_the_new_port() {
+    let served = Served::start("settings-connection-proxy-after-port", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    // A new port first: the run is on the port the save named. The port the test picked can be
+    // taken by someone else between the pick and the save, so the save retries with a new port.
+    let (status, _view, port) = save_connection(&client, &served, &token, |port| {
+        connection_body(port, false, false, false, 100, 10, "preferred")
+    })
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a connection save answers the settings it made",
+    );
+    assert_eq!(
+        served
+            .server
+            .engine_local_addrs()
+            .first()
+            .map(|addr| addr.port()),
+        Some(port),
+        "the engine is listening on the port the save named",
+    );
+
+    // Then a proxy, then none: the switches the proxy turned off come back to what the run started
+    // on, and the port the run moved to is kept.
+    let proxy = json!({
+        "type": "socks5",
+        "host": "127.0.0.1",
+        "port": free_port(),
+        "username": null,
+        "password": "keep",
+    });
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/proxy"),
+        &token,
+        proxy,
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a proxy save answers the settings it made"
+    );
+
+    let none = json!({
+        "type": "none",
+        "host": "",
+        "port": 0,
+        "username": null,
+        "password": "keep",
+    });
+    let response = put_bearer(&client, &served.url("/api/v1/settings/proxy"), &token, none).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a proxy removal answers the settings it made"
+    );
+
+    assert_eq!(
+        served
+            .server
+            .engine_local_addrs()
+            .first()
+            .map(|addr| addr.port()),
+        Some(port),
+        "the port the run moved to survives a proxy save and a removal",
     );
 
     served.stop().await;

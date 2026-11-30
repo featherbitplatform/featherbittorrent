@@ -39,9 +39,9 @@ pub use client::{
     Snapshot, StreamUrl, TorrentId, TorrentRow, Totals, TrackerRow,
 };
 pub use config::{
-    AltSpeedConfig, AuthConfig, ClockTime, Config, ConfigError, ConfigLoad, CookieSecure, Day,
-    DeviceEntry, DownloadsConfig, LogoSetting, PlayerConfig, Schedule, SeedAction, SeedingConfig,
-    ServerConfig, UserEntry, web_ui_env_override,
+    AltSpeedConfig, AuthConfig, ClockTime, Config, ConfigError, ConfigLoad, ConnectionConfig,
+    CookieSecure, Day, DeviceEntry, DownloadsConfig, Encryption, LogoSetting, PlayerConfig,
+    Schedule, SeedAction, SeedingConfig, ServerConfig, UserEntry, web_ui_env_override,
 };
 pub use engine::Engine;
 pub use local::LocalBackend;
@@ -52,9 +52,10 @@ pub use proxy::{
 };
 pub use remote::{RemoteBackend, Secret};
 pub use settings::{
-    AltSpeedView, DownloadsChange, DownloadsView, OnCompleteSet, OnCompleteView,
-    PROXY_PASSWORD_IN_CONFIG, PasswordChange, PasswordStorage, ProxyChange, ProxyView, SeedingView,
-    SettingsProblem, SettingsView, validate_alt_speed, validate_downloads, validate_seeding,
+    AltSpeedView, ConnectionChange, ConnectionView, DownloadsChange, DownloadsView, OnCompleteSet,
+    OnCompleteView, PROXY_PASSWORD_IN_CONFIG, PasswordChange, PasswordStorage, ProxyChange,
+    ProxyView, SeedingView, SettingsProblem, SettingsView, next_base, port_change, port_not_free,
+    validate_alt_speed, validate_connection, validate_downloads, validate_seeding,
 };
 pub use ui_state::{LastUsed, LoginMethod, RemoteTarget, UiState};
 

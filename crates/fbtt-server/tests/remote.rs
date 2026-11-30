@@ -26,11 +26,11 @@ use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use fbtt_core::scratch::ScratchDir;
 use fbtt_core::{
-    AddSource, AltSpeedConfig, AuthConfig, Client, ClockTime, Command, Config, Connection, Day,
-    DeviceCommand, DeviceEntry, DirListing, LibraryLock, LinkState, LiveLimits, LoginMethod,
-    Notice, Paths, RemoteBackend, RemoteTarget, RowState, Schedule, Secret, SeedAction,
-    SeedingConfig, ServerConfig, SettingsChange, SettingsCommand, SettingsState, TorrentId,
-    UserEntry,
+    AddSource, AltSpeedConfig, AuthConfig, Client, ClockTime, Command, Config, Connection,
+    ConnectionChange, Day, DeviceCommand, DeviceEntry, DirListing, Encryption, LibraryLock,
+    LinkState, LiveLimits, LoginMethod, Notice, Paths, RemoteBackend, RemoteTarget, RowState,
+    Schedule, Secret, SeedAction, SeedingConfig, ServerConfig, SettingsChange, SettingsCommand,
+    SettingsState, TorrentId, UserEntry,
 };
 use fbtt_server::Server;
 use fbtt_server::auth::password;
@@ -4880,6 +4880,51 @@ async fn a_nan_ratio_is_refused_before_it_is_sent() {
 
     shutdown(&mut client).await;
     within(server.shutdown()).await.expect("the last save ran");
+}
+
+/// A connection change the app may not write is refused before the request is built, in the same
+/// words the server would use. The server here is the older one with no connection route, which
+/// answers any connection save with a `404`: so the line that comes back says which side refused
+/// it, the client's own check or the server's "too old" answer to a request that went out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_connection_change_is_refused_before_it_is_sent() {
+    let fake = Fake::plain();
+    let addr = serve(old_server_routes(&fake)).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    let before = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) => Some(view.clone()),
+        _ => None,
+    })
+    .await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Connection(ConnectionChange {
+            listen_port: 0,
+            random_port: false,
+            upnp: false,
+            natpmp: false,
+            max_connections: 100,
+            max_connections_per_torrent: 10,
+            encryption: Encryption::Preferred,
+        }),
+    ))));
+    let line = text(notice_that(&mut client, |notice| matches!(notice, Notice::Error(_))).await);
+    assert_eq!(
+        line, "The port must be a number from 1 to 65535.",
+        "the client's own check answered, and no request went out"
+    );
+
+    let snap = client.snapshot();
+    assert!(
+        matches!(&snap.settings, SettingsState::Loaded(view) if view == &before),
+        "the view is unchanged: {snap:?}"
+    );
+
+    shutdown(&mut client).await;
 }
 
 /// `Save(Proxy)` against a real server: the change goes out as `PUT /api/v1/settings/proxy`, the server

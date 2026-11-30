@@ -47,13 +47,14 @@ use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderMap, StatusCode};
-use fbt::{RateLimit, Session};
+use fbt::{RateLimit, Session, SessionError};
 use fbtt_core::fs_list::inside_roots;
 use fbtt_core::proxy::ProxyHealth;
 use fbtt_core::{
-    AltSpeedConfig, Config, DownloadsChange, DownloadsView, LiveLimits, OnCompleteView,
-    ProxyChange, ProxyProblem, ProxySetting, ProxyType, ProxyView, SeedingConfig, SettingsProblem,
-    SettingsView, validate_alt_speed, validate_downloads, validate_seeding,
+    AltSpeedConfig, Config, ConnectionChange, ConnectionView, DownloadsChange, DownloadsView,
+    LiveLimits, OnCompleteView, ProxyChange, ProxyProblem, ProxySetting, ProxyType, ProxyView,
+    SeedingConfig, SettingsProblem, SettingsView, next_base, port_change, port_not_free,
+    validate_alt_speed, validate_connection, validate_downloads, validate_seeding,
 };
 use serde::Deserialize;
 
@@ -384,10 +385,11 @@ pub(super) async fn put_proxy(
                 }
                 // The setting just resolved, applied over the settings this run started on: the
                 // change step ran under the same lock, so it is always the latest.
+                let base = applying.base_settings();
                 let Err(problem) = fbtt_core::proxy::apply_now(
                     applying.session(),
                     engine.as_ref(),
-                    applying.base_settings(),
+                    &base,
                 )
                 .await
                 else {
@@ -625,6 +627,21 @@ async fn view(
         proxy: proxy_view(shared, config).await?,
         alt_speed: config.alt_speed.clone(),
         seeding: config.seeding.clone(),
+        connection: ConnectionView {
+            listen_port: config.listen_port,
+            port_in_use: shared
+                .session()
+                .local_addrs()
+                .first()
+                .map(|addr| addr.port()),
+            random_port: config.connection.random_port,
+            upnp: config.connection.upnp,
+            natpmp: config.connection.natpmp,
+            max_connections: config.connection.max_connections,
+            max_connections_per_torrent: config.connection.max_connections_per_torrent,
+            encryption: config.connection.encryption,
+            incoming_off_for_proxy: config.proxy.as_ref().is_some_and(|proxy| proxy.is_set()),
+        },
     })
 }
 
@@ -743,6 +760,151 @@ pub(super) async fn put_seeding(
                     tracing::warn!(error = %error, "the seeding limits could not be applied");
                 }
                 let _ = updates.send_replace(config.seeding.clone());
+            },
+        )
+        .await
+        .map_err(|error| error.named(CONFIG_UNREADABLE))?;
+    Ok(Json(view(&shared, &config, &headers).await?))
+}
+
+/// `PUT /api/v1/settings/connection`: the port, the two forwarding switches, the two peer limits and
+/// the encryption policy, saved to `config.yaml` and applied to the running engine without a restart,
+/// answering the view the save left behind.
+///
+/// The checks come first: the port is a number from 1 to 65535, the maximum is a number from 2 to
+/// 10000, and the per-torrent limit is a number from 1 to the maximum. A refusal writes nothing and
+/// changes nothing. The write is one rename for both keys - the port and the whole `connection:`
+/// section - so both land or neither.
+///
+/// The engine is put under the network first: the port and the two switches, derived over the
+/// settings this run started on ([`next_base`]), which is the step that can fail and the step that
+/// changes nothing when it does. The limits and the encryption go in after, which is the step that
+/// closes peers on a lowered limit. A bind failure answers `400 invalid_setting` with the one line
+/// the TUI shows ([`port_not_free`]); any other engine failure answers `500` with the engine's own
+/// reason. Either way the file and this run's view go back to what they were - the file's own
+/// previous values, which may differ from the running ones after a hand edit - and, when the
+/// network had already changed, the engine is put back too, best effort.
+pub(super) async fn put_connection(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    given: Result<Json<ConnectionChange>, JsonRejection>,
+) -> Result<Json<SettingsView>, RouteError> {
+    let Json(change) = given?;
+    if let Err(problem) = validate_connection(&change) {
+        return Err(problem_error(problem));
+    }
+    // What the change step hands the apply step, both inside the same serialized save: the file's
+    // previous two values, for the rollback.
+    let previous: Arc<Mutex<Option<(u16, fbtt_core::ConnectionConfig)>>> = Arc::default();
+    let applying = Arc::clone(&shared);
+    let previous_for_change = Arc::clone(&previous);
+    let previous_for_apply = Arc::clone(&previous);
+    let applying_for_apply = Arc::clone(&applying);
+    let config = shared
+        .write_config_running(
+            move |mut config| async move {
+                let previous_file = (config.listen_port, config.connection);
+                *locked(&previous_for_change) = Some(previous_file);
+                config.listen_port = change.listen_port;
+                config.connection = change.config();
+                Ok(config)
+            },
+            move |config: &Config| {
+                let connection = config.connection;
+                let proxy = config.proxy.clone();
+                let listen_port = config.listen_port;
+                async move {
+                    // What the engine was last given, not the file: every save of any section reads the
+                    // file back into the current config, so after a hand edit of the port the file's
+                    // number is one the engine never listened on.
+                    let (old_port, old_connection) = applying_for_apply.running_connection();
+                    let session = applying_for_apply.session().clone();
+                    // The base the network settings are derived over: the run's own settings, with the
+                    // switches this save chose and the port this save moves, if any. The addresses keep
+                    // their own IP - loopback in a test, wildcards in a run - and only the port changes.
+                    let next = next_base(
+                        &applying_for_apply.base_settings(),
+                        &connection,
+                        port_change((old_port, &old_connection), (listen_port, &connection)),
+                    );
+                    // The engine's own connection settings, before the change, so a failed limits step can
+                    // put them back: the PEX switch lives in this value and is not this save's to move.
+                    let before = session.connection_settings();
+                    let network_applied = session
+                        .set_network_settings(fbtt_core::network_for(proxy.as_ref(), &next))
+                        .await;
+                    let mut error_line = String::new();
+                    // A bind failure is the one engine error that is a fact about the port, and the
+                    // only one this route answers with a `400`: the line the TUI shows.
+                    let mut bind_failure = false;
+                    if let Err(error) = network_applied {
+                        bind_failure = matches!(error, SessionError::Bind(_));
+                        error_line = match error {
+                            // The port the engine was asked to bind, which is the saved one when
+                            // the port moves and the run's own (a drawn one, say) when only a
+                            // switch changed.
+                            SessionError::Bind(io) => port_not_free(
+                                next.listen_addrs
+                                    .first()
+                                    .map_or(listen_port, |a| a.port()),
+                                &io.to_string(),
+                            ),
+                            other => clean(&other.to_string()),
+                        };
+                    } else {
+                        let mut current = session.connection_settings();
+                        current.max_peers_global = connection.max_connections;
+                        current.max_peers_per_torrent = connection.max_connections_per_torrent;
+                        current.encryption = connection.encryption.policy();
+                        if let Err(error) = session.set_connection_settings(current).await {
+                            error_line = clean(&error.to_string());
+                            // The network step succeeded and the engine is on the new network: put it
+                            // back, best effort, alongside the connection settings read before the change.
+                            let base = applying_for_apply.base_settings();
+                            if let Err(e) = session
+                                .set_network_settings(fbtt_core::network_for(proxy.as_ref(), &base))
+                                .await
+                            {
+                                tracing::warn!(error = %e, "the connection rollback could not restore the engine");
+                            }
+                            if let Err(e) = session.set_connection_settings(before).await {
+                                tracing::warn!(error = %e, "the connection rollback could not restore the engine");
+                            }
+                        }
+                    }
+                    if error_line.is_empty() {
+                        applying_for_apply.set_base_settings(next);
+                        applying_for_apply.set_running_connection(listen_port, connection);
+                        return Ok(());
+                    }
+                    // The file and this run's view go back to what they were. The file's own previous
+                    // values are restored, which may differ from the running ones after a hand edit.
+                    let (port, connection) = *locked(&previous_for_apply)
+                        .as_ref()
+                        .expect("the change step ran");
+                    let rollback = applying_for_apply
+                        .rewrite_from_apply(move |config| {
+                            config.listen_port = port;
+                            config.connection = connection;
+                        })
+                        .await;
+                    let line = match rollback {
+                        Ok(()) => error_line,
+                        Err(reason) => {
+                            format!("{error_line} The file could not be put back: {reason}")
+                        }
+                    };
+                    let error = if bind_failure {
+                        RouteError::new(StatusCode::BAD_REQUEST, "invalid_setting", line)
+                    } else {
+                        RouteError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "connection_not_applied",
+                            line,
+                        )
+                    };
+                    Err(error)
+                }
             },
         )
         .await

@@ -114,6 +114,14 @@ required-features = ["test-support"]
 name = "stream"
 required-features = ["test-support"]
 
+# The connection settings on a live engine: the port applied without a restart, the limits and the
+# encryption that reach the engine, the refusal that rolls everything back, and the forwarding switches
+# the proxy rule turns off. All on loopback, through `LocalBackend::start_for_test`, so it needs
+# `test-support` too.
+[[test]]
+name = "connection"
+required-features = ["test-support"]
+
 # The proxy setting on a live engine: a proxy that is down when a session starts, a session that
 # never connects directly while a proxy is set, and a proxy that refuses the login. All on loopback,
 # and all of it through `LocalBackend::start_for_test`, so it needs `test-support` too.

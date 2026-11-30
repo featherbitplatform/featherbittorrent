@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::config::{AltSpeedConfig, Limits, SeedingConfig};
 use crate::proxy::ProxyHealth;
-use crate::settings::{DownloadsChange, ProxyChange, SettingsView};
+use crate::settings::{ConnectionChange, DownloadsChange, ProxyChange, SettingsView};
 
 /// Commands the backend queues before [`Client::send`] starts refusing them. It
 /// handles one at a time and each is short, so 64 is more than a person can type.
@@ -403,6 +403,9 @@ pub enum SettingsChange {
     /// The seeding limits and the action taken when one is reached: the whole section, the way the
     /// route takes it.
     Seeding(SeedingConfig),
+    /// The connection settings: the port, the two forwarding switches, the two peer limits and the
+    /// encryption policy, applied to the running engine at once.
+    Connection(ConnectionChange),
 }
 
 /// What a snapshot knows about the settings.

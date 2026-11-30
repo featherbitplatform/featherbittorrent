@@ -515,6 +515,97 @@ impl SeedingConfig {
     }
 }
 
+/// How peer connections are encrypted, in the app's own words.
+///
+/// The engine's `fbt::EncryptionPolicy` is `non_exhaustive`, so the file spells it in lower case and the
+/// mapping both ways is this type's to make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Encryption {
+    /// Encrypted connections only, in both directions.
+    Forced,
+    /// Outgoing connections try MSE and fall back to a plain handshake once per address; incoming
+    /// connections may be either.
+    #[default]
+    Preferred,
+    /// Plain BitTorrent handshakes only; incoming MSE connections are refused.
+    Disabled,
+}
+
+impl Encryption {
+    /// The engine's policy for this setting.
+    pub fn policy(self) -> fbt::EncryptionPolicy {
+        match self {
+            Encryption::Forced => fbt::EncryptionPolicy::Forced,
+            Encryption::Preferred => fbt::EncryptionPolicy::Preferred,
+            Encryption::Disabled => fbt::EncryptionPolicy::Disabled,
+        }
+    }
+}
+
+impl From<fbt::EncryptionPolicy> for Encryption {
+    /// The app's setting for the engine's policy. A policy this version does not know reads as the
+    /// engine's own default, which is the safest of the three: it does not forbid MSE outright.
+    fn from(policy: fbt::EncryptionPolicy) -> Self {
+        match policy {
+            fbt::EncryptionPolicy::Forced => Encryption::Forced,
+            fbt::EncryptionPolicy::Preferred => Encryption::Preferred,
+            fbt::EncryptionPolicy::Disabled => Encryption::Disabled,
+            _ => Encryption::Preferred,
+        }
+    }
+}
+
+/// The connection settings: the port forwarding switches, the two peer limits and the encryption
+/// policy, plus the random-port switch.
+///
+/// The whole section is left out of the file while it is the engine's own defaults, so a config written
+/// before this feature existed keeps its shape and its behaviour. A `random_port` is not a number the
+/// file records: it is the switch that decides whether the engine draws a port for this run, and the
+/// port itself is never written to the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionConfig {
+    /// Whether this run draws a port from the dynamic range instead of listening on `listen_port`.
+    pub random_port: bool,
+    /// UPnP port mapping.
+    pub upnp: bool,
+    /// NAT-PMP port mapping.
+    pub natpmp: bool,
+    /// Connected peers across all torrents.
+    pub max_connections: usize,
+    /// Connected peers per torrent.
+    pub max_connections_per_torrent: usize,
+    /// How peer connections are encrypted.
+    pub encryption: Encryption,
+}
+
+impl Default for ConnectionConfig {
+    /// The engine's own values, read rather than written out: the section a config has before
+    /// anybody has asked for connection settings, and the section a config written before this
+    /// feature existed reads as.
+    fn default() -> Self {
+        let engine = fbt::Settings::default();
+        ConnectionConfig {
+            random_port: false,
+            upnp: engine.enable_upnp,
+            natpmp: engine.enable_natpmp,
+            max_connections: engine.max_peers_global,
+            max_connections_per_torrent: engine.max_peers_per_torrent,
+            encryption: engine.encryption.into(),
+        }
+    }
+}
+
+impl ConnectionConfig {
+    /// Whether this is the whole default section, in which case a save leaves the `connection:` key
+    /// out entirely, and a config written before this feature exists keeps reading and writing
+    /// exactly the file it wrote before.
+    fn is_default(&self) -> bool {
+        self == &ConnectionConfig::default()
+    }
+}
+
 /// Where downloads go besides the download folder, and what finishes one.
 ///
 /// The four settings the settings screen's Downloads section shows. Each is left out of the file until
@@ -757,6 +848,12 @@ pub struct Config {
     /// config written before this feature existed keeps its shape and its behaviour.
     #[serde(skip_serializing_if = "SeedingConfig::is_default")]
     pub seeding: SeedingConfig,
+    /// The connection settings: the port forwarding switches, the two peer limits and the encryption
+    /// policy, plus the random-port switch. See [`ConnectionConfig`]. Left out of the file entirely
+    /// while it is the default section, so a config written before this feature existed keeps its
+    /// shape and its behaviour.
+    #[serde(skip_serializing_if = "ConnectionConfig::is_default")]
+    pub connection: ConnectionConfig,
     /// The proxy every connection goes through, when one is set. Absent, or `type: none`, means no
     /// proxy and today's direct behaviour. See [`ProxySetting`].
     ///
@@ -864,6 +961,9 @@ impl Config {
             // No seeding limits either: no ratio, no time, and a torrent that reached a limit
             // would have been paused, exactly as a run worked before this section existed.
             seeding: SeedingConfig::default(),
+            // No connection settings either: the engine's own defaults are the section, exactly as
+            // a run worked before this feature existed.
+            connection: ConnectionConfig::default(),
             // No proxy: every connection is made directly, exactly as before this setting existed.
             proxy: None,
             unknown_keys: BTreeMap::new(),
@@ -1107,10 +1207,23 @@ impl Config {
     /// already have the proxy applied still start a run on the proxy, but a proxy removed later leaves
     /// the switches it turned off where they are.
     pub fn settings_before_proxy(&self) -> fbt::Settings {
+        // A random port is drawn once per run, here, so every caller that starts an engine gets the
+        // same port for that run and the file keeps `listen_port` untouched.
+        let port = if self.connection.random_port {
+            dynamic_port().unwrap_or(self.listen_port)
+        } else {
+            self.listen_port
+        };
+        self.settings_with_port(port)
+    }
+
+    /// [`settings_before_proxy`](Self::settings_before_proxy) with the port given rather than drawn:
+    /// what a test calls with a number it chose.
+    fn settings_with_port(&self, port: u16) -> fbt::Settings {
         let mut settings = fbt::Settings::default();
         settings.listen_addrs = vec![
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), self.listen_port),
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), self.listen_port),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
         ];
         settings.rate_limit = self.engine_limits();
         let mut queue = fbt::QueueSettings::default();
@@ -1119,9 +1232,31 @@ impl Config {
         queue.active_limit = self.limits.active_total;
         settings.queue = queue;
         settings.cache_size = self.cache_size_mib.saturating_mul(MIB);
+        settings.enable_upnp = self.connection.upnp;
+        settings.enable_natpmp = self.connection.natpmp;
+        // The two limits and the encryption policy, starting from the engine's own connection settings
+        // so the PEX switch keeps the engine's value: Task 8 owns it. A zero limit in a hand-edited
+        // file falls back to the engine's, which is what the session must be able to start with.
+        let mut connection = settings.connection();
+        if self.connection.max_connections > 0 {
+            connection.max_peers_global = self.connection.max_connections;
+        }
+        if self.connection.max_connections_per_torrent > 0 {
+            connection.max_peers_per_torrent = self.connection.max_connections_per_torrent;
+        }
+        connection.encryption = self.connection.encryption.policy();
+        settings.set_connection(connection);
         settings.set_seed_limits(self.seeding.limits());
         settings
     }
+}
+
+/// A port from the dynamic range, 49152 to 65535 inclusive: 16384 values, no modulo bias.
+/// `None` when the random source cannot answer, which leaves the caller to use `listen_port`.
+fn dynamic_port() -> Option<u16> {
+    let mut bytes = [0u8; 2];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(49152 + (u16::from_le_bytes(bytes) & 0x3FFF))
 }
 
 /// What reading one config file gave, before anybody decides what to do about a bad one. A config is a few
@@ -1529,9 +1664,10 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 mod tests {
     use super::{
         AltSpeedConfig, AuthConfig, BAD_CLOCK_TIME, BAD_FILE_SUFFIX, ClockTime, Config,
-        ConfigError, ConfigLoad, CookieSecure, DOWNLOADS_DIR_NAME, Day, DeviceEntry,
-        DownloadsConfig, Limits, LogoSetting, PlayerConfig, Schedule, SeedAction, SeedingConfig,
-        ServerConfig, UserEntry, all_days, suffixed, user_download_dir, web_ui_env_override,
+        ConfigError, ConfigLoad, ConnectionConfig, CookieSecure, DOWNLOADS_DIR_NAME, Day,
+        DeviceEntry, DownloadsConfig, Encryption, Limits, LogoSetting, PlayerConfig, Schedule,
+        SeedAction, SeedingConfig, ServerConfig, UserEntry, all_days, dynamic_port, suffixed,
+        user_download_dir, web_ui_env_override,
     };
     use crate::paths::Paths;
     use crate::proxy::{ProxySetting, ProxyType};
@@ -2762,6 +2898,7 @@ mod tests {
             proxy: None,
             alt_speed: AltSpeedConfig::default(),
             seeding: SeedingConfig::default(),
+            connection: ConnectionConfig::default(),
             unknown_keys: Default::default(),
         };
         assert_eq!(
@@ -3653,6 +3790,162 @@ mod tests {
                 assert_eq!(loaded.seeding.action, SeedAction::Pause);
             }
             other => panic!("expected the partial config, got {other:?}"),
+        }
+    }
+
+    /// The connection section survives the file intact, with the lowercase encryption the file spells,
+    /// and the default section leaves no key at all: a config from before this feature keeps writing
+    /// exactly the file it wrote before.
+    #[test]
+    fn connection_round_trips_and_is_absent_when_default() {
+        let dir = ScratchDir::new("config_connection");
+        let paths = library(&dir);
+        let path = paths.config_file();
+
+        // A default config saves no `connection:` line: the key is absent, not present-empty.
+        Config::default()
+            .save(&path)
+            .expect("save a config that never asked for connection settings");
+        let text = fs::read_to_string(&path).expect("read the saved file");
+        assert_eq!(
+            yaml_value(&text, "connection"),
+            None,
+            "a default section is not written at all: {text}"
+        );
+
+        // A chosen section comes back field for field, and the file spells it the plan's way.
+        let chosen = Config {
+            connection: ConnectionConfig {
+                random_port: true,
+                upnp: false,
+                natpmp: true,
+                max_connections: 100,
+                max_connections_per_torrent: 10,
+                encryption: Encryption::Forced,
+            },
+            ..Config::default()
+        };
+        chosen.save(&path).expect("save the chosen section");
+        let text = fs::read_to_string(&path).expect("read the saved file");
+        for line in [
+            "  random_port: true",
+            "  upnp: false",
+            "  natpmp: true",
+            "  max_connections: 100",
+            "  max_connections_per_torrent: 10",
+            "  encryption: forced",
+        ] {
+            assert!(
+                text.contains(line),
+                "the file should carry {line:?}: {text}"
+            );
+        }
+        match Config::load(&paths).expect("read the chosen section back") {
+            ConfigLoad::Loaded(loaded) => assert_eq!(loaded, chosen),
+            other => panic!("expected the saved config back, got {other:?}"),
+        }
+
+        // A partial section takes the whole section's defaults part by part.
+        fs::write(&path, "connection:\n  max_connections: 42\n").expect("write a partial section");
+        match Config::load(&paths).expect("read the partial section") {
+            ConfigLoad::Loaded(loaded) => {
+                let engine = fbt::Settings::default();
+                assert_eq!(loaded.connection.max_connections, 42);
+                assert!(!loaded.connection.random_port);
+                assert_eq!(loaded.connection.upnp, engine.enable_upnp);
+                assert_eq!(loaded.connection.natpmp, engine.enable_natpmp);
+                assert_eq!(
+                    loaded.connection.max_connections_per_torrent,
+                    engine.max_peers_per_torrent
+                );
+                assert_eq!(
+                    loaded.connection.encryption,
+                    fbt::EncryptionPolicy::Preferred.into()
+                );
+            }
+            other => panic!("expected the partial config, got {other:?}"),
+        }
+    }
+
+    /// A config that names no `connection:` section produces exactly the settings it did before this
+    /// feature existed: every connection value at the engine's own default, and no random port drawn.
+    /// This is the "no keys = today" check for the connection settings, written field by field against
+    /// the values an older version ran with.
+    #[test]
+    fn a_file_without_connection_gives_todays_engine_settings() {
+        let engine = fbt::Settings::default();
+        let settings = Config::default().settings_before_proxy();
+        assert_eq!(settings.enable_upnp, engine.enable_upnp);
+        assert_eq!(settings.enable_natpmp, engine.enable_natpmp);
+        assert_eq!(settings.max_peers_global, engine.max_peers_global);
+        assert_eq!(settings.max_peers_per_torrent, engine.max_peers_per_torrent);
+        assert_eq!(settings.encryption, engine.encryption);
+        assert_eq!(settings.pex_enabled, engine.pex_enabled);
+        let ports: Vec<u16> = settings
+            .listen_addrs
+            .iter()
+            .map(|addr| addr.port())
+            .collect();
+        let engine_ports: Vec<u16> = engine.listen_addrs.iter().map(|addr| addr.port()).collect();
+        assert_eq!(
+            ports, engine_ports,
+            "the port is the file's own, as it always was"
+        );
+    }
+
+    /// A `max_connections: 0` a person left in the file is not a limit the session may refuse: it
+    /// falls back to the engine's own, so the run starts.
+    #[test]
+    fn a_zero_limit_in_the_file_still_starts() {
+        let engine = fbt::Settings::default();
+        let config = Config {
+            connection: ConnectionConfig {
+                max_connections: 0,
+                max_connections_per_torrent: 0,
+                ..ConnectionConfig::default()
+            },
+            ..Config::default()
+        };
+        let settings = config.settings_before_proxy();
+        assert_eq!(settings.max_peers_global, engine.max_peers_global);
+        assert_eq!(settings.max_peers_per_torrent, engine.max_peers_per_torrent);
+    }
+
+    /// The drawn port is always in the dynamic range, and it never moves `listen_port`: the file
+    /// keeps the number the person wrote.
+    #[test]
+    fn random_port_draws_from_the_dynamic_range_and_keeps_the_file_port() {
+        let config = Config {
+            listen_port: 6881,
+            connection: ConnectionConfig {
+                random_port: true,
+                ..ConnectionConfig::default()
+            },
+            ..Config::default()
+        };
+        let settings = config.settings_before_proxy();
+        for addr in &settings.listen_addrs {
+            assert!(
+                (49152..=65535).contains(&addr.port()),
+                "the drawn port is in the dynamic range: {}",
+                addr.port()
+            );
+        }
+        assert_eq!(
+            config.listen_port, 6881,
+            "the file keeps the port the person wrote"
+        );
+    }
+
+    /// Two hundred draws all land in the dynamic range, which is the only thing a draw may promise.
+    #[test]
+    fn the_drawn_port_is_always_in_the_dynamic_range() {
+        for _ in 0..200 {
+            let port = dynamic_port().expect("the random source answered");
+            assert!(
+                (49152..=65535).contains(&port),
+                "a drawn port is in the dynamic range: {port}"
+            );
         }
     }
 

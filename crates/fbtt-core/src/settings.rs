@@ -23,7 +23,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::client::LiveLimits;
-use crate::config::{AltSpeedConfig, BAD_CLOCK_TIME, DownloadsConfig, NO_DAYS, SeedingConfig};
+use crate::config::{
+    AltSpeedConfig, BAD_CLOCK_TIME, ConnectionConfig, DownloadsConfig, Encryption, NO_DAYS,
+    SeedingConfig,
+};
 use crate::proxy::{ProxyProblem, ProxySetting, ProxyType};
 
 /// The alternative limits as a surface sees them: rates, the switch, and the window.
@@ -40,6 +43,96 @@ pub type AltSpeedView = AltSpeedConfig;
 /// file holds and the shape `PUT /api/v1/settings/seeding` takes, so there is no third thing to
 /// keep in step.
 pub type SeedingView = SeedingConfig;
+
+/// The connection settings as a surface sees them: the file's `listen_port` beside the engine's own
+/// answer, the port forwarding switches, the two peer limits and the encryption policy, and whether
+/// the engine is holding a port this run drew.
+///
+/// `listen_port` is the number the file holds, whatever the engine is actually listening on: a run
+/// with `random_port` draws a port and the file keeps the one the person wrote. `port_in_use` is
+/// what the engine is on right now - the drawn port, or the configured one - and is `None` when
+/// nothing listens (a proxy, or a session with no listen address). `incoming_off_for_proxy` is the
+/// proxy rule's own answer: while a proxy is set, incoming connections are off no matter what the
+/// config says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionView {
+    /// The port the file holds: `listen_port` in `config.yaml`, the number the person wrote.
+    pub listen_port: u16,
+    /// The port the engine is listening on right now, when anything is listening.
+    pub port_in_use: Option<u16>,
+    /// Whether this run draws a port instead of listening on `listen_port`.
+    pub random_port: bool,
+    /// UPnP port mapping.
+    pub upnp: bool,
+    /// NAT-PMP port mapping.
+    pub natpmp: bool,
+    /// Connected peers across all torrents.
+    pub max_connections: usize,
+    /// Connected peers per torrent.
+    pub max_connections_per_torrent: usize,
+    /// How peer connections are encrypted.
+    pub encryption: Encryption,
+    /// Whether incoming connections are off because a proxy is set.
+    pub incoming_off_for_proxy: bool,
+}
+
+impl Default for ConnectionView {
+    /// The settings a library has before anybody has asked for connection settings: the file's
+    /// default port, the engine's own limits and encryption, forwarding as the engine has it.
+    fn default() -> Self {
+        let config = crate::Config::default();
+        ConnectionView {
+            listen_port: config.listen_port,
+            port_in_use: None,
+            random_port: config.connection.random_port,
+            upnp: config.connection.upnp,
+            natpmp: config.connection.natpmp,
+            max_connections: config.connection.max_connections,
+            max_connections_per_torrent: config.connection.max_connections_per_torrent,
+            encryption: config.connection.encryption,
+            incoming_off_for_proxy: false,
+        }
+    }
+}
+
+/// The connection settings as a person submitted them: the port and the whole section, flat, so a
+/// save writes what the form showed.
+///
+/// The body is flat and carries no `#[serde(default)]`: a key missing from a body is a badly shaped
+/// request, the ordinary answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConnectionChange {
+    /// The port the engine listens on once the save lands.
+    pub listen_port: u16,
+    /// Whether this run draws a port instead of listening on `listen_port`.
+    pub random_port: bool,
+    /// UPnP port mapping.
+    pub upnp: bool,
+    /// NAT-PMP port mapping.
+    pub natpmp: bool,
+    /// Connected peers across all torrents.
+    pub max_connections: usize,
+    /// Connected peers per torrent.
+    pub max_connections_per_torrent: usize,
+    /// How peer connections are encrypted.
+    pub encryption: Encryption,
+}
+
+impl ConnectionChange {
+    /// The section this save writes under `connection:`: the port is the file's own top-level key,
+    /// not a key of the section.
+    pub fn config(&self) -> ConnectionConfig {
+        ConnectionConfig {
+            random_port: self.random_port,
+            upnp: self.upnp,
+            natpmp: self.natpmp,
+            max_connections: self.max_connections,
+            max_connections_per_torrent: self.max_connections_per_torrent,
+            encryption: self.encryption,
+        }
+    }
+}
 
 /// What a Settings screen shows: the limits the engine is running under, and the downloads settings.
 ///
@@ -69,6 +162,12 @@ pub struct SettingsView {
     /// - no limits, the torrent paused - and every surface hides the section from that answer.
     #[serde(default)]
     pub seeding: SeedingView,
+    /// The connection settings: the port, the two forwarding switches, the two peer limits and the
+    /// encryption policy. A server from before this section answers without it, which reads as the
+    /// defaults - the engine's own switches, limits and encryption - and every surface hides the
+    /// section from that answer.
+    #[serde(default)]
+    pub connection: ConnectionView,
 }
 
 /// The downloads section of the view: the folders, the switch, the program, and the latest complaint
@@ -353,6 +452,12 @@ pub enum SettingsProblem {
     BadRatio,
     /// A seeding time that is not a whole number of minutes from 1 to 525600.
     BadSeedMinutes,
+    /// A port that is not a number from 1 to 65535.
+    BadPort,
+    /// A maximum connections that is not a number from 2 to 10000.
+    BadMaxConnections,
+    /// A per-torrent limit that is not a number from 1 to the maximum connections.
+    BadMaxPerTorrent,
 }
 
 impl SettingsProblem {
@@ -380,6 +485,11 @@ impl SettingsProblem {
             SettingsProblem::NoDays => NO_DAYS,
             SettingsProblem::BadRatio => "The ratio must be a number from 0 to 9999.",
             SettingsProblem::BadSeedMinutes => "The seeding time must be from 1 to 525600 minutes.",
+            SettingsProblem::BadPort => "The port must be a number from 1 to 65535.",
+            SettingsProblem::BadMaxConnections => "Maximum connections must be from 2 to 10000.",
+            SettingsProblem::BadMaxPerTorrent => {
+                "Connections per torrent must be from 1 to the maximum connections."
+            }
         }
     }
 }
@@ -443,6 +553,63 @@ impl DownloadsConfig {
             self.on_complete = on_complete.program.clone();
         }
     }
+}
+
+/// Whether a submitted connection section may be written, or which one line to answer it with.
+///
+/// The port is checked first: a port of 0 is refused even though a hand-edited file reads it as
+/// "the operating system picks one", because a save that asked for it is a save that has to say
+/// what it meant. The two limits come after, in the plan's own order, with the per-torrent limit
+/// capped by the maximum: a torrent that may hold more peers than the run may hold at all is not a
+/// pair of limits.
+pub fn validate_connection(change: &ConnectionChange) -> Result<(), SettingsProblem> {
+    if change.listen_port == 0 {
+        return Err(SettingsProblem::BadPort);
+    }
+    if !(2..=10000).contains(&change.max_connections) {
+        return Err(SettingsProblem::BadMaxConnections);
+    }
+    if change.max_connections_per_torrent < 1
+        || change.max_connections_per_torrent > change.max_connections
+    {
+        return Err(SettingsProblem::BadMaxPerTorrent);
+    }
+    Ok(())
+}
+
+/// The one line a refused bind answers with: the port, and the reason the operating system gave,
+/// cleaned and cut to the same bound every remote string gets.
+pub fn port_not_free(port: u16, reason: &str) -> String {
+    format!(
+        "Can't listen on port {port}: {}",
+        fbt::display_safe(reason, fbt::MAX_DISPLAY_CHARS)
+    )
+}
+
+/// The port the engine is to listen on when this save lands, or `None` when nothing is to change:
+/// the port moves only when the switch is off and either the number moved or the run is leaving a
+/// random port.
+///
+/// The comparison is against the config as the engine runs it - the file's own value, not the
+/// base's - because a test engine starts on `127.0.0.1:0` while the file names 6881, and a
+/// limits-only save must not rebind the file's port on loopback.
+pub fn port_change(old: (u16, &ConnectionConfig), new: (u16, &ConnectionConfig)) -> Option<u16> {
+    (!new.1.random_port && (new.0 != old.0 || old.1.random_port)).then_some(new.0)
+}
+
+/// The base the network settings are derived over: the switches the save chose, and the port, when
+/// the save moves one. The addresses are kept exactly as they are - the IP of each one is the one
+/// the run started on (loopback in a test, wildcards in a run) and only the port changes.
+pub fn next_base(base: &fbt::Settings, new: &ConnectionConfig, port: Option<u16>) -> fbt::Settings {
+    let mut next = base.clone();
+    next.enable_upnp = new.upnp;
+    next.enable_natpmp = new.natpmp;
+    if let Some(port) = port {
+        for addr in next.listen_addrs.iter_mut() {
+            addr.set_port(port);
+        }
+    }
+    next
 }
 
 /// Whether a submitted downloads section may be written, or which one line to answer it with.
@@ -612,12 +779,14 @@ pub(crate) fn batch_file(program: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AltSpeedConfig, DownloadsChange, DownloadsConfig, DownloadsView, OnCompleteSet,
-        OnCompleteView, PasswordChange, PasswordStorage, ProxyChange, ProxyView, SettingsProblem,
-        SettingsView, batch_file, validate_alt_speed, validate_downloads, validate_seeding,
+        AltSpeedConfig, ConnectionChange, ConnectionView, DownloadsChange, DownloadsConfig,
+        DownloadsView, Encryption, OnCompleteSet, OnCompleteView, PasswordChange, PasswordStorage,
+        ProxyChange, ProxyView, SettingsProblem, SettingsView, batch_file, next_base, port_change,
+        port_not_free, validate_alt_speed, validate_connection, validate_downloads,
+        validate_seeding,
     };
     use crate::client::LiveLimits;
-    use crate::config::{ClockTime, Day, Schedule};
+    use crate::config::{ClockTime, ConnectionConfig, Day, Schedule};
     use crate::config::{SeedAction, SeedingConfig};
     use crate::proxy::{ProxyProblem, ProxySetting, ProxyType};
     use crate::scratch::ScratchDir;
@@ -1142,6 +1311,17 @@ mod tests {
                 minutes: Some(90),
                 action: SeedAction::Remove,
             },
+            connection: ConnectionView {
+                listen_port: 7946,
+                port_in_use: Some(6881),
+                random_port: false,
+                upnp: true,
+                natpmp: false,
+                max_connections: 100,
+                max_connections_per_torrent: 20,
+                encryption: Encryption::Forced,
+                incoming_off_for_proxy: true,
+            },
         };
 
         let json = serde_json::to_value(&view).expect("a view is JSON");
@@ -1204,6 +1384,22 @@ mod tests {
             json["seeding"]["minutes"], 90,
             "the minutes are a plain whole number: {json}"
         );
+        assert_eq!(
+            json["connection"]["listen_port"], 7946,
+            "the port is a plain number under its own section: {json}"
+        );
+        assert_eq!(
+            json["connection"]["port_in_use"], 6881,
+            "the port the engine is on is beside the one the file holds: {json}"
+        );
+        assert_eq!(
+            json["connection"]["encryption"], "forced",
+            "the encryption is a plain lowercase word under its own section: {json}"
+        );
+        assert_eq!(
+            json["connection"]["incoming_off_for_proxy"], true,
+            "the proxy rule's own answer is a plain boolean: {json}"
+        );
 
         // The same view reads back as itself: this is the wire shape the backends parse, not only the
         // one they write.
@@ -1242,6 +1438,203 @@ mod tests {
         assert_eq!(
             again, cleared,
             "a cleared program reads back as a cleared program"
+        );
+    }
+
+    /// The connection section's refusals, in the plan's own words, and the order the checks run in:
+    /// the port, then the maximum, then the per-torrent limit capped by it.
+    #[test]
+    fn validate_connection_refuses_a_port_zero_and_out_of_range_limits() {
+        let change = ConnectionChange {
+            listen_port: 0,
+            random_port: false,
+            upnp: true,
+            natpmp: true,
+            max_connections: 100,
+            max_connections_per_torrent: 10,
+            encryption: Encryption::Preferred,
+        };
+        assert_eq!(
+            validate_connection(&change),
+            Err(SettingsProblem::BadPort),
+            "a port of zero is refused with the port's own line"
+        );
+        assert_eq!(
+            SettingsProblem::BadPort.message(),
+            "The port must be a number from 1 to 65535."
+        );
+
+        let change = ConnectionChange {
+            listen_port: 6881,
+            max_connections: 1,
+            ..change.clone()
+        };
+        assert_eq!(
+            validate_connection(&change),
+            Err(SettingsProblem::BadMaxConnections),
+            "a maximum below the plan's floor is refused with the maximum's own line"
+        );
+        assert_eq!(
+            SettingsProblem::BadMaxConnections.message(),
+            "Maximum connections must be from 2 to 10000."
+        );
+
+        let change = ConnectionChange {
+            listen_port: 6881,
+            max_connections: 10001,
+            ..change.clone()
+        };
+        assert_eq!(
+            validate_connection(&change),
+            Err(SettingsProblem::BadMaxConnections),
+            "a maximum past the plan's ceiling is refused the same way"
+        );
+
+        let change = ConnectionChange {
+            listen_port: 6881,
+            max_connections: 100,
+            max_connections_per_torrent: 0,
+            ..change.clone()
+        };
+        assert_eq!(
+            validate_connection(&change),
+            Err(SettingsProblem::BadMaxPerTorrent),
+            "a per-torrent limit of zero is refused with the per-torrent limit's own line"
+        );
+        assert_eq!(
+            SettingsProblem::BadMaxPerTorrent.message(),
+            "Connections per torrent must be from 1 to the maximum connections."
+        );
+
+        let change = ConnectionChange {
+            listen_port: 6881,
+            max_connections: 100,
+            max_connections_per_torrent: 101,
+            ..change.clone()
+        };
+        assert_eq!(
+            validate_connection(&change),
+            Err(SettingsProblem::BadMaxPerTorrent),
+            "a per-torrent limit above the maximum is refused the same way"
+        );
+
+        // The one case the engine refuses as well: an equal pair is the plan's ceiling, not a refusal.
+        let change = ConnectionChange {
+            listen_port: 6881,
+            max_connections: 2,
+            max_connections_per_torrent: 2,
+            ..change.clone()
+        };
+        assert_eq!(validate_connection(&change), Ok(()));
+    }
+
+    /// The base a connection save derives the network over: the switches the save chose, and the port
+    /// only when the save moves one. The addresses keep their own IP - loopback in a test, wildcards
+    /// in a run - and only the port changes.
+    #[test]
+    fn next_base_moves_the_switches_and_the_port_only_when_the_port_changes() {
+        let mut base = fbt::Settings::default();
+        base.listen_addrs = vec!["127.0.0.1:0".parse().expect("a loopback listen address")];
+        base.enable_upnp = true;
+        base.enable_natpmp = true;
+        let new = ConnectionConfig {
+            random_port: false,
+            upnp: false,
+            natpmp: false,
+            ..ConnectionConfig::default()
+        };
+
+        // No port change: the addresses keep their port, and the switches move.
+        let next = next_base(&base, &new, None);
+        assert!(!next.enable_upnp);
+        assert!(!next.enable_natpmp);
+        assert_eq!(
+            next.listen_addrs[0].port(),
+            0,
+            "the port the base holds is kept when the save moves none"
+        );
+
+        // A port change: the addresses keep their IP and only the port moves.
+        let next = next_base(&base, &new, Some(6881));
+        assert_eq!(next.listen_addrs[0].port(), 6881);
+        assert_eq!(
+            next.listen_addrs[0].ip(),
+            "127.0.0.1".parse::<std::net::IpAddr>().expect("loopback"),
+            "the IP the run started on is kept"
+        );
+
+        // The base is not mutated: the caller keeps the value it started with.
+        assert!(base.enable_upnp);
+        assert_eq!(base.listen_addrs[0].port(), 0);
+    }
+
+    /// The port a save moves, or none: the port moves only when the switch is off and either the
+    /// number moved or the run was on a drawn port.
+    #[test]
+    fn port_change_moves_the_port_only_when_it_is_asked_to() {
+        let config = ConnectionConfig::default();
+        let new = ConnectionConfig {
+            random_port: false,
+            ..config
+        };
+
+        // The same number, both off: nothing moves.
+        assert_eq!(port_change((6881, &config), (6881, &new)), None);
+        // A moved number: the new number moves.
+        assert_eq!(port_change((6881, &config), (7946, &new)), Some(7946));
+        // A run leaving a drawn port: the number moves.
+        let drawn = ConnectionConfig {
+            random_port: true,
+            ..config
+        };
+        assert_eq!(
+            port_change((6881, &drawn), (7946, &new)),
+            Some(7946),
+            "a drawn port the run leaves is applied at once"
+        );
+        // Turning the switch on keeps the engine's port until the next start: nothing moves.
+        let drawn_on = ConnectionConfig {
+            random_port: true,
+            ..config
+        };
+        assert_eq!(port_change((6881, &config), (6881, &drawn_on)), None);
+    }
+
+    /// The refusal line for a port that will not bind: the port, and the reason the operating system
+    /// gave, cleaned and cut to the bound every remote string gets.
+    #[test]
+    fn a_hostile_bind_reason_is_display_safe() {
+        let reason = "127.0.0.1:6881: Address already in use (os error 48)";
+        assert_eq!(
+            port_not_free(6881, reason),
+            "Can't listen on port 6881: 127.0.0.1:6881: Address already in use (os error 48)"
+        );
+
+        // Control characters and escape sequences are gone, the way every remote string is.
+        let hostile = "a\u{1b}[31mred\u{1b}[0m b\u{202e}c\nd";
+        let line = port_not_free(6881, hostile);
+        assert!(
+            !line.contains('\u{1b}') && !line.contains('\u{202e}') && !line.contains('\n'),
+            "the line is display-safe: {line:?}"
+        );
+
+        // A very long reason is cut, not filled.
+        let long = "x".repeat(10_000);
+        let line = port_not_free(6881, &long);
+        assert!(
+            line.chars().count()
+                < long.chars().count() + "Can't listen on port 6881: ".chars().count(),
+            "the line is cut to the bound: {}",
+            line.chars().count()
+        );
+        assert!(
+            line.chars().count() <= "Can't listen on port 6881: ".len() + fbt::MAX_DISPLAY_CHARS,
+            "the reason is cut to the display bound: {}",
+            line.chars().count()
+        );
+        assert!(
+            line.starts_with("Can't listen on port 6881: "),
+            "the line names the port: {line}"
         );
     }
 

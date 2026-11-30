@@ -269,13 +269,26 @@ impl Backend {
         // all of those and answers their view without the section.
         let alt_speed_only = matches!(
             command,
-            SettingsCommand::Save(SettingsChange::AltSpeed(_) | SettingsChange::Seeding(_))
+            SettingsCommand::Save(
+                SettingsChange::AltSpeed(_)
+                    | SettingsChange::Seeding(_)
+                    | SettingsChange::Connection(_)
+            )
         );
         // A seeding section that is not a section the app may write is refused before the request is
         // built: a NaN ratio would go out as `null`, the server would read it as no limit and
         // answer "Saved.", and the file would lose the limit.
         if let SettingsCommand::Save(SettingsChange::Seeding(section)) = &command
             && let Err(problem) = crate::settings::validate_seeding(section)
+        {
+            self.notify(Notice::Error(problem.message().to_owned()));
+            return;
+        }
+        // A connection change is checked the same way: the server refuses a bad one too, but the
+        // answer should not depend on the server having the route, and nothing is sent that the
+        // app may not write.
+        if let SettingsCommand::Save(SettingsChange::Connection(change)) = &command
+            && let Err(problem) = crate::settings::validate_connection(change)
         {
             self.notify(Notice::Error(problem.message().to_owned()));
             return;
@@ -307,6 +320,12 @@ impl Backend {
             // from marking the whole settings state unsupported.
             SettingsCommand::Save(SettingsChange::Seeding(section)) => {
                 self.api.put_json("/api/v1/settings/seeding", &section)
+            }
+            // The connection settings, in the server's own shape: the port and the section. A server
+            // from before this route answers `404`, which the guard above keeps from marking the whole
+            // settings state unsupported.
+            SettingsCommand::Save(SettingsChange::Connection(change)) => {
+                self.api.put_json("/api/v1/settings/connection", &change)
             }
         };
         match self.api.json::<map::SettingsDto>(request).await {
