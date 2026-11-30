@@ -271,6 +271,15 @@ impl Backend {
             command,
             SettingsCommand::Save(SettingsChange::AltSpeed(_) | SettingsChange::Seeding(_))
         );
+        // A seeding section that is not a section the app may write is refused before the request is
+        // built: a NaN ratio would go out as `null`, the server would read it as no limit and
+        // answer "Saved.", and the file would lose the limit.
+        if let SettingsCommand::Save(SettingsChange::Seeding(section)) = &command
+            && let Err(problem) = crate::settings::validate_seeding(section)
+        {
+            self.notify(Notice::Error(problem.message().to_owned()));
+            return;
+        }
         let request = match command {
             SettingsCommand::Load => self.api.get("/api/v1/settings"),
             SettingsCommand::Save(SettingsChange::Speed(limits)) => {

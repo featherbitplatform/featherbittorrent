@@ -4834,6 +4834,54 @@ async fn remote_settings_round_trip() {
     within(server.shutdown()).await.expect("the last save ran");
 }
 
+/// A NaN ratio is refused before the request is built: JSON turns it into `null`, which the
+/// server would read as no limit and answer "Saved.", so the client refuses it first. The file
+/// and the view stay exactly as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nan_ratio_is_refused_before_it_is_sent() {
+    let lib = Library::new("remote_nan_seeding", vec![alice()], vec![]);
+    let (server, addr) = lib.serve().await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::Password, Some("alice"), None),
+        Secret::Password("hunter2".to_string().into()),
+        None,
+    );
+    wait_for_state(&mut client, true).await;
+    let before = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) => Some(view.clone()),
+        _ => None,
+    })
+    .await;
+    let file_before = std::fs::read_to_string(lib.paths.config_file()).ok();
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Seeding(SeedingConfig {
+            ratio: Some(f64::NAN),
+            minutes: Some(90),
+            action: SeedAction::Pause,
+        }),
+    ))));
+    let line = text(
+        notice_that(
+            &mut client,
+            |notice| matches!(notice, Notice::Error(line) if line == "The ratio must be a number from 0 to 9999."),
+        )
+        .await,
+    );
+    assert_eq!(line, "The ratio must be a number from 0 to 9999.");
+
+    let file_after = std::fs::read_to_string(lib.paths.config_file()).ok();
+    assert_eq!(file_after, file_before, "the refused save wrote nothing");
+    let snap = client.snapshot();
+    assert!(
+        matches!(&snap.settings, SettingsState::Loaded(view) if view == &before),
+        "the view is unchanged: {snap:?}"
+    );
+
+    shutdown(&mut client).await;
+    within(server.shutdown()).await.expect("the last save ran");
+}
+
 /// `Save(Proxy)` against a real server: the change goes out as `PUT /api/v1/settings/proxy`, the server
 /// writes it and switches its engine, and the view that comes back shows the proxy with the password
 /// reported as saved and never carried. `none` then takes it away again.
