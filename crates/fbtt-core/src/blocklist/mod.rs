@@ -366,10 +366,11 @@ pub fn problem_line(reason: &str) -> String {
 const UPDATE_FAILED: &str = "The blocklist could not be updated: ";
 
 /// The line a failed `Update now` is answered with on a remote connection: `reason` is already
-/// display-safe. It starts the same way every time, so a screen that is also waiting on a save can
-/// tell this refusal from the save's ([`is_update_failure`]).
+/// display-safe, and the whole line is made so again, so the prefix cannot push it past the limit.
+/// It starts the same way every time, so a screen that is also waiting on a save can tell this
+/// refusal from the save's ([`is_update_failure`]).
 pub fn update_failed(reason: &str) -> String {
-    format!("{UPDATE_FAILED}{reason}")
+    fbt::display_safe(&format!("{UPDATE_FAILED}{reason}"), fbt::MAX_DISPLAY_CHARS)
 }
 
 /// Whether `line` is [`update_failed`]'s.
@@ -569,6 +570,20 @@ mod tests {
         assert!(is_update_failure(&update_failed("x")));
         assert!(!is_update_failure(&problem_line("x")));
         assert!(!is_update_failure("Saved."));
+    }
+
+    #[test]
+    fn a_long_update_failure_stays_within_the_display_limit() {
+        let line = update_failed(&"x".repeat(fbt::MAX_DISPLAY_CHARS));
+        assert!(
+            line.chars().count() <= fbt::MAX_DISPLAY_CHARS,
+            "the line is {} characters",
+            line.chars().count()
+        );
+        assert!(
+            line.starts_with("The blocklist could not be updated: "),
+            "{line}"
+        );
     }
 
     #[test]
