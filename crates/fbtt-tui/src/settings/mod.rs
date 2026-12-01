@@ -1348,9 +1348,10 @@ pub(crate) struct PrivacyForm {
     base: PrivacyBase,
     /// The switches an override keeps off, as the last view said.
     pub(crate) forced: ForcedOff,
-    /// Whether a proxy is set on the engine, as the last view said: only then does a forced switch
-    /// say it is the proxy.
-    pub(crate) proxy_set: bool,
+    /// The proxy's type, as the last view said, and how it is doing, as the last snapshot said:
+    /// together they say which forced switch the proxy is the reason for.
+    pub(crate) proxy_kind: ProxyType,
+    pub(crate) proxy_health: ProxyHealth,
     /// The interface the file holds, as the last view said.
     pub(crate) saved_interface: Option<String>,
     /// Whether traffic flows through it, as the last view said.
@@ -1366,7 +1367,7 @@ pub(crate) struct PrivacyForm {
 }
 
 impl PrivacyForm {
-    fn new(view: &PrivacyView, proxy_set: bool) -> PrivacyForm {
+    fn new(view: &PrivacyView, proxy_kind: ProxyType, proxy_health: ProxyHealth) -> PrivacyForm {
         let base = PrivacyBase {
             dht: view.dht,
             pex: view.pex,
@@ -1382,7 +1383,8 @@ impl PrivacyForm {
             blocklist: Input::new(base.blocklist.clone()),
             base,
             forced: view.forced_off,
-            proxy_set,
+            proxy_kind,
+            proxy_health,
             saved_interface: view.interface.clone(),
             interface_up: view.interface_up,
             interfaces: view.interfaces.clone(),
@@ -1395,7 +1397,8 @@ impl PrivacyForm {
     /// Takes what the engine says now without touching what is typed.
     fn follow(&mut self, fresh: &PrivacyForm) {
         self.forced = fresh.forced;
-        self.proxy_set = fresh.proxy_set;
+        self.proxy_kind = fresh.proxy_kind.clone();
+        self.proxy_health = fresh.proxy_health.clone();
         self.saved_interface = fresh.saved_interface.clone();
         self.interface_up = fresh.interface_up;
         self.interfaces = fresh.interfaces.clone();
@@ -1468,14 +1471,24 @@ impl PrivacyForm {
         }
     }
 
-    /// Why the switch on `row` is off: the proxy only when one is set.
+    /// Why the switch on `row` is off, by the core's proxy rule: any proxy turns local peer
+    /// discovery off; the DHT goes off only behind an HTTP proxy or a SOCKS5 proxy that does not
+    /// relay UDP (a type this version does not know runs as SOCKS5); peer exchange is never the
+    /// proxy's doing. An interface binding turns local peer
+    /// discovery off too, and anything else is this run's (`serve --offline`).
     pub(crate) fn forced_reason(&self, row: PrivacyRow) -> &'static str {
-        if self.proxy_set {
-            OFF_FOR_PROXY
-        } else if row == PrivacyRow::Lsd && self.saved_interface.is_some() {
-            OFF_FOR_INTERFACE
-        } else {
-            OFF_THIS_RUN
+        let proxy_set = self.proxy_kind != ProxyType::None;
+        match row {
+            PrivacyRow::Dht
+                if self.proxy_kind == ProxyType::Http
+                    || (matches!(self.proxy_kind, ProxyType::Socks5 | ProxyType::Other(_))
+                        && self.proxy_health == ProxyHealth::UdpNotRelayed) =>
+            {
+                OFF_FOR_PROXY
+            }
+            PrivacyRow::Lsd if proxy_set => OFF_FOR_PROXY,
+            PrivacyRow::Lsd if self.saved_interface.is_some() => OFF_FOR_INTERFACE,
+            _ => OFF_THIS_RUN,
         }
     }
 
@@ -1586,7 +1599,7 @@ impl SettingsScreen {
             proxy: ProxyForm::new(&empty_proxy()),
             seeding: SeedingForm::new(&SeedingConfig::default()),
             connection: ConnectionForm::new(&ConnectionView::default()),
-            privacy: PrivacyForm::new(&PrivacyView::default(), false),
+            privacy: PrivacyForm::new(&PrivacyView::default(), ProxyType::None, ProxyHealth::Off),
             health: ProxyHealth::Off,
             proxy_loaded: false,
             seeding_loaded: false,
@@ -1640,6 +1653,7 @@ impl SettingsScreen {
         }
         self.refresh(&snap.settings);
         self.health = snap.proxy.clone();
+        self.privacy.proxy_health = snap.proxy.clone();
         if self.unsupported {
             // `SetLimits` has no acknowledgement: the snapshot that carries the numbers sent is it.
             if let Some(InFlight {
@@ -1725,7 +1739,11 @@ impl SettingsScreen {
             self.connection.incoming_off_for_proxy = fresh.incoming_off_for_proxy;
         }
         self.connection_loaded = true;
-        let fresh = PrivacyForm::new(&view.privacy, view.proxy.kind != ProxyType::None);
+        let fresh = PrivacyForm::new(
+            &view.privacy,
+            view.proxy.kind.clone(),
+            self.privacy.proxy_health.clone(),
+        );
         if !self.privacy.dirty() && (!self.privacy_loaded || fresh.base != self.privacy.base) {
             self.privacy = PrivacyForm {
                 row: self.privacy.row,

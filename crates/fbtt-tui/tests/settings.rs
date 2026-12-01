@@ -2457,6 +2457,8 @@ fn a_forced_off_switch_cannot_be_toggled_and_says_why() {
     if let SettingsState::Loaded(view) = &mut snap.settings {
         view.proxy = proxy_view(PasswordStorage::ConfigFile);
     }
+    // A SOCKS5 proxy keeps the DHT off only when it does not relay UDP.
+    snap.proxy = ProxyHealth::UdpNotRelayed;
     let mut model = open_privacy(&snap);
     let screen = Screen::new(&model, &snap, 120, 40);
     let text = screen.text();
@@ -2681,4 +2683,80 @@ fn an_open_form_follows_what_the_engine_says() {
     let text = Screen::new(&model, &newer, 160, 40).text();
     assert!(text.contains("Port in use now: 50001"), "{text}");
     assert!(text.contains("While a proxy is set"), "{text}");
+}
+
+/// The privacy section with one switch forced off, behind a proxy of `kind` doing `health`, with
+/// `interface` saved; the text drawn beside that switch.
+fn forced_line(row: &str, kind: ProxyType, health: ProxyHealth, interface: Option<&str>) -> String {
+    let forced = fbtt_core::ForcedOff {
+        dht: row == "DHT",
+        pex: row == "Peer exchange",
+        lsd: row == "Local peer discovery",
+    };
+    let mut snap = with_privacy(fbtt_core::PrivacyView {
+        dht: true,
+        pex: true,
+        lsd: true,
+        forced_off: forced,
+        interface: interface.map(str::to_string),
+        interface_up: interface.map(|_| true),
+        ..privacy_view()
+    });
+    if let SettingsState::Loaded(view) = &mut snap.settings {
+        view.proxy = ProxyView {
+            kind,
+            ..proxy_view(PasswordStorage::ConfigFile)
+        };
+    }
+    snap.proxy = health;
+    let model = open_privacy(&snap);
+    let screen = Screen::new(&model, &snap, 140, 40);
+    let (_, y) = screen.find(row).expect("the switch row");
+    screen.lines()[y].clone()
+}
+
+#[test]
+fn the_forced_off_reason_names_what_forced_it() {
+    const PROXY: &str = "Off while a proxy is set";
+    const INTERFACE: &str = "Off while a network interface is set";
+    const RUN: &str = "Off for this run";
+    // Peer exchange is never the proxy's doing.
+    let line = forced_line("Peer exchange", ProxyType::Http, ProxyHealth::Ok, None);
+    assert!(line.contains(RUN) && !line.contains(PROXY), "{line}");
+    // The DHT: an HTTP proxy turns it off.
+    let line = forced_line("DHT", ProxyType::Http, ProxyHealth::Ok, None);
+    assert!(line.contains(PROXY), "{line}");
+    // A SOCKS5 proxy that does not relay UDP turns it off.
+    let line = forced_line("DHT", ProxyType::Socks5, ProxyHealth::UdpNotRelayed, None);
+    assert!(line.contains(PROXY), "{line}");
+    // A SOCKS5 proxy that relays UDP does not: something else did.
+    let line = forced_line("DHT", ProxyType::Socks5, ProxyHealth::Ok, None);
+    assert!(line.contains(RUN) && !line.contains(PROXY), "{line}");
+    // Local peer discovery: any proxy turns it off, before an interface would.
+    let line = forced_line(
+        "Local peer discovery",
+        ProxyType::Socks5,
+        ProxyHealth::Ok,
+        Some("eth0"),
+    );
+    assert!(line.contains(PROXY), "{line}");
+    // No proxy, an interface saved: the interface.
+    let line = forced_line(
+        "Local peer discovery",
+        ProxyType::None,
+        ProxyHealth::Off,
+        Some("eth0"),
+    );
+    assert!(line.contains(INTERFACE), "{line}");
+    // Neither: this run.
+    let line = forced_line(
+        "Local peer discovery",
+        ProxyType::None,
+        ProxyHealth::Off,
+        None,
+    );
+    assert!(
+        line.contains(RUN) && !line.contains(PROXY) && !line.contains(INTERFACE),
+        "{line}"
+    );
 }
