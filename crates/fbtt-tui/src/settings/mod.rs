@@ -1714,6 +1714,10 @@ pub(crate) struct PlayerForm {
 /// What the Advanced section says under the arguments when the loaded ones cannot be shown one a line.
 pub(crate) const ARGS_REWRITTEN: &str = "Some arguments contain a line break or are blank. Saving any change to the player puts each line in its own argument and drops blank ones.";
 
+/// What the Advanced section says under the arguments when the loaded program has spaces around it.
+pub(crate) const PROGRAM_TRIMMED: &str =
+    "The program has spaces around it. Saving any change to the player removes them.";
+
 /// The text of a field that holds line breaks, as characters, with the caret kept inside it.
 fn caret_chars(input: &Input) -> (Vec<char>, usize) {
     let chars: Vec<char> = input.text.chars().collect();
@@ -1803,6 +1807,12 @@ impl PlayerForm {
             .args
             .iter()
             .any(|arg| arg.contains('\n') || arg.trim().is_empty())
+    }
+
+    /// Whether the loaded program has spaces around it. Saved untouched it goes out as it is; any
+    /// change to the player saves it trimmed.
+    pub(crate) fn trims_program(&self) -> bool {
+        self.loaded.program != self.loaded.program.trim()
     }
 
     fn values(&self) -> PlayerBase {

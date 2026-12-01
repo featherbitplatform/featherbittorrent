@@ -17,9 +17,9 @@ use crate::modal::{Input, Masked, keys_hint};
 use crate::model::Model;
 use crate::settings::{
     ARGS_REWRITTEN, AdvancedRow, ConnectionRow, DAY_NAMES, DownloadsRow, Focus, HTTP_HELP,
-    INCOMING_OFF_NOTE, INTERFACE_HELP, NEW_ADDRESS, PLAYER_HELP, PROXY_HELP, PrivacyRow, ProxyRow,
-    SECTIONS, SEEDING_HELP, SET_IN_CONFIG, SeedingRow, SettingsScreen, SpeedRow, TOO_OLD,
-    TuiSection, UDP_LINE, normal_row,
+    INCOMING_OFF_NOTE, INTERFACE_HELP, NEW_ADDRESS, PLAYER_HELP, PROGRAM_TRIMMED, PROXY_HELP,
+    PrivacyRow, ProxyRow, SECTIONS, SEEDING_HELP, SET_IN_CONFIG, SeedingRow, SettingsScreen,
+    SpeedRow, TOO_OLD, TuiSection, UDP_LINE, normal_row,
 };
 use crate::theme;
 
@@ -963,6 +963,9 @@ fn advanced_lines(
     lines.extend(rows);
     if at == AdvancedRow::Arguments {
         *cursor_line = start + caret_line;
+    }
+    if form.trims_program() {
+        lines.extend(wrapped(PROGRAM_TRIMMED, width, theme::INK_400));
     }
     if form.rewrites_arguments() {
         lines.extend(wrapped(ARGS_REWRITTEN, width, theme::INK_400));

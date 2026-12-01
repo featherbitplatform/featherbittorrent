@@ -3843,6 +3843,9 @@ fn the_footer_names_the_keys_of_the_advanced_rows() {
 
 const ARGS_REWRITTEN: &str = "Some arguments contain a line break or are blank. Saving any change to the player puts each line in its own argument and drops blank ones.";
 
+const PROGRAM_TRIMMED: &str =
+    "The program has spaces around it. Saving any change to the player removes them.";
+
 /// The screen as one line of words, without the frame, so a sentence wrapped over two rows still reads.
 fn flat(text: &str) -> String {
     text.split_whitespace()
@@ -3858,6 +3861,7 @@ fn an_untouched_player_form_sends_exactly_what_was_loaded() {
     let mut model = open_player(&snap);
     let text = Screen::new(&model, &snap, 120, 40).text();
     assert!(flat(&text).contains(ARGS_REWRITTEN), "{text}");
+    assert!(flat(&text).contains(PROGRAM_TRIMMED), "{text}");
     let actions = model.handle_key(ctrl_s(), &snap);
     assert_eq!(
         saved_player(&actions),
@@ -3879,6 +3883,34 @@ fn an_untouched_player_form_sends_exactly_what_was_loaded() {
     let model = open_player(&snap);
     let text = Screen::new(&model, &snap, 120, 40).text();
     assert!(!flat(&text).contains(ARGS_REWRITTEN), "{text}");
+}
+
+#[test]
+fn a_program_with_spaces_around_it_says_it_will_be_trimmed() {
+    let loaded = player(" mpv ", &["--fs"]);
+    let snap = with_advanced(advanced_view(), loaded.clone());
+    let mut model = open_player(&snap);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(flat(&text).contains(PROGRAM_TRIMMED), "{text}");
+    assert!(!flat(&text).contains(ARGS_REWRITTEN), "{text}");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(
+        saved_player(&actions),
+        loaded,
+        "an untouched save trimmed the program"
+    );
+    let _ = saved(&mut model);
+    // Any change to the player saves the program trimmed.
+    press(&mut model, &snap, KeyCode::Down);
+    replace_lines(&mut model, &snap, "--fs\n--mute");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(saved_player(&actions), player("mpv", &["--fs", "--mute"]));
+
+    // A program without spaces around it says nothing.
+    let snap = advanced_snap();
+    let model = open_player(&snap);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(!flat(&text).contains(PROGRAM_TRIMMED), "{text}");
 }
 
 /// The cache and the program changed, the player saved first with Ctrl+S on its row, then Esc and `s`
