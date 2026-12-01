@@ -15,16 +15,20 @@
 //! - **A proxy.** The client has no proxy but the one set (`no_proxy()` first, so no system proxy), for
 //!   every scheme: SOCKS5 with the name resolved by the proxy (`socks5h`), or HTTP. Its URL is checked to
 //!   parse the way the client will parse it, because a proxy URL the client could not read would leave it
-//!   with no proxy at all. The resolver then answers only the proxy's own name: a destination name never
-//!   resolves locally, so a connection that went direct could not even find its address. Literal
-//!   destinations are still judged.
+//!   with no proxy at all. The resolver then answers only the proxy's own name (the host of the URL the
+//!   client is handed, compared without regard to case): a destination name never resolves locally, so a
+//!   connection that went direct could not even find its address. Literal destinations are still judged;
+//!   names are the proxy's to resolve, so a proxy can reach what it can reach, this machine included.
 //! - **An interface.** The client is bound to one of its addresses (`local_address`), and the resolver
 //!   and the literal check keep to that address's family, since the client binds only connections of
 //!   the bound family. An interface that is set and missing fails the fetch.
 //! - **`--offline`.** Nothing leaves loopback: every fetch fails, except to the one address a test
 //!   allowed (`Fetcher::allowing`, `test-support` only).
 //! - **Bounds.** [`FETCH_DEADLINE`] around the whole fetch including the body, which is read chunk by
-//!   chunk and refused at [`MAX_SOURCE_BYTES`] whatever `Content-Length` said.
+//!   chunk and refused at [`MAX_SOURCE_BYTES`] whatever `Content-Length` said (a declared length over it
+//!   is refused before the body is read).
+//! - **Errors.** The text of a failed request is taken from the client's error with its URL removed, so
+//!   a token in the address's query never reaches a message or a log.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -176,7 +180,8 @@ struct Rules {
     exempt: Option<SocketAddr>,
     /// `--offline`.
     offline: bool,
-    /// The proxy's host when one is set: the only name the resolver answers then.
+    /// The host of the proxy URL the client is handed, when one is set: the only name the resolver
+    /// answers then.
     proxy_host: Option<String>,
     /// The family of the bound address, when the fetch is bound.
     family: Option<Family>,
@@ -251,7 +256,7 @@ impl Resolve for Judged {
                 return Err(Box::new(refused(OFFLINE)) as Box<dyn StdError + Send + Sync>);
             }
             if let Some(proxy_host) = &rules.proxy_host
-                && !proxy_host.eq_ignore_ascii_case(&host)
+                && !proxy_host.eq_ignore_ascii_case(unbracketed(&host))
             {
                 // With a proxy set, destination names are the proxy's to resolve. A name asked for
                 // here would be a connection about to go around the proxy.
@@ -348,7 +353,7 @@ impl Fetcher {
             .get(url.clone())
             .send()
             .await
-            .map_err(|error| self.reason(&error))?;
+            .map_err(|error| self.reason(error))?;
         let status = response.status();
         if !status.is_success() {
             return Err(format!("the server answered {}", status.as_u16()));
@@ -360,11 +365,7 @@ impl Fetcher {
             return Err(too_large());
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| self.reason(&error))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|error| self.reason(error))? {
             if (body.len() as u64).saturating_add(chunk.len() as u64) > MAX_SOURCE_BYTES {
                 return Err(too_large());
             }
@@ -376,11 +377,18 @@ impl Fetcher {
     /// The rules for this fetch's network, or why it cannot be made at all.
     fn rules(&self) -> Result<Rules, String> {
         let bound = self.bound_address()?;
-        let proxy = self.proxy();
+        // The name the client will ask for is the host of the URL it is handed, as that URL spells it
+        // (lower case and punycode for an `http` proxy), not the setting as it was typed.
+        let proxy_host = match self.proxy() {
+            Some(proxy) => {
+                Some(unbracketed(proxy_url(proxy)?.host_str().unwrap_or_default()).to_owned())
+            }
+            None => None,
+        };
         Ok(Rules {
             exempt: self.exempt,
             offline: self.network.offline,
-            proxy_host: proxy.map(|proxy| unbracketed(&proxy.host).to_owned()),
+            proxy_host,
             family: bound.map(family),
         })
     }
@@ -413,7 +421,7 @@ impl Fetcher {
                 .find(|ip| ip.to_canonical().is_ipv4() == v4)
         };
         match first(true).or_else(|| first(false)) {
-            Some(ip) => Ok(Some(ip)),
+            Some(ip) => Ok(Some(ip.to_canonical())),
             None => Err(format!(
                 "the network interface {} is not up",
                 fbt::display_safe(name, fbt::MAX_DISPLAY_CHARS)
@@ -466,9 +474,11 @@ impl Fetcher {
 
     /// The reason a request failed, in one phrase: a refusal of this module's as it was worded, a
     /// timeout as the deadline, otherwise what failed and the innermost cause, with the proxy's login
-    /// taken out.
-    fn reason(&self, error: &reqwest::Error) -> String {
-        let mut cause: Option<&(dyn StdError + 'static)> = Some(error);
+    /// taken out. The error's URL is removed before any of its text is read, so a token in the query
+    /// never reaches the reason.
+    fn reason(&self, error: reqwest::Error) -> String {
+        let error = error.without_url();
+        let mut cause: Option<&(dyn StdError + 'static)> = Some(&error);
         let mut innermost = String::new();
         while let Some(current) = cause {
             if let Some(refusal) = current.downcast_ref::<Refused>() {
@@ -514,6 +524,10 @@ fn unbracketed(host: &str) -> &str {
 /// `http://`, with the login in it. Checked to parse the way the client parses it, with a scheme and an
 /// authority, because a proxy URL the client cannot read would leave it with no proxy and connecting
 /// directly.
+///
+/// hyper-util reads the user name and password back with `percent_decode_str`, and the `url` crate's
+/// userinfo encoding leaves `%` as it is, so a `%` is written as `%25` first: what the proxy receives is
+/// then exactly what was set (`:`, `@`, `/`, `#`, `?`, space and non-ASCII are encoded by `url`).
 fn proxy_url(proxy: &ProxySetting) -> Result<Url, String> {
     let scheme = match proxy.kind {
         ProxyType::Http => "http",
@@ -530,9 +544,14 @@ fn proxy_url(proxy: &ProxySetting) -> Result<Url, String> {
     let mut url = Url::parse(&format!("{scheme}://{host}:{}", proxy.port))
         .map_err(|_| "the proxy setting cannot be used".to_owned())?;
     if let Some(user) = proxy.username.as_deref().filter(|user| !user.is_empty()) {
-        url.set_username(user)
+        url.set_username(&escape_percent(user))
             .map_err(|()| "the proxy setting cannot be used".to_owned())?;
-        url.set_password(proxy.password.as_deref().filter(|pass| !pass.is_empty()))
+        let password = proxy
+            .password
+            .as_deref()
+            .filter(|pass| !pass.is_empty())
+            .map(escape_percent);
+        url.set_password(password.as_deref())
             .map_err(|()| "the proxy setting cannot be used".to_owned())?;
     }
     let parsed: axum::http::Uri = url
@@ -543,6 +562,11 @@ fn proxy_url(proxy: &ProxySetting) -> Result<Url, String> {
         return Err("the proxy setting cannot be used".to_owned());
     }
     Ok(url)
+}
+
+/// `text` with every `%` written as `%25`, so a percent-decoder reads it back as it was.
+fn escape_percent(text: &str) -> String {
+    text.replace('%', "%25")
 }
 
 #[cfg(test)]
@@ -726,6 +750,48 @@ mod tests {
         );
     }
 
+    /// `percent_decode_str` as hyper-util applies it: `%` and two hex digits is that byte, anything
+    /// else is kept, and the bytes are read as UTF-8.
+    fn percent_decoded(text: &str) -> String {
+        fn hex(byte: u8) -> Option<u8> {
+            char::from(byte)
+                .to_digit(16)
+                .and_then(|digit| u8::try_from(digit).ok())
+        }
+        let bytes = text.as_bytes();
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] == b'%'
+                && let (Some(high), Some(low)) = (
+                    bytes.get(at + 1).copied().and_then(hex),
+                    bytes.get(at + 2).copied().and_then(hex),
+                )
+            {
+                out.push(high * 16 + low);
+                at += 3;
+            } else {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// The login a proxy receives from `url`, read the way hyper-util's matcher reads it: the URL
+    /// parsed as an `http::Uri`, its authority split at the first `@`, the user information at the
+    /// first `:`, each half percent-decoded.
+    fn login_received(url: &Url) -> (String, Option<String>) {
+        let uri: axum::http::Uri = url.as_str().parse().expect("the client can parse it");
+        let authority = uri.authority().expect("an authority").as_str();
+        let (userinfo, _) = authority.split_once('@').expect("a login");
+        let (user, pass) = match userinfo.split_once(':') {
+            Some((user, pass)) => (user, Some(pass)),
+            None => (userinfo, None),
+        };
+        (percent_decoded(user), pass.map(percent_decoded))
+    }
+
     #[test]
     fn the_proxy_url_carries_the_login_and_socks5h() {
         let proxy = ProxySetting {
@@ -741,5 +807,90 @@ mod tests {
         assert_eq!(url.port(), Some(1080));
         assert_eq!(url.username(), "us%20er");
         assert_eq!(url.password(), Some("p%40ss%3Aword"));
+        assert_eq!(
+            login_received(&url),
+            ("us er".to_owned(), Some("p@ss:word".to_owned()))
+        );
+
+        // Whatever the login holds, the proxy receives it exactly, through either kind of proxy.
+        for kind in [ProxyType::Socks5, ProxyType::Http] {
+            for (user, pass) in [
+                ("a%41b", "%"),
+                ("%", "a%41b"),
+                ("%25", "100%"),
+                ("@:/#? ", "@:/#? %"),
+                ("\u{fc}ser \u{65e5}", "p\u{e4}ss%41\u{1f511}"),
+            ] {
+                let url = proxy_url(&ProxySetting {
+                    kind: kind.clone(),
+                    host: "proxy.lan".to_owned(),
+                    port: 3128,
+                    username: Some(user.to_owned()),
+                    password: Some(pass.to_owned()),
+                })
+                .expect("a usable proxy url");
+                assert_eq!(
+                    login_received(&url),
+                    (user.to_owned(), Some(pass.to_owned())),
+                    "{kind:?} {user:?} {pass:?}: {url}"
+                );
+            }
+        }
+    }
+
+    /// The resolver answers the proxy by the host of the URL the client is handed, whatever case the
+    /// setting was typed in and, for an HTTP proxy, as the punycode the client asks for.
+    #[tokio::test]
+    async fn the_proxy_name_is_matched_as_the_client_asks_for_it() {
+        for (kind, typed, asked) in [
+            (ProxyType::Http, "PROXY.Lan", "proxy.lan"),
+            (
+                ProxyType::Http,
+                "B\u{fc}cher.Example",
+                "xn--bcher-kva.example",
+            ),
+            (
+                ProxyType::Http,
+                "B\u{fc}cher.Example",
+                "XN--BCHER-KVA.EXAMPLE",
+            ),
+            (ProxyType::Socks5, "PROXY.Lan", "proxy.lan"),
+            (ProxyType::Socks5, "PROXY.Lan", "PROXY.LAN"),
+        ] {
+            let fetcher = Fetcher::new(Network {
+                proxy: Some(ProxySetting {
+                    kind: kind.clone(),
+                    host: typed.to_owned(),
+                    port: 3128,
+                    username: None,
+                    password: None,
+                }),
+                ..Network::default()
+            });
+            let rules = fetcher.rules().expect("usable rules");
+            let resolver = Judged {
+                lookup: Arc::new(Rebinding(AtomicUsize::new(1))),
+                rules,
+            };
+            let answers = resolver.resolve(asked.parse().expect("a name")).await;
+            assert!(answers.is_ok(), "{kind:?} {typed} asked as {asked}");
+            let other = resolver
+                .resolve("lists.example".parse().expect("a name"))
+                .await;
+            assert!(other.is_err(), "{kind:?} {typed}");
+        }
+    }
+
+    /// A binding's IPv4-mapped address is bound as the IPv4 address it is.
+    #[test]
+    fn a_mapped_bound_address_is_bound_as_ipv4() {
+        let fetcher = Fetcher::new(Network {
+            binding: Binding {
+                name: Some("tun9".to_owned()),
+                addresses: vec![ip("::ffff:192.0.2.1")],
+            },
+            ..Network::default()
+        });
+        assert_eq!(fetcher.bound_address(), Ok(Some(ip("192.0.2.1"))));
     }
 }
