@@ -806,7 +806,7 @@ async fn run_loop(
                                 play_file(
                                     &jobs,
                                     runtime.clone(),
-                                    player_to_play(snap, &parts.snapshots),
+                                    player_to_play(&parts.snapshots),
                                     paths.play_dir(),
                                     target,
                                 );
@@ -1221,16 +1221,12 @@ fn forget(target: RemoteTarget, store: &Arc<dyn SecretStore + Send + Sync>, jobs
 /// The player a Play starts: the newest snapshot's, this machine's player as the run started with it or
 /// as a player save since changed it.
 ///
-/// The screen's own copy (`screen`) can be older than that: a player save answers `Saved.` and then
-/// publishes, and the loop can drain the notices - the `Saved.` and a Play pressed right after it - before
-/// its snapshot branch has taken the snapshot that carries the save. So the channel is asked first.
-fn player_to_play(screen: &Snapshot, snapshots: &watch::Receiver<Arc<Snapshot>>) -> PlayerConfig {
-    match snapshots.has_changed() {
-        // Nothing published since the loop last took a snapshot: the screen's copy is the newest.
-        Ok(false) => screen.player.clone(),
-        // Something newer, or a backend that has gone: the channel's last value is the newest there is.
-        _ => snapshots.borrow().player.clone(),
-    }
+/// Read off the channel, never the screen's own copy: a player save answers `Saved.` and then publishes,
+/// and the loop can drain the notices - the `Saved.` and a Play pressed right after it - before its
+/// snapshot branch has taken the snapshot that carries the save. The channel's current value is the
+/// newest whatever has or has not been marked seen.
+fn player_to_play(snapshots: &watch::Receiver<Arc<Snapshot>>) -> PlayerConfig {
+    snapshots.borrow().player.clone()
 }
 
 /// Ask the media player to open one target, and send back the one line about it.
@@ -2526,7 +2522,7 @@ mod tests {
         let old = snapshot();
         let (tx, mut rx) = tokio::sync::watch::channel(std::sync::Arc::new(old.clone()));
         // The loop has seen this one: it is what the screen draws.
-        let screen = rx.borrow_and_update().clone();
+        rx.borrow_and_update();
         let saved = fbtt_core::PlayerConfig {
             program: "the-saved-player".to_string(),
             args: Vec::new(),
@@ -2537,10 +2533,10 @@ mod tests {
         }))
         .expect("the receiver is alive");
 
-        assert_eq!(super::player_to_play(&screen, &rx), saved);
-        // Once the loop has taken it, the screen's copy is the same answer.
-        let screen = rx.borrow_and_update().clone();
-        assert_eq!(super::player_to_play(&screen, &rx), saved);
+        assert_eq!(super::player_to_play(&rx), saved);
+        // Once the loop has taken it, the answer is the same.
+        rx.borrow_and_update();
+        assert_eq!(super::player_to_play(&rx), saved);
     }
 
     fn snapshot() -> fbtt_core::Snapshot {
