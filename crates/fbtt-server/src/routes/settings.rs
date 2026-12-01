@@ -1116,7 +1116,7 @@ pub(super) async fn put_privacy(
     let Json(body) = given?;
     let change = PrivacyConfig::from(body);
     let list = list_now(shared.interfaces()).await;
-    if let Err(problem) = validate_privacy(&change, &list) {
+    if let Err(problem) = validate_privacy(&change, &list, shared.binding().name.as_deref()) {
         return Err(problem_error(problem));
     }
     blocklist_is_inside(&shared, change.blocklist.as_deref()).await?;

@@ -1338,7 +1338,7 @@ impl Backend {
     /// happened is read back from the engine, never assumed.
     async fn save_privacy(&mut self, change: PrivacyConfig) -> bool {
         let list = list_now(&self.interfaces).await;
-        if let Err(problem) = validate_privacy(&change, &list) {
+        if let Err(problem) = validate_privacy(&change, &list, self.binding.name.as_deref()) {
             self.notify(Notice::Error(problem.message().to_owned()));
             return false;
         }
