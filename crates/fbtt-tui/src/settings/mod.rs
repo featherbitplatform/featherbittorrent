@@ -234,14 +234,14 @@ struct InFlight {
 }
 
 /// How long a save may go unanswered before the screen gives up waiting for it. A remote call gives
-/// up after 30 seconds and says so itself, so this is a little longer: the backend's own line comes
-/// first, and this one is for an answer that was lost.
+/// up after 30 seconds, so this covers one full request with room to spare: an ordinary slow answer
+/// is not reported as missing. A save that waits behind other calls or a new sign-in can still take
+/// longer, and then the screen says [`NO_ANSWER`] although the save may yet go through.
 const SAVE_TIMEOUT: Duration = Duration::from_secs(35);
 /// What the screen says when that happens.
 const NO_ANSWER: &str = "No answer from the server.";
-/// How long after its send a save that timed out may still be answered: a remote call that is
-/// refused once is sent again, 30 seconds each, and this leaves room to spare. Until then its late
-/// answer is not taken for a newer save's.
+/// How long an answer to a save that was given up on is still taken for that save and not for a
+/// newer one.
 const LATE_ANSWER: Duration = Duration::from_secs(75);
 /// How long `Update now` is waited on for a refusal. The server answers that route within 10 seconds.
 const UPDATE_WAIT: Duration = Duration::from_secs(10);
