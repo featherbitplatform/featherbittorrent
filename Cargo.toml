@@ -94,6 +94,11 @@ tokio = { version = "1", default-features = false }
 # already in the tree; no default features to turn off.
 if-addrs = "0.15"
 
+# Gzip blocklists (settings round 3): a list whose first two bytes are gzip's magic is inflated here, on the
+# blocking pool, with its output capped while it inflates. The pure-Rust backend only, no C zlib; the
+# version is the one already in Cargo.lock.
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+
 # The server's login stack (Task 2): Argon2id password hashes, Ed25519 device keys and `sshsig`
 # login signatures, session tokens and challenge nonces, and the base64 they are spelled in.
 argon2 = "0.6"

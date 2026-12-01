@@ -163,6 +163,10 @@ pub(crate) struct Shared {
     /// The last error the engine answered a move onto the interface's addresses with, while the moves
     /// keep failing: the watcher logs a warning when it changes, not on every list.
     rebind_problem: Mutex<Option<String>>,
+    /// The blocklist loader's handle ([`fbtt_core::blocklist::Blocklist`]): the privacy save and Update
+    /// now ask it for a load, under [`changing_config`](Self::changing_config) so loads are asked for in
+    /// the order the saves were made, and the view reads its state. Its task is the server's to stop.
+    blocklist: fbtt_core::blocklist::Blocklist,
     /// Where the proxy password is kept instead of `config.yaml`, on the desktop app's engine
     /// ([`crate::DesktopAccess::proxy_password`]); `None` on any other server. Not in a `Debug` printing.
     proxy_password: Option<Arc<crate::KeychainWorker>>,
@@ -258,6 +262,7 @@ impl Shared {
         seeding_updates: tokio::sync::watch::Sender<fbtt_core::SeedingConfig>,
         options: &fbtt_core::EngineOptions,
         binding: fbtt_core::Binding,
+        blocklist: fbtt_core::blocklist::Blocklist,
     ) -> Self {
         // The login stores are built from the server section; a config with none is the defaults, which is
         // what `Server::build` serves on in the same case.
@@ -289,6 +294,7 @@ impl Shared {
             interfaces: Arc::clone(options.interfaces()),
             binding: Mutex::new(binding),
             rebind_problem: Mutex::new(None),
+            blocklist,
             proxy_password,
             automation,
             alt_updates,
@@ -407,6 +413,35 @@ impl Shared {
         if went_away {
             tracing::warn!("{}", fbtt_core::interfaces::waiting_for(&name));
         }
+    }
+
+    /// How a blocklist fetch reaches the network now: the proxy this run's engine is on, the interface
+    /// binding it holds and `--offline`.
+    pub(crate) fn blocklist_network(&self) -> fbtt_core::blocklist::Network {
+        fbtt_core::blocklist::Network {
+            proxy: locked(&self.current).proxy.clone(),
+            binding: self.binding(),
+            offline: self.offline,
+        }
+    }
+
+    /// Asks the loader for `source` (`None`: an empty filter), reached the way the engine is. A caller
+    /// holds the config lock, so loads are asked for in the order the saves that named them were made.
+    pub(crate) fn request_blocklist(&self, source: Option<String>) -> u64 {
+        self.blocklist.request(source, self.blocklist_network())
+    }
+
+    /// Update now: asks for the source the running privacy section names, under the config lock, and
+    /// returns the request's generation.
+    pub(crate) async fn update_blocklist(&self) -> u64 {
+        let _guard = self.changing_config.lock().await;
+        let source = locked(&self.current).privacy.blocklist.clone();
+        self.request_blocklist(source)
+    }
+
+    /// The blocklist loader's handle: its state for a view, and the wait for a load to finish.
+    pub(crate) fn blocklist(&self) -> &fbtt_core::blocklist::Blocklist {
+        &self.blocklist
     }
 
     /// The keychain the proxy password is kept in, when this is the desktop app's engine on a system that
@@ -1760,6 +1795,12 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
             put(settings::put_privacy).layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
         )
         .route("/api/v1/settings/interfaces", get(settings::get_interfaces))
+        // Update now: the blocklist the privacy section names, loaded again. Answers the view once the
+        // load is done, or after a few seconds with the load still running.
+        .route(
+            "/api/v1/settings/blocklist/update",
+            post(settings::post_blocklist_update),
+        )
         .with_state(shared)
 }
 

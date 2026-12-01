@@ -15,6 +15,7 @@
 
 pub mod alt_speed;
 pub mod auth;
+pub mod blocklist;
 pub mod client;
 pub mod config;
 pub mod downloads;
@@ -61,7 +62,8 @@ pub use settings::{
     ForcedOff, OnCompleteSet, OnCompleteView, PROXY_PASSWORD_IN_CONFIG, PasswordChange,
     PasswordStorage, PrivacyView, ProxyChange, ProxyView, SeedingView, SettingsProblem,
     SettingsView, next_base, port_change, port_not_free, privacy_base, validate_alt_speed,
-    validate_connection, validate_downloads, validate_privacy, validate_seeding,
+    validate_blocklist_source, validate_connection, validate_downloads, validate_privacy,
+    validate_seeding,
 };
 pub use ui_state::{LastUsed, LoginMethod, RemoteTarget, UiState};
 

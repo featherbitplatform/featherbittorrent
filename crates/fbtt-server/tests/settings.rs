@@ -4595,3 +4595,182 @@ async fn an_unknown_privacy_key_is_refused() {
     assert!(!served.file().exists(), "nothing was written");
     served.stop().await;
 }
+
+/// The privacy body with `blocklist` as its source and everything else at the defaults.
+fn blocklist_body(blocklist: Value) -> Value {
+    json!({ "dht": true, "pex": true, "lsd": true, "interface": null, "blocklist": blocklist })
+}
+
+/// Reads `GET /api/v1/settings` until its blocklist state satisfies `ready`, and returns that state.
+async fn blocklist_state_until(
+    served: &Served,
+    client: &reqwest::Client,
+    token: &str,
+    ready: impl Fn(&Value) -> bool,
+) -> Value {
+    within(async {
+        loop {
+            let view = body(get_bearer(client, &served.url("/api/v1/settings"), token).await).await;
+            let state = view["privacy"]["blocklist_state"].clone();
+            if ready(&state) {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+}
+
+/// A blocklist file inside the allowed folders is loaded after the save; after the file changes, Update
+/// now loads it again and answers the view with the new count, and the engine holds the new list.
+#[tokio::test(flavor = "multi_thread")]
+async fn update_now_reloads() {
+    let served = Served::start("settings-blocklist-update", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+    let list = served.download_dir().join("lists").join("block.p2p");
+    fs::create_dir_all(list.parent().expect("a folder")).expect("make the folder");
+    fs::write(&list, "one:10.5.0.1-10.5.0.2\n").expect("write the list");
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/privacy"),
+        &token,
+        blocklist_body(json!(list.to_string_lossy())),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        file_privacy(&served).blocklist.as_deref(),
+        Some(list.to_string_lossy().as_ref())
+    );
+    let state = blocklist_state_until(&served, &client, &token, |state| state["ranges"] == 1).await;
+    assert!(state["problem"].is_null(), "{state}");
+    assert!(state["updated_unix"].is_u64(), "{state}");
+    assert!(
+        served
+            .server
+            .ip_filter()
+            .is_blocked("10.5.0.2".parse().expect("an address"))
+    );
+
+    fs::write(&list, "one:10.5.0.1-10.5.0.2\n10.6.0.0/16\n# note\n").expect("write the list");
+    let response = post_bearer(
+        &client,
+        &served.url("/api/v1/settings/blocklist/update"),
+        &token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = body(response).await;
+    assert_eq!(view["privacy"]["blocklist_state"]["ranges"], 2, "{view}");
+    assert!(
+        served
+            .server
+            .ip_filter()
+            .is_blocked("10.6.7.8".parse().expect("an address"))
+    );
+    served.stop().await;
+}
+
+/// A blocklist file outside the allowed folders is refused, and so is one reached through a link inside
+/// them that leads out; nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_outside_the_roots_is_refused() {
+    let served = Served::start("settings-blocklist-outside", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+    let outside = served.dir.path().join("elsewhere").join("block.p2p");
+    fs::create_dir_all(outside.parent().expect("a folder")).expect("make the folder");
+    fs::write(&outside, "10.5.0.1\n").expect("write the list");
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut refused = vec![outside.clone()];
+    #[cfg(unix)]
+    {
+        let inside = served.download_dir().join("link.p2p");
+        fs::create_dir_all(served.download_dir()).expect("make the folder");
+        std::os::unix::fs::symlink(&outside, &inside).expect("a link that leads out");
+        refused.push(inside);
+    }
+    for path in refused {
+        let response = put_bearer(
+            &client,
+            &served.url("/api/v1/settings/privacy"),
+            &token,
+            blocklist_body(json!(path.to_string_lossy())),
+        )
+        .await;
+        let (status, code, message) = error_of(response).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{}", path.display());
+        assert_eq!(code, "outside_roots");
+        assert_eq!(
+            message,
+            "Choose a file inside the server's allowed folders."
+        );
+    }
+    assert!(!served.file().exists(), "nothing was written");
+    assert!(served.server.ip_filter().is_empty());
+    served.stop().await;
+}
+
+/// A source that is neither an absolute path nor an http or https address, or that carries a login, is
+/// refused with the plan's line; nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_that_is_neither_path_nor_address_is_refused() {
+    let served = Served::start("settings-blocklist-bad", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+    for source in [
+        "relative/block.p2p",
+        "ftp://lists.example/block.p2p",
+        "file:///etc/hosts",
+        "http://user:secret@lists.example/block.p2p",
+        "",
+    ] {
+        let response = put_bearer(
+            &client,
+            &served.url("/api/v1/settings/privacy"),
+            &token,
+            blocklist_body(json!(source)),
+        )
+        .await;
+        let (status, code, message) = error_of(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{source}");
+        assert_eq!(code, "invalid_setting");
+        assert_eq!(message, "Write a file path or an http or https address.");
+        assert!(!message.contains("secret"));
+    }
+    assert!(!served.file().exists(), "nothing was written");
+    served.stop().await;
+}
+
+/// A blocklist file outside the allowed folders that the config file names by hand (no save checked it)
+/// is still not read: the load checks the roots again, links followed, and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_edited_file_outside_the_roots_is_not_loaded() {
+    let outside = ScratchDir::new("settings-blocklist-hand-outside");
+    let list = outside.path().join("block.p2p");
+    fs::write(&list, "10.5.0.1\n").expect("write the list");
+    let source = list.to_string_lossy().into_owned();
+    let served = Served::start("settings-blocklist-hand", move |scratch| Config {
+        privacy: PrivacyConfig {
+            blocklist: Some(source),
+            ..PrivacyConfig::default()
+        },
+        ..with_alice(scratch)
+    })
+    .await;
+    let client = http();
+    let token = bearer(&served).await;
+    let state = blocklist_state_until(&served, &client, &token, |state| {
+        !state["problem"].is_null()
+    })
+    .await;
+    assert_eq!(
+        state["problem"],
+        "Can't load the blocklist: the file is outside the server's allowed folders"
+    );
+    assert!(served.server.ip_filter().is_empty());
+    served.stop().await;
+}

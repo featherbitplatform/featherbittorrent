@@ -33,6 +33,8 @@ fbt-api.workspace = true
 # Only the `Stream` trait, polled by hand in the event stream reader: reqwest's body stream is one,
 # and this adds no version to the lock (see the workspace comment).
 futures-core.workspace = true
+# A gzip blocklist, inflated with its output capped while it inflates.
+flate2.workspace = true
 # The machine's network interfaces, for the privacy settings' interface binding and its watcher.
 if-addrs.workspace = true
 # The alt-speed schedule reads the machine's local weekday and minute through it; the loop's
@@ -46,10 +48,15 @@ getrandom.workspace = true
 # The remote backend (Task 6): rustls with the `ring` provider, which is what `fbt`'s own `tls`
 # feature builds, so no second crypto provider joins the tree; `json` for the bodies it sends and
 # reads, `stream` for the event stream.
-reqwest = { workspace = true, features = ["rustls-tls", "json", "stream"] }
+# `socks` is the blocklist fetch's: with a SOCKS5 proxy set, a blocklist address is fetched through it with the
+# name resolved by the proxy (`socks5h`). It adds no crate: reqwest 0.12's SOCKS client is hyper-util's.
+reqwest = { workspace = true, features = ["rustls-tls", "json", "stream", "socks"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
+# The blocklist fetch tells a literal address in a web address (and in every redirect) from a name with
+# `Url::host()`, the same parser reqwest dials with. Already in the tree through reqwest.
+url.workspace = true
 # The SHA-256 a stream token is stored as: the token itself is returned once on issue and
 # is a credential from then on, so what a store keeps is its hash and the compare is on it.
 sha2.workspace = true
@@ -85,6 +92,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 # The streaming tests' client: plain http to loopback, which needs no TLS and
 # speaks HTTP/1.1, so the workspace's default-features-off reqwest is enough.
 reqwest.workspace = true
+# The blocklist tests write gzip lists, and a gzip bomb, to load.
+flate2.workspace = true
 
 # A stand-in for a media player (`testbin/fake_player.rs`): it records what it was handed and exits,
 # so no test needs a real mpv or VLC and none of them opens a window. The feature keeps it out of
@@ -151,3 +160,11 @@ required-features = ["test-support"]
 name = "downloads"
 required-features = ["test-support"]
 
+
+# The IP blocklist end to end: a list from a file and from a web address on loopback, gzip and its bomb,
+# the old list kept when a load fails, and the refusals that keep a fetch off loopback, private networks
+# and a direct connection. It starts backends with `LocalBackend::start_for_test_with_options` and fetches
+# with the loopback-allowing test constructor, so it needs `test-support` too.
+[[test]]
+name = "blocklist"
+required-features = ["test-support"]

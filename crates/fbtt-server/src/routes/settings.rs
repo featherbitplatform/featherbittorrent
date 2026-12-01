@@ -674,13 +674,59 @@ async fn view(
             encryption: config.connection.encryption,
             incoming_off_for_proxy: config.proxy.as_ref().is_some_and(|proxy| proxy.is_set()),
         },
-        privacy: PrivacyView::read(
-            &config.privacy,
-            shared.session(),
-            &shared.binding(),
-            &list_now(shared.interfaces()).await,
-        ),
+        privacy: PrivacyView {
+            blocklist_state: shared.blocklist().state(),
+            ..PrivacyView::read(
+                &config.privacy,
+                shared.session(),
+                &shared.binding(),
+                &list_now(shared.interfaces()).await,
+            )
+        },
     })
+}
+
+/// How long `POST /api/v1/settings/blocklist/update` waits for its load before it answers with the load
+/// still running. A file loads well within it; a slow web address answers later, in the state a
+/// `GET /api/v1/settings` reads.
+const UPDATE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `POST /api/v1/settings/blocklist/update` (Update now): loads the blocklist the running privacy section
+/// names again, and answers the view once that load is done, or after [`UPDATE_WAIT`] with it still
+/// running. The result is in `privacy.blocklist_state`: a failed load keeps the list in force and says
+/// why in its `problem`. With no source set the filter is emptied.
+pub(super) async fn post_blocklist_update(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+) -> Result<Json<SettingsView>, RouteError> {
+    let generation = shared.update_blocklist().await;
+    shared.blocklist().settled(generation, UPDATE_WAIT).await;
+    let config = shared.current_config();
+    Ok(Json(view(&shared, &config, &headers).await?))
+}
+
+/// Whether a blocklist file a privacy save names is inside the folders this server serves: below a root
+/// as written, and below one again once the deepest part of the path that exists is resolved
+/// ([`inside_roots`], the check the downloads folders get), so a link inside the roots that leads out is
+/// refused. A web address is not a file and passes. The load checks the file again, links followed.
+async fn blocklist_is_inside(shared: &Arc<Shared>, source: Option<&str>) -> Result<(), RouteError> {
+    let Some(Ok(fbtt_core::blocklist::Source::File(path))) =
+        source.map(fbtt_core::blocklist::Source::parse)
+    else {
+        return Ok(());
+    };
+    let roots = Arc::clone(&shared.roots);
+    let inside = tokio::task::spawn_blocking(move || inside_roots(&roots, &path))
+        .await
+        .map_err(|problem| {
+            tracing::warn!(problem = %problem, "the blocklist file could not be checked");
+            RouteError::internal("the blocklist file could not be checked")
+        })?;
+    if inside {
+        Ok(())
+    } else {
+        Err(problem_error(SettingsProblem::BlocklistOutsideRoots))
+    }
 }
 
 /// The body of `PUT /api/v1/settings/alt-speed/active`: the switch, and nothing else. A body naming
@@ -1070,9 +1116,10 @@ pub(super) async fn put_privacy(
     let Json(body) = given?;
     let change = PrivacyConfig::from(body);
     let list = list_now(shared.interfaces()).await;
-    if let Err(problem) = validate_privacy(&change, &list) {
+    if let Err(problem) = validate_privacy(&change, &list, shared.binding().name.as_deref()) {
         return Err(problem_error(problem));
     }
+    blocklist_is_inside(&shared, change.blocklist.as_deref()).await?;
     let previous: Arc<Mutex<Option<PrivacyConfig>>> = Arc::default();
     let previous_for_change = Arc::clone(&previous);
     let applying = Arc::clone(&shared);
@@ -1087,6 +1134,11 @@ pub(super) async fn put_privacy(
             move |config: &Config| {
                 let proxy = config.proxy.clone();
                 async move {
+                    // A source that changed is loaded once the save stands: asked for here, under the
+                    // lock, and loaded on the loader's own task, so the answer does not wait for it.
+                    let reload = locked(&previous)
+                        .as_ref()
+                        .is_none_or(|before| before.blocklist != change.blocklist);
                     let session = applying.session().clone();
                     // The list again, now that the lock is held: what the engine is bound to is the
                     // interface as it is at this moment.
@@ -1124,6 +1176,9 @@ pub(super) async fn put_privacy(
                             {
                                 tracing::warn!(error = %e, "the PEX switch could not be applied");
                             }
+                            if reload {
+                                applying.request_blocklist(change.blocklist.clone());
+                            }
                             return Err(RouteError::new(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "interface_not_applied",
@@ -1148,6 +1203,9 @@ pub(super) async fn put_privacy(
                             // and the answer says what the engine did not take.
                             applying.set_base_settings(next);
                             applying.set_binding(binding);
+                            if reload {
+                                applying.request_blocklist(change.blocklist.clone());
+                            }
                             return Err(RouteError::new(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "privacy_not_applied",
@@ -1171,6 +1229,9 @@ pub(super) async fn put_privacy(
                         }
                         applying.set_base_settings(next);
                         applying.set_binding(binding);
+                        if reload {
+                            applying.request_blocklist(change.blocklist.clone());
+                        }
                         return Ok(());
                     };
                     // The engine kept what it had: so do the file and this run's view.
@@ -1318,7 +1379,7 @@ fn pin_roots_before_moving(config: &mut Config, change: &DownloadsChange, roots:
 /// not serve, `400 invalid_setting` for anything else, each with the plan's own line for the problem.
 fn problem_error(problem: SettingsProblem) -> RouteError {
     match problem {
-        SettingsProblem::OutsideRoots => {
+        SettingsProblem::OutsideRoots | SettingsProblem::BlocklistOutsideRoots => {
             RouteError::new(StatusCode::FORBIDDEN, "outside_roots", problem.message())
         }
         _ => RouteError::new(

@@ -28,9 +28,9 @@ use fbtt_core::scratch::ScratchDir;
 use fbtt_core::{
     AddSource, AltSpeedConfig, AuthConfig, Client, ClockTime, Command, Config, Connection,
     ConnectionChange, Day, DeviceCommand, DeviceEntry, DirListing, Encryption, LibraryLock,
-    LinkState, LiveLimits, LoginMethod, Notice, Paths, RemoteBackend, RemoteTarget, RowState,
-    Schedule, Secret, SeedAction, SeedingConfig, ServerConfig, SettingsChange, SettingsCommand,
-    SettingsState, TorrentId, UserEntry,
+    LinkState, LiveLimits, LoginMethod, Notice, Paths, PrivacyConfig, RemoteBackend, RemoteTarget,
+    RowState, Schedule, Secret, SeedAction, SeedingConfig, ServerConfig, SettingsChange,
+    SettingsCommand, SettingsState, TorrentId, UserEntry,
 };
 use fbtt_server::Server;
 use fbtt_server::auth::password;
@@ -5259,4 +5259,97 @@ async fn remote_add_without_dir_follows_a_changed_default_folder() {
 
     shutdown(&mut client).await;
     within(server.shutdown()).await.expect("the last save ran");
+}
+
+/// The blocklist through the remote backend: a privacy save names a file inside the server's folders,
+/// and Update now answers with the view the load left, the count of ranges in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_remote_backend_saves_a_blocklist_and_updates_it() {
+    let lib = Library::new("remote_blocklist", vec![alice()], vec![]);
+    let list = lib.config.download_dir.join("block.p2p");
+    std::fs::create_dir_all(&lib.config.download_dir).expect("make the download folder");
+    std::fs::write(&list, "one:10.7.0.1-10.7.0.9\n10.8.0.0/16\n").expect("write the list");
+    let (server, addr) = lib.serve().await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::Password, Some("alice"), None),
+        Secret::Password("hunter2".to_string().into()),
+        None,
+    );
+    wait_for_state(&mut client, true).await;
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Privacy(PrivacyConfig {
+            blocklist: Some(list.to_string_lossy().into_owned()),
+            ..PrivacyConfig::default()
+        }),
+    ))));
+    let saved = text(notice_that(&mut client, |notice| matches!(notice, Notice::Info(_))).await);
+    assert_eq!(saved, "Saved.");
+    assert!(client.send(Command::UpdateBlocklist));
+    let state = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) if view.privacy.blocklist_state.ranges == 2 => {
+            Some(view.privacy.blocklist_state.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert!(state.problem.is_none(), "{state:?}");
+
+    shutdown(&mut client).await;
+    within(server.shutdown()).await.expect("the last save ran");
+}
+
+/// Update now on a server from before the blocklist: the `404` names only that route, so the line is
+/// the usual "too old" one and the settings state stays as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn update_now_on_an_old_server_changes_nothing_else() {
+    let fake = Fake::plain();
+    let addr = serve(old_server_routes(&fake)).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+    assert!(client.send(Command::UpdateBlocklist));
+    let line = text(notice_that(&mut client, |notice| matches!(notice, Notice::Error(_))).await);
+    assert!(line.contains("too old"), "{line}");
+    assert!(matches!(
+        client.snapshot().settings,
+        SettingsState::Loaded(_)
+    ));
+    shutdown(&mut client).await;
+}
+
+/// A blocklist source of the wrong shape is refused before the request is built, in the server's own
+/// words; the old server here would have answered any privacy save with a `404`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_blocklist_source_is_refused_before_it_is_sent() {
+    let fake = Fake::plain();
+    let addr = serve(old_server_routes(&fake)).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Privacy(PrivacyConfig {
+            blocklist: Some("http://user:secret@lists.example/block.p2p".to_string()),
+            ..PrivacyConfig::default()
+        }),
+    ))));
+    let line = text(notice_that(&mut client, |notice| matches!(notice, Notice::Error(_))).await);
+    assert_eq!(line, "Write a file path or an http or https address.");
+    shutdown(&mut client).await;
 }

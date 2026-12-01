@@ -150,8 +150,8 @@ pub struct ForcedOff {
     pub lsd: bool,
 }
 
-/// How the blocklist did when it was last loaded. Filled in by the blocklist itself (round 3, Task 9);
-/// until then always the default: nothing loaded and nothing wrong.
+/// How the blocklist did when it was last loaded ([`crate::blocklist`]): the default is nothing loaded
+/// and nothing wrong. A failed load keeps the counts of the list still in force and sets `problem`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BlocklistState {
@@ -264,14 +264,33 @@ pub fn privacy_base(base: &fbt::Settings, privacy: &PrivacyConfig) -> fbt::Setti
 }
 
 /// Whether a submitted privacy section may be written, or which one line to answer it with: an
-/// interface that is not in `list` (the machine's interfaces now) is refused. `None` (any interface) is
-/// always allowed. The blocklist's source is not checked here (round 3, Task 9).
-pub fn validate_privacy(change: &PrivacyConfig, list: &[Interface]) -> Result<(), SettingsProblem> {
+/// interface that is not in `list` (the machine's interfaces now) is refused, unless it is `bound`, the
+/// name this run is already bound to. That one is kept even while it is away, so the other settings in
+/// the section can be saved without unbinding first: nothing is sent until it is back either way.
+/// `None` (any interface) is always allowed. The blocklist's source must be an absolute file path or an `http` or `https` address
+/// ([`validate_blocklist_source`]); whether a file is inside a server's allowed folders is the server's
+/// own check.
+pub fn validate_privacy(
+    change: &PrivacyConfig,
+    list: &[Interface],
+    bound: Option<&str>,
+) -> Result<(), SettingsProblem> {
     match &change.interface {
-        Some(name) if !crate::interfaces::exists(list, name) => {
-            Err(SettingsProblem::NoSuchInterface)
+        Some(name) if bound != Some(name.as_str()) && !crate::interfaces::exists(list, name) => {
+            return Err(SettingsProblem::NoSuchInterface);
         }
-        _ => Ok(()),
+        _ => {}
+    }
+    validate_blocklist_source(change.blocklist.as_deref())
+}
+
+/// Whether a blocklist source has a shape a load can use: none, an absolute file path, or an `http` or
+/// `https` address with no user name or password in it ([`crate::blocklist::Source::parse`]). A remote
+/// client checks this before it sends a privacy section; the server checks it again, with its roots.
+pub fn validate_blocklist_source(source: Option<&str>) -> Result<(), SettingsProblem> {
+    match source {
+        None => Ok(()),
+        Some(text) => crate::blocklist::Source::parse(text).map(|_| ()),
     }
 }
 
@@ -606,6 +625,11 @@ pub enum SettingsProblem {
     BadMaxPerTorrent,
     /// A network interface this machine does not have.
     NoSuchInterface,
+    /// A blocklist source that is neither an absolute file path nor an `http` or `https` address
+    /// (or one that carries a user name or password).
+    BadBlocklistSource,
+    /// A blocklist file that is not inside the server's allowed folders.
+    BlocklistOutsideRoots,
 }
 
 impl SettingsProblem {
@@ -639,6 +663,10 @@ impl SettingsProblem {
                 "Connections per torrent must be from 1 to the maximum connections."
             }
             SettingsProblem::NoSuchInterface => "No such network interface on this machine.",
+            SettingsProblem::BadBlocklistSource => "Write a file path or an http or https address.",
+            SettingsProblem::BlocklistOutsideRoots => {
+                "Choose a file inside the server's allowed folders."
+            }
         }
     }
 }
@@ -1428,15 +1456,36 @@ mod tests {
             interface: name.map(str::to_string),
             ..PrivacyConfig::default()
         };
-        assert_eq!(validate_privacy(&named(None), &list), Ok(()));
-        assert_eq!(validate_privacy(&named(Some("wg0")), &list), Ok(()));
+        assert_eq!(validate_privacy(&named(None), &list, None), Ok(()));
+        assert_eq!(validate_privacy(&named(Some("wg0")), &list, None), Ok(()));
         assert_eq!(
-            validate_privacy(&named(Some("tun9")), &list),
+            validate_privacy(&named(Some("tun9")), &list, None),
             Err(SettingsProblem::NoSuchInterface)
         );
         assert_eq!(
             SettingsProblem::NoSuchInterface.message(),
             "No such network interface on this machine."
+        );
+    }
+
+    /// The interface this run is already bound to is kept while it is away, so the rest of the section
+    /// can be saved without unbinding; another name the machine does not have is still refused.
+    #[test]
+    fn the_bound_interface_is_kept_while_it_is_away() {
+        let list: Vec<Interface> = Vec::new();
+        let named = |name: &str| PrivacyConfig {
+            interface: Some(name.to_string()),
+            dht: false,
+            ..PrivacyConfig::default()
+        };
+        assert_eq!(validate_privacy(&named("wg0"), &list, Some("wg0")), Ok(()));
+        assert_eq!(
+            validate_privacy(&named("tun9"), &list, Some("wg0")),
+            Err(SettingsProblem::NoSuchInterface)
+        );
+        assert_eq!(
+            validate_privacy(&named("wg0"), &list, None),
+            Err(SettingsProblem::NoSuchInterface)
         );
     }
 
