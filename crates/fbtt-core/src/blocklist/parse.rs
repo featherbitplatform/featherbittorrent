@@ -2,7 +2,8 @@
 //!
 //! One entry per line, the formats mixed freely:
 //! - P2P (PeerGuardian): `name:1.2.3.4-1.2.3.255`, the range after the last colon for IPv4 (a name may
-//!   carry colons and commas of its own), after the first colon that leaves a range for IPv6;
+//!   carry colons and commas of its own); for IPv6, of the colons that leave a range, the one that
+//!   leaves the narrowest;
 //! - DAT (eMule `ipfilter.dat`): `1.2.3.4 - 1.2.3.255 , 100 , name`, where a level above 127 means "not
 //!   blocked", so that line is skipped. A line with a comma whose first two fields are not a range and a
 //!   level is not DAT, and is read as the other shapes (a P2P name may hold a comma);
@@ -95,7 +96,11 @@ pub(crate) fn parse_capped(
     Ok((parsed, false))
 }
 
-/// The range one line blocks, or `None` when it is not an entry this reads.
+/// The range one line blocks, or `None` when it is not an entry this reads. A dashed IPv6 line that
+/// also reads as `name:range` is read as whichever reading blocks the fewest addresses. The cost of
+/// that rule: a bare range whose start has a second group above its first and not above the end's
+/// first (`2001:2002::-2003::`) reads as name `2001`, range `2002:: - 2003::`; no list writes ranges
+/// like that.
 fn entry(line: &str) -> Option<RangeInclusive<IpAddr>> {
     if line.contains(',')
         && let Some(dat) = dat(line)
@@ -103,10 +108,16 @@ fn entry(line: &str) -> Option<RangeInclusive<IpAddr>> {
         // A DAT line, blocked or not: never read again as another shape.
         return dat;
     }
-    if let Some(range) = range(line) {
-        return Some(range);
+    match range(line) {
+        // A dashed IPv6 line that reads whole may also read as `name:range` when the name is hex
+        // digits (`123:2001:db8::1-2001:db8::ff`): the narrower reading is the one that was written.
+        Some(whole) if whole.start().is_ipv6() && line.contains('-') => match named_v6(line) {
+            Some(named) if span(&named) < span(&whole) => Some(named),
+            _ => Some(whole),
+        },
+        Some(whole) => Some(whole),
+        None => p2p(line),
     }
-    p2p(line)
 }
 
 /// `range , level , name`: `Some(Some(range))` for a level of 127 or less, `Some(None)` for a DAT line
@@ -126,14 +137,15 @@ fn dat(line: &str) -> Option<Option<RangeInclusive<IpAddr>>> {
 }
 
 /// `name:range`. For IPv4 the range follows the last colon, so a name may carry colons (and may be
-/// empty). An IPv6 range has colons of its own, so the first colon that leaves a range (`a-b`) behind
-/// it ends the name, which then must not be empty: without the dash, any tail of an address would do.
+/// empty). The IPv6 half is [`named_v6`]: an IPv6 range has colons of its own, and of the colons that
+/// can end a name the narrowest range wins, so a name segment made of hex digits cannot swallow the
+/// start address.
 ///
-/// Linear in the line's length: the IPv4 reading is one split at the last colon, and the IPv6 one tries
-/// only the colons that can end a name. An address has no dash, so the range's dash is the line's last
-/// one, and the start address before it holds at most [`MAX_V6_COLONS`] colons: the colon ending the
-/// name is one of the last `MAX_V6_COLONS + 1` before that dash (any colon further left would leave a
-/// start address no parser reads). They are tried leftmost first, as a scan of every colon would.
+/// Linear in the line's length: the IPv4 reading is one split at the last colon, and the IPv6 one
+/// parses only the colons that can end a name (see [`named_v6`]). An address has no dash, so the
+/// range's dash is the line's last one, and the start address before it holds at most
+/// [`MAX_V6_COLONS`] colons: the colon ending the name is one of the last `MAX_V6_COLONS + 1` before
+/// that dash (any colon further left would leave a start address no parser reads).
 fn p2p(line: &str) -> Option<RangeInclusive<IpAddr>> {
     if let Some((_, tail)) = line.rsplit_once(':')
         && let Some(found) = range(tail)
@@ -141,6 +153,22 @@ fn p2p(line: &str) -> Option<RangeInclusive<IpAddr>> {
     {
         return Some(found);
     }
+    named_v6(line)
+}
+
+/// How many addresses past its first an IPv6 range covers; `u128::MAX` for a range that is not IPv6.
+fn span(range: &RangeInclusive<IpAddr>) -> u128 {
+    match (range.start(), range.end()) {
+        (IpAddr::V6(start), IpAddr::V6(end)) => u128::from(*end).saturating_sub(u128::from(*start)),
+        _ => u128::MAX,
+    }
+}
+
+/// `name:range` with an IPv6 dash range: of the colons that can end a name (see [`p2p`]), the one
+/// that leaves the narrowest range, the leftmost on a tie. A name segment made of hex digits also
+/// reads as the first group of a longer start address (`a:b:2001:db8::1`); that reading starts
+/// further from the end address, so the narrowest reading is the one that was written.
+fn named_v6(line: &str) -> Option<RangeInclusive<IpAddr>> {
     let (head, _) = line.rsplit_once('-')?;
     let mut candidates: Vec<usize> = head
         .rmatch_indices(':')
@@ -151,7 +179,8 @@ fn p2p(line: &str) -> Option<RangeInclusive<IpAddr>> {
     candidates
         .into_iter()
         .filter(|at| !line[..*at].trim().is_empty())
-        .find_map(|at| range(&line[at + 1..]).filter(|found| found.start().is_ipv6()))
+        .filter_map(|at| range(&line[at + 1..]).filter(|found| found.start().is_ipv6()))
+        .min_by_key(span)
 }
 
 /// `a - b`, `a/bits` or a single address, both ends of one family and the start not above the end.
@@ -348,6 +377,54 @@ mod tests {
         );
         assert!(blocks(&parsed, "2001:dbb::1"));
         assert!(!blocks(&parsed, "1.2.3.4"));
+    }
+
+    #[test]
+    fn a_name_with_hex_segments_keeps_the_narrow_ipv6_range() {
+        let parsed = parse(
+            b"a:b:2001:db8::1-2001:db8::ff\n\
+              ISP:123:2001:dba::1-2001:dba::ff\n\
+              123:2001:dbc::1-2001:dbc::ff\n",
+        );
+        assert_eq!(parsed.ranges, 3, "{parsed:?}");
+        assert_eq!(parsed.skipped, 0, "{parsed:?}");
+        assert!(blocks(&parsed, "2001:db8::80"));
+        assert!(blocks(&parsed, "2001:dba::80"));
+        assert!(blocks(&parsed, "2001:dbc::80"));
+        assert!(
+            !blocks(&parsed, "1000::1"),
+            "a hex name segment blocks nothing below the written range"
+        );
+        assert!(
+            !blocks(&parsed, "2001:470::1"),
+            "a hex name segment blocks nothing below the written range"
+        );
+        assert!(!blocks(&parsed, "a:b:2001:db8::2"));
+        assert!(!blocks(&parsed, "123:2001:dba::2"));
+        assert!(!blocks(&parsed, "2001:db8::100"));
+    }
+
+    #[test]
+    fn a_bare_ipv6_range_is_read_whole() {
+        let parsed = parse(
+            b"2001:db8::-2001:db8:ffff:ffff:ffff:ffff:ffff:ffff\n\
+              2001:db9::1 - 2001:db9::ff\n",
+        );
+        assert_eq!(parsed.ranges, 2, "{parsed:?}");
+        assert_eq!(parsed.skipped, 0, "{parsed:?}");
+        assert!(blocks(&parsed, "2001:db8:8000::1"));
+        assert!(blocks(&parsed, "2001:db8::"));
+        assert!(!blocks(&parsed, "2001:db7:ffff::1"));
+        assert!(blocks(&parsed, "2001:db9::80"));
+    }
+
+    #[test]
+    fn equal_ipv6_readings_are_one_entry() {
+        let parsed = parse(b"n:0:0::5-::9\n");
+        assert_eq!(parsed.ranges, 1, "{parsed:?}");
+        assert_eq!(parsed.skipped, 0, "{parsed:?}");
+        assert!(blocks(&parsed, "::7"));
+        assert!(!blocks(&parsed, "::a"));
     }
 
     #[test]
