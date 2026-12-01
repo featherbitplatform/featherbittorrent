@@ -2658,9 +2658,15 @@ fn an_open_form_follows_what_the_engine_says() {
     let text = Screen::new(&model, &newer, 140, 40).text();
     assert!(text.contains("77 ranges blocked"), "{text}");
     assert!(text.contains("Off for this run"), "{text}");
-    // The same while something is typed.
+    // The same while something is typed: a toggled switch, a chosen interface and a typed source,
+    // with the cursor left on the blocklist field.
     press(&mut model, &newer, KeyCode::Down);
     press(&mut model, &newer, KeyCode::Char(' '));
+    down(&mut model, &newer, 2);
+    press(&mut model, &newer, KeyCode::Right);
+    press(&mut model, &newer, KeyCode::Down);
+    let typed = "https://lists.example/typed.gz";
+    replace_field(&mut model, &newer, typed);
     let newest = with_privacy(fbtt_core::PrivacyView {
         blocklist_state: fbtt_core::BlocklistState {
             ranges: 88,
@@ -2669,8 +2675,27 @@ fn an_open_form_follows_what_the_engine_says() {
         ..privacy_view()
     });
     model.sync_selection(&newest);
-    let text = Screen::new(&model, &newest, 140, 40).text();
+    let screen = Screen::new(&model, &newest, 140, 40);
+    let text = screen.text();
     assert!(text.contains("88 ranges blocked"), "{text}");
+    let (_, y) = screen
+        .find("File or web address")
+        .expect("the blocklist row");
+    assert!(
+        screen.lines()[y].contains("> File or web address"),
+        "the cursor moved off the blocklist row:\n{text}"
+    );
+    assert!(
+        text.contains(" eth0 "),
+        "the chosen interface is gone:\n{text}"
+    );
+    assert!(text.contains(typed), "the typed source is gone:\n{text}");
+    let actions = model.handle_key(ctrl_s(), &newest);
+    let change = privacy_change(&actions);
+    assert!(!change.pex, "the toggled switch was reset");
+    assert!(change.dht, "a switch nobody touched moved");
+    assert_eq!(change.interface, Some("eth0".to_string()));
+    assert_eq!(change.blocklist.as_deref(), Some(typed));
 
     let snap = with_connection(connection_view());
     let mut model = open_connection(&snap);
@@ -2902,4 +2927,177 @@ fn seeding_is_not_dirty_after_a_too_old_save() {
         "the fields are still shown:\n{text}"
     );
     assert!(!is_dirty(&mut model, &snap), "a too-old Seeding is dirty");
+}
+
+/// The privacy section open with `wg0` chosen (two presses of Right from `Any`), so the form is dirty.
+fn wg0_chosen(snap: &Snapshot) -> Model {
+    let mut model = open_privacy(snap);
+    down(&mut model, snap, 3);
+    press(&mut model, snap, KeyCode::Right);
+    press(&mut model, snap, KeyCode::Right);
+    let text = Screen::new(&model, snap, 140, 40).text();
+    assert!(text.contains(" wg0 "), "{text}");
+    model
+}
+
+#[test]
+fn a_changed_interface_list_keeps_the_chosen_name() {
+    let snap = with_privacy(privacy_view());
+    let mut model = wg0_chosen(&snap);
+    // eth0 goes; names appear before and after wg0.
+    let moved = with_privacy(fbtt_core::PrivacyView {
+        interfaces: vec!["aa0".to_string(), "wg0".to_string(), "zz9".to_string()],
+        ..privacy_view()
+    });
+    model.sync_selection(&moved);
+    let text = Screen::new(&model, &moved, 140, 40).text();
+    assert!(text.contains(" wg0 "), "the choice moved:\n{text}");
+    let actions = model.handle_key(ctrl_s(), &moved);
+    assert_eq!(privacy_change(&actions).interface, Some("wg0".to_string()));
+}
+
+#[test]
+fn a_chosen_interface_that_leaves_the_list_stays_chosen() {
+    let snap = with_privacy(privacy_view());
+    let mut model = wg0_chosen(&snap);
+    let gone = with_privacy(fbtt_core::PrivacyView {
+        interfaces: vec!["eth0".to_string()],
+        ..privacy_view()
+    });
+    model.sync_selection(&gone);
+    let text = Screen::new(&model, &gone, 140, 40).text();
+    assert!(
+        text.contains(" wg0 "),
+        "the away choice was dropped:\n{text}"
+    );
+    let actions = model.handle_key(ctrl_s(), &gone);
+    assert_eq!(privacy_change(&actions).interface, Some("wg0".to_string()));
+}
+
+/// Draws the whole UI into a `width` by `height` area inside a larger terminal, and checks that no
+/// cell outside the area was touched.
+fn draw_inside(model: &Model, snap: &Snapshot, width: u16, height: u16) {
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use ratatui::{Terminal, TerminalOptions, Viewport};
+    let area = Rect::new(4, 3, width, height);
+    let backend = TestBackend::new(width + 9, height + 7);
+    let mut terminal = Terminal::with_options(
+        backend,
+        TerminalOptions {
+            viewport: Viewport::Fixed(area),
+        },
+    )
+    .expect("a test terminal");
+    terminal
+        .draw(|frame| fbtt_tui::draw(frame, model, snap))
+        .expect("a drawn frame");
+    let buffer = terminal.backend().buffer();
+    let blank = ratatui::buffer::Cell::default();
+    for y in 0..buffer.area().height {
+        for x in 0..buffer.area().width {
+            if area.contains(ratatui::layout::Position::new(x, y)) {
+                continue;
+            }
+            assert_eq!(
+                buffer[(x, y)],
+                blank,
+                "a cell outside the {width}x{height} area was drawn at {x},{y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_privacy_section_draws_in_small_and_crowded_terminals() {
+    let many: Vec<String> = (0..500).map(|n| format!("if{n}")).collect();
+    let long = "n".repeat(200);
+    let views = [
+        fbtt_core::PrivacyView {
+            interface: Some("if250".to_string()),
+            interface_up: Some(true),
+            interfaces: many,
+            ..privacy_view()
+        },
+        fbtt_core::PrivacyView {
+            interface: None,
+            interfaces: Vec::new(),
+            ..privacy_view()
+        },
+        fbtt_core::PrivacyView {
+            interface: Some(long.clone()),
+            interface_up: Some(false),
+            interfaces: vec![long.clone()],
+            forced_off: fbtt_core::ForcedOff {
+                dht: true,
+                pex: true,
+                lsd: true,
+            },
+            ..privacy_view()
+        },
+    ];
+    for view in views {
+        let snap = with_privacy(view);
+        let mut model = open_privacy(&snap);
+        // Every row of the section in turn, at every size, plus one press of Right on the interface.
+        for row in 0..7 {
+            if row == 3 {
+                press(&mut model, &snap, KeyCode::Right);
+            }
+            for width in [30, 60] {
+                draw_inside(&model, &snap, width, 10);
+            }
+            press(&mut model, &snap, KeyCode::Down);
+        }
+    }
+}
+
+/// The key line at the bottom of the screen.
+fn footer(model: &Model, snap: &Snapshot) -> String {
+    let screen = Screen::new(model, snap, 140, 40);
+    screen.lines().last().cloned().unwrap_or_default()
+}
+
+#[test]
+fn the_footer_names_the_keys_of_the_row() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    down(&mut model, &snap, 3);
+    let line = footer(&model, &snap);
+    assert!(line.contains("Left/Right choose"), "interface row: {line}");
+    assert!(!line.contains("Enter edit"), "interface row: {line}");
+    press(&mut model, &snap, KeyCode::Down);
+    let line = footer(&model, &snap);
+    assert!(line.contains("Enter edit"), "blocklist row: {line}");
+    assert!(!line.contains("Left/Right"), "blocklist row: {line}");
+    press(&mut model, &snap, KeyCode::Down);
+    let line = footer(&model, &snap);
+    assert!(line.contains("Enter update now"), "Update now row: {line}");
+    // The other choice rows say the same: the encryption policy and the proxy type.
+    let snap = with_connection(connection_view());
+    let mut model = open_connection(&snap);
+    down(&mut model, &snap, 6);
+    let text = Screen::new(&model, &snap, 140, 40).text();
+    assert!(text.contains("> Encryption"), "{text}");
+    let line = footer(&model, &snap);
+    assert!(line.contains("Left/Right choose"), "encryption row: {line}");
+}
+
+#[test]
+fn the_blocklist_source_is_trimmed() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    down(&mut model, &snap, 4);
+    replace_field(&mut model, &snap, "  https://lists.example/level1.gz  ");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(
+        privacy_change(&actions).blocklist.as_deref(),
+        Some("https://lists.example/level1.gz")
+    );
+    // Nothing but spaces is no blocklist, not a refusal.
+    let mut model = open_privacy(&snap);
+    down(&mut model, &snap, 4);
+    replace_field(&mut model, &snap, "   ");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(privacy_change(&actions).blocklist, None);
 }
