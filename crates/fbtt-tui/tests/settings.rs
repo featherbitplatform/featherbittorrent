@@ -661,12 +661,12 @@ fn a_save_with_no_answer_times_out_and_can_be_retried() {
     model.handle_key(ctrl_s(), &snap);
     let start = Instant::now();
     model.tick(start);
-    model.tick(start + std::time::Duration::from_secs(9));
+    model.tick(start + std::time::Duration::from_secs(34));
     assert!(
         model.handle_key(ctrl_s(), &snap).is_empty(),
         "timed out too early"
     );
-    model.tick(start + std::time::Duration::from_secs(11));
+    model.tick(start + std::time::Duration::from_secs(36));
     let text = Screen::new(&model, &snap, 120, 30).text();
     assert!(text.contains("No answer from the server."), "{text}");
     assert!(
@@ -677,6 +677,27 @@ fn a_save_with_no_answer_times_out_and_can_be_retried() {
         model.handle_key(ctrl_s(), &snap).len(),
         1,
         "Save stayed dead after the timeout"
+    );
+}
+
+#[test]
+fn a_save_answered_within_the_request_timeout_is_taken() {
+    let snap = loaded(false);
+    let mut model = open_speed(&snap);
+    replace_field(&mut model, &snap, "64");
+    assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
+    let start = Instant::now();
+    model.tick(start);
+    model.tick(start + std::time::Duration::from_secs(29));
+    let text = Screen::new(&model, &snap, 120, 30).text();
+    assert!(!text.contains("No answer from the server."), "{text}");
+    let _ = model.push_notice(
+        Notice::Info("Saved.".to_string()),
+        start + std::time::Duration::from_secs(30),
+    );
+    assert!(
+        !is_dirty(&mut model, &snap),
+        "a save answered at 30 seconds was left unsaved"
     );
 }
 
@@ -734,7 +755,7 @@ fn a_timed_out_save_then_a_retry_is_confirmed() {
     model.handle_key(ctrl_s(), &snap);
     let start = Instant::now();
     model.tick(start);
-    model.tick(start + std::time::Duration::from_secs(11));
+    model.tick(start + std::time::Duration::from_secs(36));
     assert_eq!(
         model.handle_key(ctrl_s(), &snap).len(),
         1,
@@ -744,11 +765,11 @@ fn a_timed_out_save_then_a_retry_is_confirmed() {
     // retry's.
     let _ = model.push_notice(
         Notice::Info("Saved.".to_string()),
-        start + std::time::Duration::from_secs(12),
+        start + std::time::Duration::from_secs(37),
     );
     let _ = model.push_notice(
         Notice::Info("Saved.".to_string()),
-        start + std::time::Duration::from_secs(13),
+        start + std::time::Duration::from_secs(38),
     );
     assert!(
         !is_dirty(&mut model, &snap),
@@ -763,7 +784,7 @@ fn a_discarded_save_answer_after_its_deadline_is_not_swallowed() {
     discard_with_a_save_out(&mut model, &snap);
     let start = Instant::now();
     model.tick(start);
-    model.tick(start + std::time::Duration::from_secs(11));
+    model.tick(start + std::time::Duration::from_secs(36));
     // A new save, answered well after the discarded one could still be answered.
     press(&mut model, &snap, KeyCode::Down);
     press(&mut model, &snap, KeyCode::Tab);
@@ -771,7 +792,7 @@ fn a_discarded_save_answer_after_its_deadline_is_not_swallowed() {
     assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
     let _ = model.push_notice(
         Notice::Info("Saved.".to_string()),
-        start + std::time::Duration::from_secs(12),
+        start + std::time::Duration::from_secs(37),
     );
     assert!(
         !is_dirty(&mut model, &snap),
@@ -3111,7 +3132,8 @@ fn a_silent_update_stops_being_waited_on_after_the_timeout() {
         start + std::time::Duration::from_secs(11),
     );
     // A tick past the save's own timeout: had the save still been waiting, the line would go.
-    model.tick(start + std::time::Duration::from_secs(25));
+    model.tick(start + std::time::Duration::from_secs(12));
+    model.tick(start + std::time::Duration::from_secs(50));
     let screen = Screen::new(&model, &snap, 140, 40);
     let text = screen.text();
     assert!(
@@ -3981,7 +4003,7 @@ fn save_changes_stops_when_the_disk_save_is_refused() {
 fn save_changes_stops_when_the_disk_save_times_out() {
     let snap = advanced_snap();
     let start = Instant::now();
-    let late = start + std::time::Duration::from_secs(11);
+    let late = start + std::time::Duration::from_secs(36);
     // The disk half first: no answer, the player is not sent, a late answer sends nothing.
     let mut model = open_advanced(&snap);
     replace_field(&mut model, &snap, "128");
@@ -4281,13 +4303,13 @@ fn a_late_answer_after_the_timeout_is_not_taken_for_the_next_save() {
     assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
     let start = Instant::now();
     model.tick(start);
-    model.tick(start + std::time::Duration::from_secs(11));
+    model.tick(start + std::time::Duration::from_secs(36));
     replace_field(&mut model, &snap, "65");
     assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
     // The timed-out send's answer arrives late, inside the remote request timeout.
     let _ = model.push_notice(
         Notice::Info("Saved.".to_string()),
-        start + std::time::Duration::from_secs(25),
+        start + std::time::Duration::from_secs(50),
     );
     assert!(
         model.handle_key(ctrl_s(), &snap).is_empty(),
@@ -4297,7 +4319,7 @@ fn a_late_answer_after_the_timeout_is_not_taken_for_the_next_save() {
     let line = "the engine did not take it";
     let _ = model.push_notice(
         Notice::Error(line.to_string()),
-        start + std::time::Duration::from_secs(26),
+        start + std::time::Duration::from_secs(51),
     );
     let text = Screen::new(&model, &snap, 120, 30).text();
     assert!(text.contains(line), "{text}");
@@ -4325,7 +4347,7 @@ fn a_refusal_while_a_save_and_an_update_are_out_is_the_saves() {
         "the save was still waiting: its refusal was taken for the update's"
     );
     let _ = model.push_notice(Notice::Error(line.to_string()), start);
-    model.tick(start + std::time::Duration::from_secs(11));
+    model.tick(start + std::time::Duration::from_secs(36));
     let text = Screen::new(&model, &snap, 140, 40).text();
     assert!(
         text.contains(line) && !text.contains("No answer from the server."),

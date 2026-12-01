@@ -233,14 +233,18 @@ struct InFlight {
     started: Option<Instant>,
 }
 
-/// How long a save may go unanswered before the screen gives up waiting for it.
-const SAVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a save may go unanswered before the screen gives up waiting for it. A remote call gives
+/// up after 30 seconds and says so itself, so this is a little longer: the backend's own line comes
+/// first, and this one is for an answer that was lost.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(35);
 /// What the screen says when that happens.
 const NO_ANSWER: &str = "No answer from the server.";
-/// How long after its send a save that timed out may still be answered: a remote call gives up after
-/// 30 seconds, and this leaves room to spare. Until then its late answer is not taken for a newer
-/// save's.
-const LATE_ANSWER: Duration = Duration::from_secs(40);
+/// How long after its send a save that timed out may still be answered: a remote call that is
+/// refused once is sent again, 30 seconds each, and this leaves room to spare. Until then its late
+/// answer is not taken for a newer save's.
+const LATE_ANSWER: Duration = Duration::from_secs(75);
+/// How long `Update now` is waited on for a refusal. The server answers that route within 10 seconds.
+const UPDATE_WAIT: Duration = Duration::from_secs(10);
 
 /// The one notice a good save is answered with.
 const SAVED: &str = "Saved.";
@@ -1893,7 +1897,7 @@ pub struct SettingsScreen {
     /// first clock reading after the send (`None` until the next tick or notice says what time it is),
     /// the way [`InFlight::started`] does. Only a failure is answered with a notice; a load that went
     /// through answers with none, and shows in the next snapshot's blocklist state when that state
-    /// moves. When it does not move, the wait ends after [`SAVE_TIMEOUT`], so a refusal after that is
+    /// moves. When it does not move, the wait ends after [`UPDATE_WAIT`], so a refusal after that is
     /// never taken for the update's.
     update_sent: Option<Option<Instant>>,
     /// Whether the downloads values have arrived.
@@ -3134,12 +3138,12 @@ impl SettingsScreen {
     }
 
     /// Starts the clock on an `Update now` that is waited on, and stops waiting once it has gone
-    /// [`SAVE_TIMEOUT`] without a refusal: an update that went through silently is not waited on for
+    /// [`UPDATE_WAIT`] without a refusal: an update that went through silently is not waited on for
     /// ever.
     fn settle_update(&mut self, now: Instant) {
         if let Some(started) = self.update_sent.as_mut() {
             let started = *started.get_or_insert(now);
-            if now.saturating_duration_since(started) >= SAVE_TIMEOUT {
+            if now.saturating_duration_since(started) >= UPDATE_WAIT {
                 self.update_sent = None;
             }
         }
