@@ -1519,13 +1519,15 @@ impl PrivacyForm {
         self.row = PRIVACY_ROWS.iter().position(|r| *r == row).unwrap_or(0);
     }
 
-    /// The whole section as a change: every field, so saving one never resets another. An empty
-    /// blocklist field is no blocklist; anything else must have a shape a load can use.
+    /// The whole section as a change: every field, so saving one never resets another. The
+    /// blocklist field is trimmed, as the number fields are: nothing but spaces is no blocklist, and
+    /// anything else must have a shape a load can use.
     fn change(&mut self) -> Result<PrivacyConfig, &'static str> {
-        let blocklist = if self.blocklist.text.is_empty() {
+        let source = self.blocklist.text.trim();
+        let blocklist = if source.is_empty() {
             None
         } else {
-            Some(self.blocklist.text.clone())
+            Some(source.to_string())
         };
         if let Err(problem) = validate_blocklist_source(blocklist.as_deref()) {
             self.mark(PrivacyRow::Blocklist);
@@ -2071,7 +2073,7 @@ impl SettingsScreen {
 
     /// Whether the cursor is on a row Left and Right cycle through: the proxy type, the seeding
     /// action, the encryption policy or the network interface.
-    fn on_choice(&self) -> bool {
+    pub(crate) fn on_choice(&self) -> bool {
         self.on_proxy_type()
             || self.on_seeding_action()
             || (self.section == TuiSection::Connection
@@ -2081,7 +2083,7 @@ impl SettingsScreen {
     }
 
     /// Whether the cursor is on `Update now`.
-    fn on_update_now(&self) -> bool {
+    pub(crate) fn on_update_now(&self) -> bool {
         self.section == TuiSection::Privacy && self.privacy.current() == PrivacyRow::UpdateNow
     }
 

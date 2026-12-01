@@ -112,6 +112,22 @@ fn footer_line(screen: &SettingsScreen) -> Line<'static> {
             keys_hint(&[("Up/Down", "section"), ("Tab", "fields"), ("Esc", "back")])
         }
         (Focus::Fields, true) => keys_hint(&[("Enter", "done"), ("Ctrl+S", "save")]),
+        // A choice row goes through its choices with Left and Right; it has no text to edit.
+        (Focus::Fields, false) if screen.on_choice() => keys_hint(&[
+            ("Tab", "list"),
+            ("Up/Down", "field"),
+            ("Left/Right", "choose"),
+            ("Ctrl+S", "save"),
+            ("Esc", "back"),
+        ]),
+        // `Update now` loads the saved source again; it does not save the section.
+        (Focus::Fields, false) if screen.on_update_now() => keys_hint(&[
+            ("Tab", "list"),
+            ("Up/Down", "field"),
+            ("Enter", "update now"),
+            ("Ctrl+S", "save"),
+            ("Esc", "back"),
+        ]),
         (Focus::Fields, false) => keys_hint(&[
             ("Tab", "list"),
             ("Up/Down", "field"),
