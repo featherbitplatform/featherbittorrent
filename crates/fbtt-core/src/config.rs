@@ -1261,22 +1261,25 @@ impl Config {
         change: impl FnOnce(&mut Config) -> Result<T, String>,
     ) -> Result<T, String> {
         let file = paths.config_file();
-        let mut config = match read_and_parse(&file, PasswordPlace::ConfigFile) {
-            Ok(Reading::Parsed(config)) => *config,
-            // The player's setting is the one part not acted on, and it is read at its default.
-            Ok(Reading::PlayerProblem(config, _)) => *config,
-            // What a file with no keys at all reads as: the serde default, `Config::default()`.
-            Ok(Reading::Absent) => Config::default(),
-            Ok(Reading::ProxyProblem(problem)) => return Err(problem.message()),
-            Ok(Reading::Unparsable { error, .. }) => return Err(problem_line(&file, &error)),
-            Err(problem) => return Err(problem.to_string()),
+        // One read: the config and the keys the file holds now come from the same bytes, so the two
+        // can never describe different contents.
+        let bytes = read_bytes(&file).map_err(|problem| problem.to_string())?;
+        let (reading, present) = match &bytes {
+            Some(bytes) => (
+                parse_bytes(bytes, PasswordPlace::ConfigFile),
+                top_level_keys(bytes),
+            ),
+            None => (Reading::Absent, Vec::new()),
         };
-        // The keys the file holds now, read off the same bytes' top level: none for a file not there.
-        let present: Vec<Value> = std::fs::read(&file)
-            .ok()
-            .and_then(|bytes| serde_norway::from_slice::<serde_norway::Mapping>(&bytes).ok())
-            .map(|mapping| mapping.keys().cloned().collect())
-            .unwrap_or_default();
+        let mut config = match reading {
+            Reading::Parsed(config) => *config,
+            // The player's setting is the one part not acted on, and it is read at its default.
+            Reading::PlayerProblem(config, _) => *config,
+            // What a file with no keys at all reads as: the serde default, `Config::default()`.
+            Reading::Absent => Config::default(),
+            Reading::ProxyProblem(problem) => return Err(problem.message()),
+            Reading::Unparsable { error, .. } => return Err(problem_line(&file, &error)),
+        };
         let value = change(&mut config)?;
         let as_yaml = |config: &Config| {
             serde_norway::to_value(config.for_the_file())
@@ -1528,39 +1531,58 @@ enum PasswordPlace {
 /// place a config file is read; [`Config::load`] and [`Config::load_for_edit`] differ in what they do
 /// with an unreadable file, not in how they find out about it.
 fn read_and_parse(path: &Path, place: PasswordPlace) -> Result<Reading, ConfigError> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Reading::Absent),
-        Err(source) => {
-            return Err(ConfigError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    let config = match serde_norway::from_slice::<Config>(&bytes) {
+    Ok(match read_bytes(path)? {
+        Some(bytes) => parse_bytes(&bytes, place),
+        None => Reading::Absent,
+    })
+}
+
+/// The bytes of the file at `path`, `None` when nothing is there, and [`ConfigError::Io`] for a file
+/// that cannot be opened at all.
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// The top-level keys of a config file's bytes: what a client save keeps writing whatever its value.
+/// Empty for bytes that are not a mapping.
+fn top_level_keys(bytes: &[u8]) -> Vec<Value> {
+    serde_norway::from_slice::<serde_norway::Mapping>(bytes)
+        .map(|mapping| mapping.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// [`read_and_parse`] for bytes already read: never [`Reading::Absent`].
+fn parse_bytes(bytes: &[u8], place: PasswordPlace) -> Reading {
+    let config = match serde_norway::from_slice::<Config>(bytes) {
         Ok(config) => config,
         // A `proxy` key that is present with a null value - `proxy:`, `proxy: ~`, or a section whose
         // indentation was lost - would read as no proxy and leave the engine connecting directly.
         // [`proxy_section`] stops the parse there, and the file is refused as a host to enter.
         Err(error) if error.to_string().contains(NULL_PROXY_SECTION) => {
-            return Ok(Reading::ProxyProblem(ProxyProblem::NoHost));
+            return Reading::ProxyProblem(ProxyProblem::NoHost);
         }
         Err(error) => {
-            return Ok(Reading::Unparsable {
+            return Reading::Unparsable {
                 error,
                 // Whether the bytes name a proxy is read off the bytes themselves: the parse failed,
                 // so there is no parsed section to ask, and a file that names a proxy must be refused
                 // rather than set aside (see [`Config::load`]).
-                named_proxy: names_a_proxy(&bytes),
-            });
+                named_proxy: names_a_proxy(bytes),
+            };
         }
     };
     // A proxy key the config kept as an unknown key (another case) or that only a merge would bring
     // in would also leave the engine connecting directly; both are read off the same parse, so a
     // folder path that merely contains the word "proxy" is not a proxy setting.
-    if let Some(problem) = hidden_proxy_problem(&config, &bytes) {
-        return Ok(Reading::ProxyProblem(problem));
+    if let Some(problem) = hidden_proxy_problem(&config, bytes) {
+        return Reading::ProxyProblem(problem);
     }
     // A `proxy:` section this run may not use stops it here, before the player's setting is looked at:
     // everything a bypass could leak is a larger fact than a player line a person mistyped.
@@ -1570,7 +1592,7 @@ fn read_and_parse(path: &Path, place: PasswordPlace) -> Result<Reading, ConfigEr
             PasswordPlace::Keychain => proxy.validate_password_elsewhere(),
         }
     {
-        return Ok(Reading::ProxyProblem(problem));
+        return Reading::ProxyProblem(problem);
     }
     // The player's program and arguments end up on a process's argument line, so a file that overruns
     // them is not acted on: the config comes back with the player's setting at its default, and the
@@ -1578,9 +1600,9 @@ fn read_and_parse(path: &Path, place: PasswordPlace) -> Result<Reading, ConfigEr
     if let Some(problem) = player_problem(&config.player) {
         let mut kept = config;
         kept.player = PlayerConfig::default();
-        return Ok(Reading::PlayerProblem(Box::new(kept), problem));
+        return Reading::PlayerProblem(Box::new(kept), problem);
     }
-    Ok(Reading::Parsed(Box::new(config)))
+    Reading::Parsed(Box::new(config))
 }
 
 /// Whether these bytes carry a top-level-looking `proxy:` key, read from the raw text because a file
