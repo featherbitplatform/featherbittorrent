@@ -441,8 +441,10 @@ impl Backend {
 
     /// The media player this TUI starts a file in, saved into this machine's own `config.yaml`: checked
     /// with the rule a file is read with, written on the blocking pool through the same edit every
-    /// save makes (only `player:` changes, every other key is kept, and a machine with no file yet gets
-    /// one with only the player in it), and carried by the next snapshot. The server is never asked
+    /// save makes, and carried by the next snapshot. Only `player:` changes: every key the file had is
+    /// kept, keys it did not have and that are at their default are not added (so a machine with no
+    /// file yet gets one holding only the player, and it stays that small), and a file that cannot be
+    /// read is left as it is with its problem as the answer. The server is never asked
     /// anything: a player is the machine's that runs it, not the library's.
     pub(crate) async fn save_player(&mut self, player: crate::config::PlayerConfig) {
         if let Some(problem) = crate::config::player_problem(&player) {
