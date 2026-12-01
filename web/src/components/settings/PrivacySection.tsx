@@ -15,7 +15,8 @@
  * A save answers before the blocklist load it starts, so after a save that changed the source the section
  * reads the settings again every `poll.every` milliseconds until the blocklist state differs from the one
  * before the save, at most `poll.tries` times (by default 32 reads 2 seconds apart, past the server's
- * 60-second bound on a load), and never after the section closes or another save or update begins.
+ * 60-second bound on a load), and never after the section closes or another save or update begins. A read
+ * again only updates what the server says about the engine, never what is being typed.
  * `Update now` waits for its own answer (the server waits up to 10 seconds for the load).
  *
  * `500 interface_not_applied` is not a failure: the server saved the section and sends nothing until the
@@ -151,6 +152,10 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
   const live = useRef(true)
   // Bumped by every save and update: a read-again loop of an older one stops.
   const generation = useRef(0)
+  // Bumped by every edit: a read that started before it does not replace the form.
+  const edits = useRef(0)
+  // The pending read-again timer, cleared when the section closes.
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   /** Takes in what the server said about the engine, leaving the form as it is. */
   function absorb(all: unknown): PrivacySettings | null {
@@ -187,15 +192,19 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
     return () => {
       live.current = false
       generation.current += 1
+      if (timer.current !== null) clearTimeout(timer.current)
+      timer.current = null
     }
-    // `show` only sets state; the load runs once per client.
+    // `show` only sets state, but it calls `absorb`, a function of this render, so the rule would ask for it
+    // and rerun the load on every render; the load runs once per client.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client])
 
   /** Reads the settings again until the blocklist state is not `before` any more, a bounded number of times. */
   function readUntilSettled(before: BlocklistState, mine: number, left: number): void {
     if (left <= 0) return
-    setTimeout(() => {
+    timer.current = setTimeout(() => {
+      timer.current = null
       if (!live.current || generation.current !== mine) return
       client.settings().then(
         (all) => {
@@ -254,9 +263,13 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
         // Saved: the form holds what was sent until the settings read again say what the server has.
         setBase(sent)
         setNotice(errorMessage(cause))
+        const typed = edits.current
         client.settings().then(
           (all) => {
-            if (live.current && generation.current === mine) show(all)
+            if (!live.current || generation.current !== mine) return
+            // Something typed since the save stays: only the engine facts are taken in.
+            if (edits.current === typed) show(all)
+            else absorb(all)
           },
           () => {
             // The save stands; the form keeps what was sent.
@@ -303,6 +316,7 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
   }
 
   function change(next: Partial<Values>): void {
+    edits.current += 1
     setValues({ ...values!, ...next })
     setSaved(false)
   }

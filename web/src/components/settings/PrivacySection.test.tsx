@@ -5,8 +5,8 @@
  *
  * @module components/settings/PrivacySection.test
  */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 import PrivacySection from './PrivacySection'
 import { SectionDirtyContext } from './useSectionDirty'
@@ -78,7 +78,10 @@ const box = (name: string) => screen.getByRole('checkbox', { name }) as HTMLInpu
 const iface = () => screen.getByLabelText('Network interface') as HTMLSelectElement
 const source = () => screen.getByLabelText('File or web address') as HTMLInputElement
 const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save' }))
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+// The read-again tests run on fake timers with a long interval, so only an explicit advance reads again.
+const SLOW = { every: 10_000, tries: 3 }
+const tick = (times = 1) => act(() => vi.advanceTimersByTimeAsync(SLOW.every * times))
+const LOADED: BlocklistState = { ranges: 42, skipped: 1, updated_unix: 2, problem: null }
 
 const WHOLE: PrivacyChange = { dht: true, pex: true, lsd: false, interface: null, blocklist: null }
 
@@ -310,42 +313,113 @@ describe('the blocklist', () => {
     save()
     await waitFor(() => expect(savePrivacy).toHaveBeenCalledTimes(1))
   })
+})
+
+describe('reading again', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
 
   it('a_saved_source_is_read_again_until_it_settles', async () => {
-    const { settings } = await open()
-    const loaded = all({
-      ...PRIVACY,
-      blocklist: '/srv/l.p2p',
-      blocklist_state: { ranges: 42, skipped: 1, updated_unix: 2, problem: null },
-    })
+    const { settings } = await open(PRIVACY, NO_PROXY, SLOW)
     // The save answers before the load: the first read still has the old state, the second the new.
-    settings.mockResolvedValueOnce(all({ ...PRIVACY, blocklist: '/srv/l.p2p' })).mockResolvedValue(loaded)
+    settings
+      .mockResolvedValueOnce(all({ ...PRIVACY, blocklist: '/srv/l.p2p' }))
+      .mockResolvedValue(all({ ...PRIVACY, blocklist: '/srv/l.p2p', blocklist_state: LOADED }))
     fireEvent.change(source(), { target: { value: '/srv/l.p2p' } })
     save()
+    await screen.findByText('Saved.')
+    await tick()
+    expect(settings).toHaveBeenCalledTimes(2)
+    expect(screen.queryByText('42 ranges blocked')).toBeNull()
+    await tick()
     expect(await screen.findByText('42 ranges blocked')).toBeTruthy()
-    const calls = settings.mock.calls.length
-    await sleep(40)
+    expect(settings).toHaveBeenCalledTimes(3)
+    await tick(5)
     // Settled: no more reads.
-    expect(settings.mock.calls.length).toBe(calls)
+    expect(settings).toHaveBeenCalledTimes(3)
   })
 
   it('reading_again_stops_after_its_limit', async () => {
-    const { settings } = await open()
+    const { settings } = await open(PRIVACY, NO_PROXY, SLOW)
     fireEvent.change(source(), { target: { value: '/srv/l.p2p' } })
     save()
     await screen.findByText('Saved.')
-    await sleep(80)
+    await tick(SLOW.tries + 5)
     // One read on opening, then at most three while waiting for a load that never shows.
-    expect(settings.mock.calls.length).toBe(4)
+    expect(settings).toHaveBeenCalledTimes(1 + SLOW.tries)
   })
 
   it('a_save_that_keeps_the_source_reads_nothing_again', async () => {
-    const { settings } = await open({ ...PRIVACY, blocklist: '/srv/l.p2p' })
+    const { settings } = await open({ ...PRIVACY, blocklist: '/srv/l.p2p' }, NO_PROXY, SLOW)
     fireEvent.click(box('DHT'))
     save()
     await screen.findByText('Saved.')
-    await sleep(40)
+    await tick(5)
     expect(settings).toHaveBeenCalledTimes(1)
+  })
+
+  it('the_reread_stops_when_the_section_closes', async () => {
+    const { settings } = await open(PRIVACY, NO_PROXY, SLOW)
+    fireEvent.change(source(), { target: { value: '/srv/l.p2p' } })
+    save()
+    await screen.findByText('Saved.')
+    expect(vi.getTimerCount()).toBeGreaterThan(0)
+    cleanup()
+    // The pending read is cleared, not left to fire into a closed section.
+    expect(vi.getTimerCount()).toBe(0)
+    await tick(5)
+    expect(settings).toHaveBeenCalledTimes(1)
+  })
+
+  it('a_reread_does_not_overwrite_what_is_being_typed', async () => {
+    const { settings, dirty } = await open(PRIVACY, NO_PROXY, SLOW)
+    settings.mockResolvedValue(all({ ...PRIVACY, blocklist: '/srv/l.p2p', blocklist_state: LOADED }))
+    fireEvent.change(source(), { target: { value: '/srv/l.p2p' } })
+    save()
+    await screen.findByText('Saved.')
+    fireEvent.change(source(), { target: { value: '/srv/other.p2p' } })
+    await tick()
+    expect(await screen.findByText('42 ranges blocked')).toBeTruthy()
+    expect(settings).toHaveBeenCalledTimes(2)
+    expect(source().value).toBe('/srv/other.p2p')
+    expect(dirty()).toBe(true)
+  })
+
+  it('a_new_save_stops_an_older_reread', async () => {
+    const { settings, savePrivacy } = await open(PRIVACY, NO_PROXY, { every: 10_000, tries: 10 })
+    fireEvent.change(source(), { target: { value: '/srv/l.p2p' } })
+    save()
+    await screen.findByText('Saved.')
+    await tick()
+    expect(settings).toHaveBeenCalledTimes(2)
+    // A second save that keeps the source: it reads nothing again, and the first loop stops.
+    fireEvent.click(box('DHT'))
+    save()
+    await waitFor(() => expect(savePrivacy).toHaveBeenCalledTimes(2))
+    await screen.findByText('Saved.')
+    await tick(10)
+    expect(settings).toHaveBeenCalledTimes(2)
+  })
+
+  it('update_now_stops_an_older_reread', async () => {
+    const { settings, updateBlocklist } = await open(PRIVACY, NO_PROXY, { every: 10_000, tries: 10 })
+    // The load is slow: the reads after the save still have the old state.
+    settings.mockResolvedValue(all({ ...PRIVACY, blocklist: '/srv/l.p2p' }))
+    updateBlocklist.mockResolvedValue(all({ ...PRIVACY, blocklist: '/srv/l.p2p', blocklist_state: LOADED }))
+    fireEvent.change(source(), { target: { value: '/srv/l.p2p' } })
+    save()
+    await screen.findByText('Saved.')
+    await tick()
+    expect(settings).toHaveBeenCalledTimes(2)
+    fireEvent.click(screen.getByRole('button', { name: 'Update now' }))
+    expect(await screen.findByText('42 ranges blocked')).toBeTruthy()
+    await tick(10)
+    expect(updateBlocklist).toHaveBeenCalledTimes(1)
+    expect(settings).toHaveBeenCalledTimes(2)
   })
 })
 

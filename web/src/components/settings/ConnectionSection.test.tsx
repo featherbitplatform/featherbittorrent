@@ -5,7 +5,7 @@
  *
  * @module components/settings/ConnectionSection.test
  */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 import ConnectionSection from './ConnectionSection'
@@ -198,6 +198,25 @@ describe('the form', () => {
     await waitFor(() => expect(settings).toHaveBeenCalledTimes(2))
     expect(field('Listening port').value).toBe('7000')
     expect(dirty()).toBe(false)
+  })
+
+  it('a_late_reload_does_not_overwrite_new_edits', async () => {
+    const { saveConnection, settings, dirty } = await open()
+    const line = "Saved, but the engine could not apply it yet, so it sends nothing until it can. The engine's reason: no address"
+    saveConnection.mockRejectedValueOnce(new ApiError(500, 'interface_not_applied', line))
+    let answer: (value: ProductSettings) => void = () => {}
+    settings.mockImplementationOnce(() => new Promise<ProductSettings>((resolve) => (answer = resolve)))
+    fireEvent.change(field('Listening port'), { target: { value: '7000' } })
+    save()
+    expect(await screen.findByText(line)).toBeTruthy()
+    await waitFor(() => expect(settings).toHaveBeenCalledTimes(2))
+    // Typed while the read is out: the read answers after it and must not take it back.
+    fireEvent.change(field('Listening port'), { target: { value: '7001' } })
+    await act(async () => answer(all({ ...CONNECTION, listen_port: 7000, port_in_use: 6881 })))
+    expect(field('Listening port').value).toBe('7001')
+    expect(dirty()).toBe(true)
+    // The engine facts from the read are still taken in.
+    expect(screen.getByText('Port in use now: 6881')).toBeTruthy()
   })
 
   it('an_unknown_encryption_reads_as_preferred', async () => {

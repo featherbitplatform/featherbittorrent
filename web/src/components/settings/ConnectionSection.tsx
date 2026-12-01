@@ -9,7 +9,7 @@
  *
  * `500 interface_not_applied` is not a failure: the server saved the section and the engine sends nothing
  * until it can apply it. The section shows the server's line and reads the settings again, so the form
- * holds what was saved.
+ * holds what was saved; a field edited, or another save started, before that read answers is not replaced.
  *
  * A server older than the connection setting answers `404`, or answers the settings without the
  * `connection` object: the section then says so and nothing else is shown, with nothing left unsaved.
@@ -104,6 +104,8 @@ export default function ConnectionSection({ client: given }: { client?: Api }) {
   // Set synchronously: a second Enter or click in the same tick must not send a second save.
   const savingRef = useRef(false)
   const live = useRef(true)
+  // Bumped by every edit and every save: a read that started before one does not replace the form.
+  const generation = useRef(0)
 
   function show(next: ConnectionSettings): void {
     setServer(next)
@@ -145,6 +147,7 @@ export default function ConnectionSection({ client: given }: { client?: Api }) {
     setProblem(null)
     savingRef.current = true
     setBusy(true)
+    generation.current += 1
     const sent = values
     try {
       const answer = await client.saveConnection({
@@ -180,10 +183,14 @@ export default function ConnectionSection({ client: given }: { client?: Api }) {
   }
 
   function reload(): void {
+    const mine = generation.current
     client.settings().then(
       (all) => {
         const section = connectionOf(all)
-        if (live.current && section !== null) show(section)
+        if (!live.current || section === null) return
+        // Edited or saved again since: only the engine facts (the port in use, the proxy note) are taken in.
+        if (generation.current === mine) show(section)
+        else setServer(section)
       },
       () => {
         // The save stands; the form keeps what was sent.
@@ -203,6 +210,7 @@ export default function ConnectionSection({ client: given }: { client?: Api }) {
   }
 
   function change(next: Partial<Values>): void {
+    generation.current += 1
     setValues({ ...values!, ...next })
     setSaved(false)
   }
