@@ -1450,6 +1450,84 @@ fn old_server_routes(fake: &Arc<Fake>) -> Router {
         .with_state(Arc::clone(fake))
 }
 
+/// `PUT /api/v1/settings/speed` on a server whose save stands with an error: it stores the pair (the file,
+/// memory and engine all moved) and answers `500 interface_not_applied`, as the real server does when a
+/// save is written but the engine could not apply all of it.
+async fn standing_settings_speed(
+    State(fake): State<Arc<Fake>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(problem) = fake.check(&headers) {
+        return problem.into_response();
+    }
+    let download_kib = body["download_kib"].as_u64().unwrap_or_default();
+    let upload_kib = body["upload_kib"].as_u64().unwrap_or_default();
+    *fake.speed.lock().expect("the test state") = (download_kib, upload_kib);
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({
+            "error": {
+                "code": "interface_not_applied",
+                "message": "Saved, but the engine could not apply it yet.",
+            },
+        })),
+    )
+        .into_response()
+}
+
+/// A save that stands with an error leaves the client on the view the server now has: the error is the
+/// save's one notice, and a quiet settings read follows it, so the screen does not keep the view from
+/// before a save the server kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_that_stands_with_an_error_reloads_the_view_quietly() {
+    let fake = Fake::plain();
+    let router = api_routes(get(events))
+        .route("/api/v1/settings", get(old_settings_get))
+        .route("/api/v1/settings/speed", put(standing_settings_speed))
+        .with_state(Arc::clone(&fake));
+    let addr = serve(router).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Speed(LiveLimits {
+            download_kib: 256,
+            upload_kib: 128,
+            active_downloads: None,
+            active_seeds: None,
+            active_total: None,
+        }),
+    ))));
+    let problem = text(
+        notice_that(&mut client, |notice| matches!(notice, Notice::Error(_))).await,
+    );
+    assert!(
+        problem.contains("could not apply"),
+        "the save's answer is the server's line: {problem}"
+    );
+    let view = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) if view.speed.download_kib == 256 => Some(view.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(view.speed.upload_kib, 128, "{view:?}");
+    let extra = notices_so_far(&mut client).await;
+    assert!(
+        extra.is_empty(),
+        "the reload says nothing of its own: {extra:?}"
+    );
+
+    shutdown(&mut client).await;
+}
+
 /// A server whose settings view carries no `alt_speed` key is a server without the alternative pair,
 /// not a server whose switch is off: the snapshot says `None`, and the quiet 60 s watch that exists to
 /// follow a switch on a server that has one never asks that server again after the one read that
