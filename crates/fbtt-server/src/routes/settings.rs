@@ -72,6 +72,12 @@ use crate::{KEYCHAIN_BUSY, KEYCHAIN_TIMED_OUT, KeychainCallError, KeychainWorker
 /// this is far more room than they need and far less than fbt-api's 32 MiB for a `.torrent`.
 pub(super) const MAX_SETTINGS_BODY: usize = 8 * 1024;
 
+/// How large the privacy body may be, in bytes. It carries the blocklist's source, which may be
+/// [`fbtt_core::blocklist::MAX_SOURCE_CHARS`] characters, and a character may take 12 bytes in a JSON
+/// body (a `\uXXXX` pair for one outside the BMP): 4096 x 12 = 49152 bytes, plus the interface name
+/// and the switches. 64 KiB holds every body the checks would accept.
+pub(super) const MAX_PRIVACY_BODY: usize = 64 * 1024;
+
 /// One KiB, the unit the limits are stated in. The engine counts bytes per second.
 const KIB: u64 = 1024;
 
