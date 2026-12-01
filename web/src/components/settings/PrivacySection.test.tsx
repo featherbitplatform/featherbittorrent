@@ -1,0 +1,347 @@
+// @vitest-environment jsdom
+/**
+ * The Privacy section of Settings: the three discovery switches, the network interface and the
+ * blocklist.
+ *
+ * @module components/settings/PrivacySection.test
+ */
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ReactNode } from 'react'
+import PrivacySection from './PrivacySection'
+import { SectionDirtyContext } from './useSectionDirty'
+import type { DirtyEntry } from './useSectionDirty'
+import { TOO_OLD } from './SpeedSection'
+import { ApiError } from '../../api/client'
+import type { Api, BlocklistState, PrivacyChange, PrivacySettings, ProductSettings, ProxySettings } from '../../api/client'
+
+afterEach(cleanup)
+
+const SPEED = { download_kib: null, upload_kib: null, active_downloads: null, active_seeds: null, active_total: null }
+const DOWNLOADS = {
+  default_dir: '/data',
+  unfinished_dir: null,
+  start_paused: false,
+  watch_dir: null,
+  on_complete: { program: null, editable: false },
+  watch_problem: null,
+  on_complete_problem: null,
+}
+const NO_PROXY: ProxySettings = { type: 'none', password_saved: false, password_storage: 'config_file' }
+const SOCKS: ProxySettings = { type: 'socks5', host: 'proxy.example', port: 1080, username: null, password_saved: false, password_storage: 'config_file' }
+
+const EMPTY_STATE: BlocklistState = { ranges: 0, skipped: 0, updated_unix: null, problem: null }
+
+const PRIVACY: PrivacySettings = {
+  dht: true,
+  pex: true,
+  lsd: false,
+  interface: null,
+  blocklist: null,
+  forced_off: { dht: false, pex: false, lsd: false },
+  interface_up: null,
+  interfaces: ['en0', 'wg0'],
+  blocklist_state: EMPTY_STATE,
+}
+
+function all(privacy: PrivacySettings, proxy: ProxySettings = NO_PROXY): ProductSettings {
+  return { speed: SPEED, downloads: DOWNLOADS, proxy, privacy }
+}
+
+function make(privacy: PrivacySettings, proxy: ProxySettings = NO_PROXY) {
+  const settings = vi.fn((): Promise<ProductSettings> => Promise.resolve(all(privacy, proxy)))
+  const savePrivacy = vi.fn(
+    (change: PrivacyChange): Promise<ProductSettings> => Promise.resolve(all({ ...privacy, ...change }, proxy)),
+  )
+  const updateBlocklist = vi.fn((): Promise<ProductSettings> => Promise.resolve(all(privacy, proxy)))
+  const client = { settings, savePrivacy, updateBlocklist } as unknown as Api
+  return { client, settings, savePrivacy, updateBlocklist }
+}
+
+async function open(
+  privacy: PrivacySettings = PRIVACY,
+  proxy: ProxySettings = NO_PROXY,
+  poll = { every: 5, tries: 3 },
+) {
+  const made = make(privacy, proxy)
+  let entry: (() => DirtyEntry) | null = null
+  const registry = { register: (next: (() => DirtyEntry) | null) => void (entry = next) }
+  const Wrap = ({ children }: { children: ReactNode }) => (
+    <SectionDirtyContext.Provider value={registry}>{children}</SectionDirtyContext.Provider>
+  )
+  render(<PrivacySection client={made.client} poll={poll} />, { wrapper: Wrap })
+  await screen.findByLabelText('Network interface')
+  return { ...made, dirty: () => entry!().dirty }
+}
+
+const box = (name: string) => screen.getByRole('checkbox', { name }) as HTMLInputElement
+const iface = () => screen.getByLabelText('Network interface') as HTMLSelectElement
+const source = () => screen.getByLabelText('File or web address') as HTMLInputElement
+const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const WHOLE: PrivacyChange = { dht: true, pex: true, lsd: false, interface: null, blocklist: null }
+
+describe('the form', () => {
+  it('privacy_section_loads_and_saves', async () => {
+    const { savePrivacy } = await open()
+    expect(box('DHT').checked).toBe(true)
+    expect(box('Peer exchange').checked).toBe(true)
+    expect(box('Local peer discovery').checked).toBe(false)
+    expect(iface().value).toBe('')
+    expect(source().value).toBe('')
+    expect(screen.getByText('Traffic leaves only through this interface. Names are still looked up by the system.')).toBeTruthy()
+    fireEvent.click(box('Peer exchange'))
+    fireEvent.change(iface(), { target: { value: 'wg0' } })
+    fireEvent.change(source(), { target: { value: '/srv/lists/level1.p2p' } })
+    save()
+    await waitFor(() => expect(savePrivacy).toHaveBeenCalledTimes(1))
+    expect(savePrivacy).toHaveBeenCalledWith({
+      dht: true,
+      pex: false,
+      lsd: false,
+      interface: 'wg0',
+      blocklist: '/srv/lists/level1.p2p',
+    })
+    expect(await screen.findByText('Saved.')).toBeTruthy()
+  })
+
+  it('an_untouched_form_saves_the_whole_section', async () => {
+    const { savePrivacy } = await open()
+    save()
+    await waitFor(() => expect(savePrivacy).toHaveBeenCalledTimes(1))
+    // Every key, the two nulls included: the server refuses a partial body.
+    expect(savePrivacy.mock.calls[0][0]).toStrictEqual(WHOLE)
+  })
+
+  it('privacy_switches_forced_off_are_disabled_and_say_why', async () => {
+    const forced = { ...PRIVACY, lsd: true, forced_off: { dht: true, pex: false, lsd: true } }
+    const { savePrivacy } = await open(forced, SOCKS)
+    expect(box('DHT').disabled).toBe(true)
+    expect(box('DHT').checked).toBe(false)
+    expect(box('Local peer discovery').disabled).toBe(true)
+    expect(box('Local peer discovery').checked).toBe(false)
+    expect(box('Peer exchange').disabled).toBe(false)
+    expect(screen.getAllByText('Off while a proxy is set')).toHaveLength(2)
+    expect(box('DHT').getAttribute('aria-describedby')).toBeTruthy()
+    // The stored values go back as they were: the switch is shown off, not saved off.
+    save()
+    await waitFor(() => expect(savePrivacy).toHaveBeenCalledTimes(1))
+    expect(savePrivacy).toHaveBeenCalledWith({ ...WHOLE, lsd: true })
+  })
+
+  it('a_switch_forced_off_without_a_proxy_does_not_claim_one', async () => {
+    await open({ ...PRIVACY, forced_off: { dht: true, pex: false, lsd: false } })
+    expect(box('DHT').disabled).toBe(true)
+    expect(screen.getByText('Off for this run')).toBeTruthy()
+    expect(screen.queryByText(/proxy/)).toBeNull()
+  })
+
+  it('local_discovery_off_for_an_interface_says_so', async () => {
+    await open({ ...PRIVACY, lsd: true, interface: 'wg0', interface_up: true, forced_off: { dht: false, pex: false, lsd: true } })
+    expect(screen.getByText('Off while a network interface is set')).toBeTruthy()
+  })
+
+  it('the_interface_list_offers_any_and_the_names', async () => {
+    await open()
+    expect([...iface().options].map((o) => o.textContent)).toEqual(['Any', 'en0', 'wg0'])
+    expect([...iface().options].map((o) => o.value)).toEqual(['', 'en0', 'wg0'])
+  })
+
+  it('a_saved_interface_that_is_away_stays_selected', async () => {
+    const { savePrivacy } = await open({ ...PRIVACY, interface: 'tun3', interface_up: false })
+    expect(iface().value).toBe('tun3')
+    expect([...iface().options].map((o) => o.value)).toEqual(['', 'en0', 'wg0', 'tun3'])
+    save()
+    await waitFor(() => expect(savePrivacy).toHaveBeenCalledTimes(1))
+    expect(savePrivacy).toHaveBeenCalledWith({ ...WHOLE, interface: 'tun3' })
+  })
+
+  it('a_waiting_interface_shows_the_banner', async () => {
+    await open({ ...PRIVACY, interface: 'tun3', interface_up: false })
+    expect(screen.getByText('Waiting for tun3: no traffic until it is back')).toBeTruthy()
+    cleanup()
+    await open({ ...PRIVACY, interface: 'wg0', interface_up: true })
+    expect(screen.queryByText(/Waiting for/)).toBeNull()
+  })
+
+  it('choosing_any_saves_null', async () => {
+    const { savePrivacy } = await open({ ...PRIVACY, interface: 'wg0', interface_up: true })
+    fireEvent.change(iface(), { target: { value: '' } })
+    save()
+    await waitFor(() => expect(savePrivacy).toHaveBeenCalledTimes(1))
+    expect(savePrivacy).toHaveBeenCalledWith(WHOLE)
+  })
+
+  it('a_bad_source_shows_the_refusal_and_sends_nothing', async () => {
+    const { savePrivacy } = await open()
+    fireEvent.change(source(), { target: { value: 'lists/level1.p2p' } })
+    save()
+    expect((await screen.findByRole('alert')).textContent).toBe('Write a file path or an http or https address.')
+    expect(savePrivacy).not.toHaveBeenCalled()
+    expect(source().value).toBe('lists/level1.p2p')
+  })
+
+  it('a_server_refusal_is_shown', async () => {
+    const { savePrivacy } = await open()
+    savePrivacy.mockRejectedValueOnce(new ApiError(403, 'outside_roots', "Choose a file inside the server's allowed folders."))
+    fireEvent.change(source(), { target: { value: '/etc/lists.p2p' } })
+    save()
+    expect((await screen.findByRole('alert')).textContent).toBe("Choose a file inside the server's allowed folders.")
+    expect(source().value).toBe('/etc/lists.p2p')
+  })
+
+  it('a_failed_save_keeps_what_was_typed', async () => {
+    const { savePrivacy, dirty } = await open()
+    savePrivacy.mockRejectedValueOnce(new ApiError(500, 'privacy_not_applied', 'The engine refused the change.'))
+    fireEvent.click(box('DHT'))
+    save()
+    expect((await screen.findByRole('alert')).textContent).toBe('The engine refused the change.')
+    expect(box('DHT').checked).toBe(false)
+    expect(dirty()).toBe(true)
+  })
+
+  it('interface_not_applied_is_saved_and_reloaded', async () => {
+    const { savePrivacy, settings, dirty } = await open()
+    const line = "Saved, but the engine could not apply it yet, so it sends nothing until it can. The engine's reason: no route"
+    savePrivacy.mockRejectedValueOnce(new ApiError(500, 'interface_not_applied', line))
+    settings.mockResolvedValue(all({ ...PRIVACY, interface: 'wg0', interface_up: false }))
+    fireEvent.change(iface(), { target: { value: 'wg0' } })
+    save()
+    expect(await screen.findByText(line)).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(await screen.findByText('Waiting for wg0: no traffic until it is back')).toBeTruthy()
+    expect(iface().value).toBe('wg0')
+    expect(dirty()).toBe(false)
+  })
+
+  it('a_double_submit_sends_once', async () => {
+    const { savePrivacy } = await open()
+    savePrivacy.mockImplementation(() => new Promise<ProductSettings>(() => {}))
+    const form = iface().closest('form') as HTMLFormElement
+    fireEvent.submit(form)
+    fireEvent.submit(form)
+    expect(savePrivacy).toHaveBeenCalledTimes(1)
+  })
+
+  it('server_text_is_shown_as_text', async () => {
+    const hostile = '<img src=x onerror=alert(1)>'
+    await open({
+      ...PRIVACY,
+      interfaces: [hostile],
+      blocklist: '/srv/l.p2p',
+      blocklist_state: { ...EMPTY_STATE, problem: `Can't load the blocklist: ${hostile}` },
+    })
+    expect([...iface().options].map((o) => o.textContent)).toContain(hostile)
+    expect(screen.getByText(`Can't load the blocklist: ${hostile}`)).toBeTruthy()
+    expect(document.querySelector('img')).toBeNull()
+  })
+})
+
+describe('the blocklist', () => {
+  it('update_now_reloads_and_shows_the_counts', async () => {
+    const { updateBlocklist } = await open({ ...PRIVACY, blocklist: '/srv/l.p2p' })
+    updateBlocklist.mockResolvedValueOnce(
+      all({ ...PRIVACY, blocklist: '/srv/l.p2p', blocklist_state: { ranges: 1200, skipped: 3, updated_unix: 1, problem: null } }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Update now' }))
+    expect(await screen.findByText('1200 ranges blocked')).toBeTruthy()
+    expect(screen.getByText('3 lines skipped')).toBeTruthy()
+    expect(updateBlocklist).toHaveBeenCalledTimes(1)
+  })
+
+  it('update_now_keeps_what_was_typed', async () => {
+    const { updateBlocklist, dirty } = await open({ ...PRIVACY, blocklist: '/srv/l.p2p' })
+    updateBlocklist.mockResolvedValueOnce(
+      all({ ...PRIVACY, blocklist: '/srv/l.p2p', blocklist_state: { ranges: 5, skipped: 0, updated_unix: 1, problem: null } }),
+    )
+    fireEvent.click(box('DHT'))
+    fireEvent.click(screen.getByRole('button', { name: 'Update now' }))
+    await screen.findByText('5 ranges blocked')
+    expect(box('DHT').checked).toBe(false)
+    expect(dirty()).toBe(true)
+  })
+
+  it('a_blocklist_problem_is_shown', async () => {
+    await open({
+      ...PRIVACY,
+      blocklist: '/srv/l.p2p',
+      blocklist_state: { ranges: 10, skipped: 0, updated_unix: 1, problem: "Can't load the blocklist: no such file" },
+    })
+    expect(screen.getByText("Can't load the blocklist: no such file")).toBeTruthy()
+    expect(screen.getByText('10 ranges blocked')).toBeTruthy()
+  })
+
+  it('update_now_on_an_old_server_affects_only_its_control', async () => {
+    const { updateBlocklist, savePrivacy } = await open({ ...PRIVACY, blocklist: '/srv/l.p2p' })
+    updateBlocklist.mockRejectedValueOnce(new ApiError(404, null, 'not found'))
+    fireEvent.click(screen.getByRole('button', { name: 'Update now' }))
+    expect(await screen.findByText(TOO_OLD)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Update now' })).toBeNull()
+    // The rest of the section still works.
+    fireEvent.click(box('DHT'))
+    save()
+    await waitFor(() => expect(savePrivacy).toHaveBeenCalledTimes(1))
+  })
+
+  it('a_saved_source_is_read_again_until_it_settles', async () => {
+    const { settings } = await open()
+    const loaded = all({
+      ...PRIVACY,
+      blocklist: '/srv/l.p2p',
+      blocklist_state: { ranges: 42, skipped: 1, updated_unix: 2, problem: null },
+    })
+    // The save answers before the load: the first read still has the old state, the second the new.
+    settings.mockResolvedValueOnce(all({ ...PRIVACY, blocklist: '/srv/l.p2p' })).mockResolvedValue(loaded)
+    fireEvent.change(source(), { target: { value: '/srv/l.p2p' } })
+    save()
+    expect(await screen.findByText('42 ranges blocked')).toBeTruthy()
+    const calls = settings.mock.calls.length
+    await sleep(40)
+    // Settled: no more reads.
+    expect(settings.mock.calls.length).toBe(calls)
+  })
+
+  it('reading_again_stops_after_its_limit', async () => {
+    const { settings } = await open()
+    fireEvent.change(source(), { target: { value: '/srv/l.p2p' } })
+    save()
+    await screen.findByText('Saved.')
+    await sleep(80)
+    // One read on opening, then at most three while waiting for a load that never shows.
+    expect(settings.mock.calls.length).toBe(4)
+  })
+
+  it('a_save_that_keeps_the_source_reads_nothing_again', async () => {
+    const { settings } = await open({ ...PRIVACY, blocklist: '/srv/l.p2p' })
+    fireEvent.click(box('DHT'))
+    save()
+    await screen.findByText('Saved.')
+    await sleep(40)
+    expect(settings).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('an old server', () => {
+  it('an_old_server_shows_too_old', async () => {
+    const client = { settings: () => Promise.resolve({ speed: SPEED, downloads: DOWNLOADS }) } as unknown as Api
+    render(<PrivacySection client={client} />)
+    expect(await screen.findByText(TOO_OLD)).toBeTruthy()
+  })
+
+  it('a_404_on_load_shows_too_old', async () => {
+    const client = { settings: () => Promise.reject(new ApiError(404, null, 'not found')) } as unknown as Api
+    render(<PrivacySection client={client} />)
+    expect(await screen.findByText(TOO_OLD)).toBeTruthy()
+  })
+
+  it('a_404_on_save_leaves_nothing_unsaved', async () => {
+    const { savePrivacy, dirty } = await open()
+    savePrivacy.mockRejectedValueOnce(new ApiError(404, null, 'not found'))
+    fireEvent.click(box('DHT'))
+    expect(dirty()).toBe(true)
+    save()
+    await screen.findByText(TOO_OLD)
+    expect(dirty()).toBe(false)
+  })
+})

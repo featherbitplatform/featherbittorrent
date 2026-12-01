@@ -86,6 +86,33 @@ it('the_seeding_section_is_the_seeding_form', async () => {
   expect(screen.getByLabelText('When a limit is reached')).toBeTruthy()
 })
 
+it('the_connection_section_is_the_connection_form', async () => {
+  const { client } = fakeClient()
+  const connection = {
+    listen_port: 6881, port_in_use: 6881, random_port: false, upnp: true, natpmp: true,
+    max_connections: 200, max_connections_per_torrent: 50, encryption: 'preferred', incoming_off_for_proxy: false,
+  }
+  ;(client as unknown as { settings: () => Promise<unknown> }).settings = () =>
+    Promise.resolve({ speed: { ...SPEED }, downloads: {}, connection })
+  render(<Settings client={client} onBack={() => {}} section="connection" />)
+  expect(await screen.findByLabelText('Listening port')).toBeTruthy()
+  expect(screen.getByRole('heading', { name: 'Connection', level: 2 })).toBeTruthy()
+})
+
+it('the_privacy_section_is_the_privacy_form', async () => {
+  const { client } = fakeClient()
+  const privacy = {
+    dht: true, pex: true, lsd: true, interface: null, blocklist: null,
+    forced_off: { dht: false, pex: false, lsd: false }, interface_up: null, interfaces: [],
+    blocklist_state: { ranges: 0, skipped: 0, updated_unix: null, problem: null },
+  }
+  ;(client as unknown as { settings: () => Promise<unknown> }).settings = () =>
+    Promise.resolve({ speed: { ...SPEED }, downloads: {}, privacy })
+  render(<Settings client={client} onBack={() => {}} section="privacy" />)
+  expect(await screen.findByLabelText('Network interface')).toBeTruthy()
+  expect(screen.getByRole('heading', { name: 'Privacy', level: 2 })).toBeTruthy()
+})
+
 it('arrow_keys_move_and_focus_the_heading', async () => {
   await open()
   const speed = within(list()).getByRole('button', { name: 'Speed' })
