@@ -1225,9 +1225,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -1612,7 +1612,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519 3.0.0",
  "sha2 0.11.1",
  "subtle",
@@ -1765,8 +1765,8 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fbt"
-version = "0.12.0"
-source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.12.0#c00d28f94bb7bf0b99b324c0f14f8796f2099dbd"
+version = "0.14.0"
+source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.14.0#748b1fc1c6b1c4f8fa79d250db8c74ee8b1a3394"
 dependencies = [
  "fbt-bencode",
  "fbt-core",
@@ -1777,8 +1777,8 @@ dependencies = [
 
 [[package]]
 name = "fbt-api"
-version = "0.12.0"
-source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.12.0#c00d28f94bb7bf0b99b324c0f14f8796f2099dbd"
+version = "0.14.0"
+source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.14.0#748b1fc1c6b1c4f8fa79d250db8c74ee8b1a3394"
 dependencies = [
  "axum",
  "bytes",
@@ -1800,16 +1800,16 @@ dependencies = [
 
 [[package]]
 name = "fbt-bencode"
-version = "0.12.0"
-source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.12.0#c00d28f94bb7bf0b99b324c0f14f8796f2099dbd"
+version = "0.14.0"
+source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.14.0#748b1fc1c6b1c4f8fa79d250db8c74ee8b1a3394"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "fbt-core"
-version = "0.12.0"
-source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.12.0#c00d28f94bb7bf0b99b324c0f14f8796f2099dbd"
+version = "0.14.0"
+source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.14.0#748b1fc1c6b1c4f8fa79d250db8c74ee8b1a3394"
 dependencies = [
  "rand 0.10.3",
  "sha1",
@@ -1820,8 +1820,8 @@ dependencies = [
 
 [[package]]
 name = "fbt-dht"
-version = "0.12.0"
-source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.12.0#c00d28f94bb7bf0b99b324c0f14f8796f2099dbd"
+version = "0.14.0"
+source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.14.0#748b1fc1c6b1c4f8fa79d250db8c74ee8b1a3394"
 dependencies = [
  "ed25519-dalek 3.0.0",
  "fbt-bencode",
@@ -1836,8 +1836,8 @@ dependencies = [
 
 [[package]]
 name = "fbt-metainfo"
-version = "0.12.0"
-source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.12.0#c00d28f94bb7bf0b99b324c0f14f8796f2099dbd"
+version = "0.14.0"
+source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.14.0#748b1fc1c6b1c4f8fa79d250db8c74ee8b1a3394"
 dependencies = [
  "fbt-bencode",
  "fbt-core",
@@ -1849,8 +1849,8 @@ dependencies = [
 
 [[package]]
 name = "fbt-net"
-version = "0.12.0"
-source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.12.0#c00d28f94bb7bf0b99b324c0f14f8796f2099dbd"
+version = "0.14.0"
+source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.14.0#748b1fc1c6b1c4f8fa79d250db8c74ee8b1a3394"
 dependencies = [
  "bytes",
  "fbt-core",
@@ -1864,8 +1864,8 @@ dependencies = [
 
 [[package]]
 name = "fbt-session"
-version = "0.12.0"
-source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.12.0#c00d28f94bb7bf0b99b324c0f14f8796f2099dbd"
+version = "0.14.0"
+source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.14.0#748b1fc1c6b1c4f8fa79d250db8c74ee8b1a3394"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -1880,6 +1880,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "rand 0.10.3",
+ "rustix",
  "serde",
  "sha1",
  "socket2",
@@ -1891,8 +1892,8 @@ dependencies = [
 
 [[package]]
 name = "fbt-tracker"
-version = "0.12.0"
-source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.12.0#c00d28f94bb7bf0b99b324c0f14f8796f2099dbd"
+version = "0.14.0"
+source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.14.0#748b1fc1c6b1c4f8fa79d250db8c74ee8b1a3394"
 dependencies = [
  "bytes",
  "fbt-bencode",
@@ -1913,8 +1914,8 @@ dependencies = [
 
 [[package]]
 name = "fbt-utp"
-version = "0.12.0"
-source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.12.0#c00d28f94bb7bf0b99b324c0f14f8796f2099dbd"
+version = "0.14.0"
+source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.14.0#748b1fc1c6b1c4f8fa79d250db8c74ee8b1a3394"
 dependencies = [
  "bytes",
  "fbt-core",
@@ -1926,8 +1927,8 @@ dependencies = [
 
 [[package]]
 name = "fbt-wire"
-version = "0.12.0"
-source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.12.0#c00d28f94bb7bf0b99b324c0f14f8796f2099dbd"
+version = "0.14.0"
+source = "git+https://github.com/featherbitplatform/fbt-lib?tag=v0.14.0#748b1fc1c6b1c4f8fa79d250db8c74ee8b1a3394"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
@@ -1944,16 +1945,19 @@ dependencies = [
 
 [[package]]
 name = "fbtt-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
  "directories",
  "fbt",
  "fbt-api",
+ "flate2",
  "futures-core",
  "futures-util",
  "getrandom 0.4.3",
+ "if-addrs",
+ "jiff 1.0.2",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -1965,12 +1969,13 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "url",
  "zeroize",
 ]
 
 [[package]]
 name = "fbtt-desktop-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "directories",
@@ -1984,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "fbtt-media"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "matroska-demuxer",
  "mp4-atom",
@@ -1994,7 +1999,7 @@ dependencies = [
 
 [[package]]
 name = "fbtt-server"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "argon2",
  "axum",
@@ -2024,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "fbtt-tui"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "color_quant",
@@ -2035,6 +2040,7 @@ dependencies = [
  "png",
  "ratatui",
  "ssh-key 0.7.0-rc.12",
+ "unicode-width",
  "url",
  "zeroize",
 ]
@@ -2050,7 +2056,7 @@ dependencies = [
 
 [[package]]
 name = "featherbittorrent"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -2066,6 +2072,7 @@ dependencies = [
  "ratatui",
  "rpassword",
  "rustix",
+ "serde_json",
  "serde_norway",
  "tokio",
  "tracing",
@@ -2076,7 +2083,7 @@ dependencies = [
 
 [[package]]
 name = "featherbittorrent-desktop"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "fbt",
@@ -2989,6 +2996,16 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+]
+
+[[package]]
+name = "if-addrs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6463,7 +6480,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

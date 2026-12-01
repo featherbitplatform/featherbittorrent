@@ -13,16 +13,23 @@
 
 #![forbid(unsafe_code)]
 
+pub mod alt_speed;
 pub mod auth;
+pub mod blocklist;
 pub mod client;
 pub mod config;
+pub mod downloads;
 pub mod engine;
 pub mod fs_list;
+pub mod interfaces;
 pub mod local;
 pub mod lock;
 pub mod paths;
 pub mod player;
+pub mod proxy;
 pub mod remote;
+pub mod seeding;
+pub mod settings;
 pub mod stream;
 pub mod ui_state;
 
@@ -30,18 +37,34 @@ pub use auth::LOGIN_NAMESPACE;
 pub use client::{
     AddSource, Client, ClientParts, Clock, Command, Commands, Connection, Detail, DetailTab,
     DeviceCommand, DeviceRow, DirListing, FilePriority, FileRow, LinkState, LiveLimits, Notice,
-    PeerRow, PlaySource, PlayTarget, RowState, Snapshot, StreamUrl, TorrentId, TorrentRow, Totals,
-    TrackerRow,
+    PeerRow, PlaySource, PlayTarget, RowState, SettingsChange, SettingsCommand, SettingsState,
+    Snapshot, StreamUrl, TorrentId, TorrentRow, Totals, TrackerRow,
 };
 pub use config::{
-    AuthConfig, Config, ConfigError, ConfigLoad, CookieSecure, DeviceEntry, LogoSetting,
-    PlayerConfig, ServerConfig, UserEntry, web_ui_env_override,
+    AdvancedConfig, AltSpeedConfig, AuthConfig, ClockTime, Config, ConfigError, ConfigLoad,
+    ConnectionConfig, CookieSecure, Day, DeviceEntry, DownloadsConfig, Encryption, LogoSetting,
+    PlayerConfig, PrivacyConfig, Schedule, SeedAction, SeedingConfig, ServerConfig, UserEntry,
+    web_ui_env_override,
 };
 pub use engine::Engine;
+pub use interfaces::{
+    Binding, EngineOptions, Interface, Interfaces, SystemInterfaces, engine_network,
+};
 pub use local::LocalBackend;
 pub use lock::{LibraryLock, LockError};
 pub use paths::Paths;
-pub use remote::{RemoteBackend, Secret};
+pub use proxy::{
+    ProxyHealth, ProxyProblem, ProxySetting, ProxyType, apply_to_settings, network_for,
+};
+pub use remote::{ClientMachine, RemoteBackend, Secret};
+pub use settings::{
+    AdvancedChange, AdvancedView, AltSpeedView, BlocklistState, ConnectionChange, ConnectionView,
+    DownloadsChange, DownloadsView, ForcedOff, MAX_CACHE_SIZE_MIB, OnCompleteSet, OnCompleteView,
+    PROXY_PASSWORD_IN_CONFIG, PasswordChange, PasswordStorage, PrivacyView, ProxyChange, ProxyView,
+    SeedingView, SettingsProblem, SettingsView, next_base, port_change, port_not_free,
+    privacy_base, validate_advanced, validate_alt_speed, validate_blocklist_source,
+    validate_connection, validate_downloads, validate_privacy, validate_seeding,
+};
 pub use ui_state::{LastUsed, LoginMethod, RemoteTarget, UiState};
 
 /// A directory under the system temp dir, removed when the test that made it is done.

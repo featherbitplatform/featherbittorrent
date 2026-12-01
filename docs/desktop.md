@@ -166,6 +166,73 @@ addresses, logins or folders; those are the library's own `server:` section, and
 as `serve` follows it. A file that does not parse is shown as an error naming the file and what is wrong in
 it, and nothing is written over it, because the app has no way of guessing what your bytes meant.
 
+## Downloads
+
+Four settings say what happens to a torrent once it is added: the folder its files work in while they
+arrive, whether a new torrent starts on its own, a folder whose `.torrent` files are picked up as they land
+there, and a program to start when one finishes. Settings' `Downloads` section edits them for the instance you are connected to (see
+[web-ui.md](web-ui.md#downloads)); they are also the `downloads:` keys of a `config.yaml`: the app's own, the one beside `desktop.yaml`, decides what
+`This computer` does (see [Where the app's files live](#where-the-apps-files-live)); an instance that is a
+server follows its own file, which is the file [server.md](server.md) describes, and the section after its
+config table is what each of these four does in full. What follows is the short version, plus the parts an
+app user needs and that document does not spell out.
+
+In Settings, `Run a program on completion` is a field only for `This computer`; for an instance that is a
+server the section shows the program configured in that server's `config.yaml` and says `Set in the
+server's config file`, because only the file can name it there. Saving the section from Settings takes effect
+at once; an engine reads the file itself only when it starts, so restart the app for a change you made in the
+file by hand to take effect. A
+`downloads:` section the app did not write is left alone when the app saves that file itself, so a section
+you keep there survives a settings save.
+
+**Where files work while they arrive.** Name `downloads.unfinished_dir` and a torrent downloading into the
+Downloads folder works below a folder of its own, and is moved, in one piece, into the Downloads folder when
+the last piece arrives, so an unfinished torrent is not mixed in among finished ones. The files are moved,
+not copied, so this costs no more for a large download than for a small one, and nothing is left in the
+folder they came from. Choose a folder in the Add dialog and the files go there and stay there: the
+unfinished folder only moves what would have gone to the Downloads folder anyway, so a torrent you put
+somewhere on purpose is never moved out of it. The setting itself does not fetch from folders it used to
+name: change `downloads.unfinished_dir` and what an older unfinished folder holds stays there - the new
+folder takes what arrives from now on, and a torrent already working there, or already whole there, keeps
+that folder to the end.
+
+**`.torrent` files you drop in a folder.** `downloads.watch_dir` is read once when the app starts and every
+two seconds after that. A `.torrent` that has stopped growing is added to the Downloads folder and renamed
+`<name>.torrent.added`; one bigger than 16 MiB, one whose bytes are not a torrent, or one that is a link or
+somebody else's file by the time the folder reads it, is renamed `<name>.torrent.invalid`. A marker name
+somebody has already taken comes back numbered, `.added.2`, `.3` and on. Nothing in that folder is copied,
+moved elsewhere, or deleted, and a `.torrent` for something the library already has adds nothing a second
+time, so this is a folder to put things in and not one to take things out of: empty it when you want to.
+
+**Start paused.** With `downloads.start_paused` on, a torrent the watch folder brings in waits for you to
+start it. What you add from the window starts when you add it, whatever this says.
+
+**A program when a torrent finishes.** `downloads.on_complete` names a program by its full path, and the
+whole path is what works: a relative one or a bare name is refused rather than started, because which file
+either one means depends on where the app or server was started, and the line that says so is a warning
+line like any other (see the next paragraph); on Windows a `.bat` or `.cmd` is refused too, because Windows
+starts those through a shell, and so is a name with a `:` after the drive letter, which to Windows names an
+alternate data stream - bytes filed under a name, not a program. A program runs for a finish only - a torrent
+that arrives whole gets nothing
+for the add. It is started with exactly two arguments, the torrent's name and the folder its files ended up
+in, and never through a shell, so a name holding a space or a `;` arrives as one argument and cannot turn
+into a command; a torrent's name can begin with `-`, though, which to a program that takes options reads
+like one. It is given nowhere to print, and the app does not wait for it to finish. On `This computer` that
+is a program on your own machine, started as you, with the app's own environment and the folder the app was
+launched from as its working directory. For an instance that is a server it is that server's own program:
+it runs where that server runs, as whoever runs it, in that server's environment, the window cannot change
+it, and the server is restarted after its file changes.
+
+**Where a problem is said.** A watch folder that cannot be read, a `.torrent` that was refused, a move the
+engine would not make, a program that would not start: on a server each of those is a warning line in its
+own log (see [server.md](server.md)). On `This computer` the window has nothing to show them on yet, and the
+app writes no log of its own, so one of those is silent here for now. None of them fails a download: a
+torrent whose move or program failed keeps the files it has, where they are, and stays in the library.
+
+## Settings in the app
+
+Settings shows one section at a time, with the list of sections on the left ([docs/web-ui.md](web-ui.md) describes the page). The desktop app adds a `This app` group to it with three sections of their own: `Window` (what closing the window does, `Start at login` and, on Linux, `Use the system title bar`), `Serve the web UI` and `Instances`. `Keyboard shortcuts` sits under `Access` and is editable here. `Torrents` also has a `Proxy` section: the proxy type, host, port and login of the instance you are connected to, described in [docs/web-ui.md](web-ui.md), a `Seeding` section: the share ratio and seeding time, and the action taken when a limit is reached, a `Connection` section: the listening port, port forwarding, the peer limits and encryption, a `Privacy` section: the DHT, peer exchange and local peer discovery switches, the network interface and the IP blocklist, and an `Advanced` section: the disk cache size, the check when a download completes and reserving disk space for new torrents, all described there too. On This computer the password goes into the system keychain, and where there is no keychain it stays in `config.yaml` and the section says so (see [Saved passwords, and the keychain](#saved-passwords-and-the-keychain)). On This computer a blocklist file in `Privacy` must be inside the download folder, the folder This computer's engine allows (or inside the folders `server.allowed_roots` names, when its `config.yaml` has that key); a file anywhere else is refused with `Choose a file inside the server's allowed folders.`, and a web address has no such limit. The Torrents and Access sections belong to the instance you are connected to; the `This app` sections are the app's own and do not change when you switch instance.
+
 ## Instances
 
 The switcher in the title bar lists `This computer` first, then every instance you added, with a mark on the
@@ -242,6 +309,54 @@ the app says so beside the option instead of offering it: `This system has no ke
 saved.` It asks for the password at every connect. It never falls back to a plain file, because a plain file
 is where a password is read by whoever can read the file.
 
+### This computer's proxy password
+
+The proxy password of This computer's own engine goes into the same keychain, under the account
+`proxy:this-computer`, and This computer's `config.yaml` keeps the rest of the proxy (type, host, port and user
+name) without it. A password already in `config.yaml`, written by hand or by a run on a system with no
+keychain, is moved into the keychain the next time the app starts, and taken out of the file in the same
+start. If the keychain will not take it, the file is left as it is and the engine uses the password from the
+file; the app tries again at the next start.
+
+Saving the Proxy section writes the password to the keychain and never to the file. The password is never
+shown again: the field says `saved`, and you can replace it or clear it. If the keychain will not save it, or
+will not let the old one go, nothing changes: not the file, not the keychain, not the engine. If the engine
+cannot switch to the new proxy, the previous proxy goes back into `config.yaml` and the previous password back
+into the keychain.
+
+Where the system has no keychain, the proxy password is kept in `config.yaml` as the terminal client keeps it,
+and the Proxy section says so: `This system has no keychain, so the proxy password is kept in config.yaml.`
+Unlike an instance password, the proxy password has to be stored somewhere, or the app could not log in to the
+proxy at its next start. If the keychain loses the password (an entry removed by hand), This computer still
+starts on the proxy, with no login: the proxy refuses it, and typing the password again in the Proxy section
+fixes it. It never connects directly.
+
+The same happens when the keychain is out of reach for one run after the password has moved into it, for
+example a Linux session whose Secret Service does not answer in time when the app starts. This computer starts
+on the proxy with no login, the Proxy section shows no saved password, and the proxy refuses the login until
+the keychain is back (the next start finds the password again) or you type the password, which then goes into
+`config.yaml` for as long as the keychain is out of reach.
+
+The app never waits on a keychain that does not answer (a Secret Service that hangs, or a collection
+waiting on an unlock prompt) for more than two seconds. At the start, a keychain that has not answered by then
+counts as no password at hand: a password still in `config.yaml` stays there, and otherwise This computer
+starts on the proxy with no login, as above. Saving the Proxy section with such a keychain answers `The
+system keychain did not answer in time, so the saved proxy password may still change.`
+
+A call the keychain answers late still lands, so the app hands every call for the proxy password to one
+worker that runs them in order, the start and the Proxy section alike: a password put back after a failed save
+always lands after the write it undoes. While that worker still has a call from an earlier save, a new save is
+refused before anything is written, with `The system keychain is still busy with the last change. Try again
+in a moment.`, and the Proxy section shows whether a password was saved as the keychain last said.
+
+If the engine cannot switch to a new proxy, `config.yaml` goes back first, and the previous password goes
+back into the keychain only once the file names the previous proxy again. If the file cannot be put back, the
+previous password is not put back either, the message says so, and you type it again in the Proxy section.
+
+When you change the proxy's host or port, the old password leaves the keychain before `config.yaml` names the
+new address, and the new password goes in after. An app that stops between the two writes can leave no
+password, which shows as a refused login, but never sends the old address's password to the new one.
+
 ## The window
 
 The app draws its own top bar: the instance switcher, the web UI's own header actions, and on Windows and
@@ -256,7 +371,7 @@ window buttons. The window has a minimum size of 900 by 600, and you resize it f
 
 The first time you close the window the app asks, once: `What should closing the window do?`, with
 `You can change this later in Settings.` under it and two buttons, `Close completely` and
-`Keep running in the tray`. Your answer is saved and the question is never asked again. Settings' Desktop
+`Keep running in the tray`. Your answer is saved and the question is never asked again. Settings' Window
 section changes the answer later under `Close the window`.
 
 Keeping running means the tray. Its menu is `Show featherbittorrent`, a line with the name of the instance the
@@ -340,7 +455,7 @@ they become a login in the library's `config.yaml`, in `server.auth.users`, hash
 written as you typed them, which is what `featherbittorrent user set` writes for a server. Everything else
 stays the server's own rules in that same file: `server.allowed_hosts` for a name behind a proxy,
 `server.allowed_roots` for the folders the API may name, `server.web_ui` and `server.cookie_secure` for what
-the browser side does ([docs/server.md](server.md), [docs/web-ui.md](web-ui.md)). The section shows the
+the browser side does ([docs/server.md](server.md), [docs/web-ui.md](web-ui.md)). The `Serve the web UI` section shows the
 address the page is reachable at, and while the address listens on more than loopback it warns that passwords
 travel unencrypted over `http`: for anything beyond your own network, put the page behind `https`.
 If `config.yaml` is edited later to turn logins off (`server.auth.enabled: false`) or to remove every user,

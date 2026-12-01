@@ -21,14 +21,16 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router, routing::MethodRouter, routing::get, routing::post};
+use axum::{Json, Router, routing::MethodRouter, routing::get, routing::post, routing::put};
 use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use fbtt_core::scratch::ScratchDir;
 use fbtt_core::{
-    AddSource, AuthConfig, Client, Command, Config, Connection, DeviceCommand, DeviceEntry,
-    DirListing, LibraryLock, LinkState, LoginMethod, Notice, Paths, RemoteBackend, RemoteTarget,
-    RowState, Secret, ServerConfig, TorrentId, UserEntry,
+    AddSource, AdvancedChange, AltSpeedConfig, AuthConfig, Client, ClockTime, Command, Config,
+    Connection, ConnectionChange, Day, DeviceCommand, DeviceEntry, DirListing, Encryption,
+    LibraryLock, LinkState, LiveLimits, LoginMethod, Notice, Paths, PrivacyConfig, RemoteBackend,
+    RemoteTarget, RowState, Schedule, Secret, SeedAction, SeedingConfig, ServerConfig,
+    SettingsChange, SettingsCommand, SettingsState, TorrentId, UserEntry,
 };
 use fbtt_server::Server;
 use fbtt_server::auth::password;
@@ -985,6 +987,12 @@ struct Fake {
     files_calls: AtomicUsize,
     /// The body the file list answers with: the two files the largest-file test hashed.
     files: Mutex<Vec<String>>,
+    /// How many times `/api/v1/settings` was asked for. The old-server fake counts it to answer
+    /// "did the client poll for the key it has never seen again?"; every other fake leaves it at 0.
+    settings_calls: AtomicUsize,
+    /// The speed pair the old-server fake's `PUT /api/v1/settings/speed` last stored, in KiB/s:
+    /// what a Speed save leaves behind, and what its settings answer then reports.
+    speed: Mutex<(u64, u64)>,
 }
 
 /// The credential a fake server insists on.
@@ -1024,6 +1032,8 @@ impl Fake {
             burst_written: AtomicBool::new(false),
             files_calls: AtomicUsize::new(0),
             files: Mutex::new(Vec::new()),
+            settings_calls: AtomicUsize::new(0),
+            speed: Mutex::new((0, 0)),
         })
     }
 
@@ -1375,6 +1385,351 @@ async fn counted_events(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Re
         "event: ready\ndata: {}\n\n",
     )
         .into_response()
+}
+
+// --------------------------------------------------------------------------------- old server fake
+
+/// The settings answer of a server from before the alternative pair: the whole view of that release -
+/// speed, downloads, and no `alt_speed` key at all, the way `config.yaml` from that release held no
+/// such section. The `proxy` key stays out for the same reason two releases up.
+fn old_server_view(fake: &Fake) -> Value {
+    let (download_kib, upload_kib) = *fake.speed.lock().expect("the test state");
+    json!({
+        "speed": {
+            "download_kib": download_kib,
+            "upload_kib": upload_kib,
+            "active_downloads": null,
+            "active_seeds": null,
+            "active_total": null,
+        },
+        "downloads": {
+            "default_dir": fake.root,
+            "unfinished_dir": null,
+            "start_paused": false,
+            "watch_dir": null,
+            "on_complete": {"program": null, "editable": false},
+            "watch_problem": null,
+            "on_complete_problem": null,
+        },
+    })
+}
+
+/// `GET /api/v1/settings` on that server, counted: the count is how a test answers "did this client
+/// keep polling a key the server has never heard of?".
+async fn old_settings_get(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Response {
+    fake.settings_calls.fetch_add(1, Ordering::SeqCst);
+    match fake.check(&headers) {
+        Ok(()) => Json(old_server_view(&fake)).into_response(),
+        Err(problem) => problem.into_response(),
+    }
+}
+
+/// `PUT /api/v1/settings/speed` on that server: it stores the pair and answers the whole view, as the
+/// release that has these routes does. The alt-speed routes beside it are not routed at all, so axum
+/// answers them 404 exactly as that release does.
+async fn old_settings_speed(
+    State(fake): State<Arc<Fake>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(problem) = fake.check(&headers) {
+        return problem.into_response();
+    }
+    let download_kib = body["download_kib"].as_u64().unwrap_or_default();
+    let upload_kib = body["upload_kib"].as_u64().unwrap_or_default();
+    *fake.speed.lock().expect("the test state") = (download_kib, upload_kib);
+    Json(old_server_view(&fake)).into_response()
+}
+
+/// The routes of that older server: the shared fake's table, session, queue and stream, plus its two
+/// settings routes. Nothing under `/api/v1/settings/alt-speed` is routed.
+fn old_server_routes(fake: &Arc<Fake>) -> Router {
+    api_routes(get(events))
+        .route("/api/v1/settings", get(old_settings_get))
+        .route("/api/v1/settings/speed", put(old_settings_speed))
+        .with_state(Arc::clone(fake))
+}
+
+/// `PUT /api/v1/settings/speed` on a server whose save stands with an error: it stores the pair (the file,
+/// memory and engine all moved) and answers `500 interface_not_applied`, as the real server does when a
+/// save is written but the engine could not apply all of it.
+async fn standing_settings_speed(
+    State(fake): State<Arc<Fake>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(problem) = fake.check(&headers) {
+        return problem.into_response();
+    }
+    let download_kib = body["download_kib"].as_u64().unwrap_or_default();
+    let upload_kib = body["upload_kib"].as_u64().unwrap_or_default();
+    *fake.speed.lock().expect("the test state") = (download_kib, upload_kib);
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({
+            "error": {
+                "code": "interface_not_applied",
+                "message": "Saved, but the engine could not apply it yet.",
+            },
+        })),
+    )
+        .into_response()
+}
+
+/// A save that stands with an error leaves the client on the view the server now has: the error is the
+/// save's one notice, and a quiet settings read follows it, so the screen does not keep the view from
+/// before a save the server kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_that_stands_with_an_error_reloads_the_view_quietly() {
+    let fake = Fake::plain();
+    let router = api_routes(get(events))
+        .route("/api/v1/settings", get(old_settings_get))
+        .route("/api/v1/settings/speed", put(standing_settings_speed))
+        .with_state(Arc::clone(&fake));
+    let addr = serve(router).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Speed(LiveLimits {
+            download_kib: 256,
+            upload_kib: 128,
+            active_downloads: None,
+            active_seeds: None,
+            active_total: None,
+        }),
+    ))));
+    let problem = text(notice_that(&mut client, |notice| matches!(notice, Notice::Error(_))).await);
+    assert!(
+        problem.contains("could not apply"),
+        "the save's answer is the server's line: {problem}"
+    );
+    let view = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) if view.speed.download_kib == 256 => Some(view.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(view.speed.upload_kib, 128, "{view:?}");
+    let extra = notices_so_far(&mut client).await;
+    assert!(
+        extra.is_empty(),
+        "the reload says nothing of its own: {extra:?}"
+    );
+
+    shutdown(&mut client).await;
+}
+
+/// A server whose settings view carries no `alt_speed` key is a server without the alternative pair,
+/// not a server whose switch is off: the snapshot says `None`, and the quiet 60 s watch that exists to
+/// follow a switch on a server that has one never asks that server again after the one read that
+/// learned this. The only settings read on such a connection is the load on connecting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_the_alt_speed_key_leaves_the_switch_unknown() {
+    let fake = Fake::plain();
+    let addr = serve(old_server_routes(&fake)).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+    let snap = client.snapshot();
+    assert!(
+        snap.alt_speed.is_none(),
+        "a view with no alternative pair leaves the switch unknown, not off: {snap:?}"
+    );
+
+    // Four table rounds or more: at the 1 s refresh a 60 s watch would have had its window open again
+    // inside them. The no-key view is what stops that watch before it starts, so the one read that
+    // learned it - the load on connecting - is the only one this server ever sees.
+    within(async {
+        while fake.torrents_calls.load(Ordering::SeqCst) < 4 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await;
+    let asked = fake.settings_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        asked, 1,
+        "the settings read ran again on a server that has no switch there to keep current: {asked}"
+    );
+
+    shutdown(&mut client).await;
+}
+
+/// The save the screen makes when somebody edits the alternative pair, on that same older server: the
+/// `404` is about that route and nothing else. The line is the usual "too old" one, the settings state
+/// stays exactly as it was - Speed, Downloads and Proxy all live on that server - and a save of the
+/// half it does have works afterwards as it always did.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_the_alternative_pair_on_an_old_server_changes_nothing_else() {
+    let fake = Fake::plain();
+    let addr = serve(old_server_routes(&fake)).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::AltSpeed(AltSpeedConfig {
+            download_kib: 120,
+            upload_kib: 12,
+            active: false,
+            schedule: Schedule {
+                enabled: true,
+                from: ClockTime {
+                    hour: 22,
+                    minute: 0
+                },
+                to: ClockTime { hour: 6, minute: 0 },
+                days: vec![Day::Fri],
+            },
+        }),
+    ))));
+    let problem = text(
+        notice_that(
+            &mut client,
+            |notice| matches!(notice, Notice::Error(line) if line.contains("too old")),
+        )
+        .await,
+    );
+    assert!(
+        problem.contains("too old"),
+        "the refused save says why in the usual words: {problem}"
+    );
+    let snap = client.snapshot();
+    assert!(
+        matches!(snap.settings, SettingsState::Loaded(_)),
+        "the 404 named the alternative pair's route, not the settings this server has: {snap:?}"
+    );
+    assert!(
+        snap.alt_speed.is_none(),
+        "and it changed no answer about the switch either: {snap:?}"
+    );
+    let asked = fake.settings_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        asked, 1,
+        "the refused save is the alternative pair's own route, not the settings read: {asked}"
+    );
+
+    // And the half that server does have saves afterwards, exactly as on its own release: the same
+    // command the screen sends, the same "Saved." answer, and the new numbers on the view.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Speed(LiveLimits {
+            download_kib: 256,
+            upload_kib: 128,
+            active_downloads: None,
+            active_seeds: None,
+            active_total: None,
+        }),
+    ))));
+    text(
+        notice_that(
+            &mut client,
+            |notice| matches!(notice, Notice::Info(line) if line == "Saved."),
+        )
+        .await,
+    );
+    let view = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) if view.speed.download_kib == 256 => Some(view.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(view.speed.upload_kib, 128, "{view:?}");
+    assert!(
+        view.alt_speed.download_kib == 0 && !view.alt_speed.active,
+        "the view's own alternative half stays the defaults this server never heard of: {view:?}"
+    );
+
+    shutdown(&mut client).await;
+}
+
+/// The save the screen makes when somebody edits the seeding limits, on that same older server: the
+/// `404` is about that route and nothing else. The line is the usual "too old" one, the settings state
+/// stays exactly as it was - Speed, Downloads and Proxy all live on that server - and a save of the
+/// half it does have works afterwards as it always did.
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_the_seeding_section_on_an_old_server_changes_nothing_else() {
+    let fake = Fake::plain();
+    let addr = serve(old_server_routes(&fake)).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Seeding(SeedingConfig {
+            ratio: Some(2.5),
+            minutes: Some(90),
+            action: SeedAction::Remove,
+        }),
+    ))));
+    let problem = text(
+        notice_that(
+            &mut client,
+            |notice| matches!(notice, Notice::Error(line) if line.contains("too old")),
+        )
+        .await,
+    );
+    assert!(
+        problem.contains("too old"),
+        "the refused save says why in the usual words: {problem}"
+    );
+    let snap = client.snapshot();
+    assert!(
+        matches!(snap.settings, SettingsState::Loaded(_)),
+        "the 404 named the seeding route, not the settings this server has: {snap:?}"
+    );
+    let asked = fake.settings_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        asked, 1,
+        "the refused save is the seeding route's own route, not the settings read: {asked}"
+    );
+
+    // And the half that server does have saves afterwards, exactly as on its own release: the same
+    // command the screen sends, the same "Saved." answer, and the new numbers on the view.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Speed(LiveLimits {
+            download_kib: 256,
+            upload_kib: 128,
+            active_downloads: None,
+            active_seeds: None,
+            active_total: None,
+        }),
+    ))));
+    let problem = text(
+        notice_that(
+            &mut client,
+            |notice| matches!(notice, Notice::Info(line) if line.contains("Saved")),
+        )
+        .await,
+    );
+    assert!(
+        problem.contains("Saved"),
+        "a speed save on that server answers the usual way: {problem}"
+    );
+
+    shutdown(&mut client).await;
 }
 
 /// How many frames `burst_events` writes at once: thousands, so that a client which woke once per event
@@ -4500,4 +4855,667 @@ async fn hostile_server_stream_answer() {
     // its screen.
     wait_for_state(&mut client, true).await;
     shutdown(&mut client).await;
+}
+
+// ------------------------------------------------------------------------------------------- settings
+
+/// `Load` then `Save(Speed)` against a real server: the answer becomes `Loaded` with the new numbers, and
+/// the server's own `config.yaml` has them.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_settings_round_trip() {
+    let lib = Library::new("remote_settings", vec![alice()], vec![]);
+    let (server, addr) = lib.serve().await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::Password, Some("alice"), None),
+        Secret::Password("hunter2".to_string().into()),
+        None,
+    );
+    wait_for_state(&mut client, true).await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    let first = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) => Some(view.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(first.downloads.default_dir, lib.config.download_dir);
+
+    let mut limits = first.speed;
+    limits.download_kib = 321;
+    limits.upload_kib = 123;
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Speed(limits)
+    ))));
+    let saved = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) if view.speed.download_kib == 321 => Some(view.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(saved.speed.upload_kib, 123);
+    let lines = notices_until(&mut client, |lines| {
+        lines.iter().any(|line| line == "Saved.")
+    })
+    .await;
+    assert!(lines.iter().any(|line| line == "Saved."), "{lines:?}");
+
+    match Config::load(&lib.paths).expect("read the server's config back") {
+        fbtt_core::ConfigLoad::Loaded(config) => {
+            assert_eq!(config.limits.download_kib, 321);
+            assert_eq!(config.limits.upload_kib, 123);
+        }
+        other => panic!("the server wrote its limits, got {other:?}"),
+    }
+
+    shutdown(&mut client).await;
+    within(server.shutdown()).await.expect("the last save ran");
+}
+
+/// A NaN ratio is refused before the request is built: JSON turns it into `null`, which the
+/// server would read as no limit and answer "Saved.", so the client refuses it first. The file
+/// and the view stay exactly as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nan_ratio_is_refused_before_it_is_sent() {
+    let lib = Library::new("remote_nan_seeding", vec![alice()], vec![]);
+    let (server, addr) = lib.serve().await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::Password, Some("alice"), None),
+        Secret::Password("hunter2".to_string().into()),
+        None,
+    );
+    wait_for_state(&mut client, true).await;
+    let before = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) => Some(view.clone()),
+        _ => None,
+    })
+    .await;
+    let file_before = std::fs::read_to_string(lib.paths.config_file()).ok();
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Seeding(SeedingConfig {
+            ratio: Some(f64::NAN),
+            minutes: Some(90),
+            action: SeedAction::Pause,
+        }),
+    ))));
+    let line = text(
+        notice_that(
+            &mut client,
+            |notice| matches!(notice, Notice::Error(line) if line == "The ratio must be a number from 0 to 9999."),
+        )
+        .await,
+    );
+    assert_eq!(line, "The ratio must be a number from 0 to 9999.");
+
+    let file_after = std::fs::read_to_string(lib.paths.config_file()).ok();
+    assert_eq!(file_after, file_before, "the refused save wrote nothing");
+    let snap = client.snapshot();
+    assert!(
+        matches!(&snap.settings, SettingsState::Loaded(view) if view == &before),
+        "the view is unchanged: {snap:?}"
+    );
+
+    shutdown(&mut client).await;
+    within(server.shutdown()).await.expect("the last save ran");
+}
+
+/// A connection change the app may not write is refused before the request is built, in the same
+/// words the server would use. The server here is the older one with no connection route, which
+/// answers any connection save with a `404`: so the line that comes back says which side refused
+/// it, the client's own check or the server's "too old" answer to a request that went out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_connection_change_is_refused_before_it_is_sent() {
+    let fake = Fake::plain();
+    let addr = serve(old_server_routes(&fake)).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    let before = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) => Some(view.clone()),
+        _ => None,
+    })
+    .await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Connection(ConnectionChange {
+            listen_port: 0,
+            random_port: false,
+            upnp: false,
+            natpmp: false,
+            max_connections: 100,
+            max_connections_per_torrent: 10,
+            encryption: Encryption::Preferred,
+        }),
+    ))));
+    let line = text(notice_that(&mut client, |notice| matches!(notice, Notice::Error(_))).await);
+    assert_eq!(
+        line, "The port must be a number from 1 to 65535.",
+        "the client's own check answered, and no request went out"
+    );
+
+    let snap = client.snapshot();
+    assert!(
+        matches!(&snap.settings, SettingsState::Loaded(view) if view == &before),
+        "the view is unchanged: {snap:?}"
+    );
+
+    shutdown(&mut client).await;
+}
+
+/// `Save(Proxy)` against a real server: the change goes out as `PUT /api/v1/settings/proxy`, the server
+/// writes it and switches its engine, and the view that comes back shows the proxy with the password
+/// reported as saved and never carried. `none` then takes it away again.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_proxy_save_round_trip() {
+    let lib = Library::new("remote_proxy", vec![alice()], vec![]);
+    let (server, addr) = lib.serve().await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::Password, Some("alice"), None),
+        Secret::Password("hunter2".to_string().into()),
+        None,
+    );
+    wait_for_state(&mut client, true).await;
+
+    // Nothing listens on this port: the server's engine cannot reach the proxy, and nothing leaves the
+    // machine.
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        listener.local_addr().expect("its address").port()
+    };
+    let password = "remote-proxy-password";
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Proxy(fbtt_core::ProxyChange {
+            kind: fbtt_core::ProxyType::Socks5,
+            host: "127.0.0.1".to_string(),
+            port,
+            username: Some("bob".to_string()),
+            password: fbtt_core::PasswordChange::Set(password.to_string()),
+        })
+    ))));
+    let saved = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) if view.proxy.kind == fbtt_core::ProxyType::Socks5 => {
+            Some(view.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(saved.proxy.port, port);
+    assert_eq!(saved.proxy.username.as_deref(), Some("bob"));
+    assert!(
+        saved.proxy.password_saved,
+        "the server says a password is saved"
+    );
+    assert_eq!(
+        saved.proxy.password_storage,
+        fbtt_core::PasswordStorage::ConfigFile
+    );
+    assert!(
+        !format!("{:?}", client.snapshot()).contains(password),
+        "the snapshot carries no password"
+    );
+    let lines = notices_until(&mut client, |lines| {
+        lines.iter().any(|line| line == "Saved.")
+    })
+    .await;
+    assert!(lines.iter().any(|line| line == "Saved."), "{lines:?}");
+    let stored = Config::load_for_edit(&lib.paths.config_file())
+        .expect("read the server's config back")
+        .expect("a file was written")
+        .proxy
+        .expect("the server wrote the proxy");
+    assert_eq!(stored.port, port);
+    assert_eq!(stored.password.as_deref(), Some(password));
+
+    // And `none` takes it away, the stored password with it.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Proxy(fbtt_core::ProxyChange {
+            kind: fbtt_core::ProxyType::None,
+            host: String::new(),
+            port: 0,
+            username: None,
+            password: fbtt_core::PasswordChange::Keep,
+        })
+    ))));
+    let cleared = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) if view.proxy.kind == fbtt_core::ProxyType::None => {
+            Some(view.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert!(!cleared.proxy.password_saved);
+    let config = Config::load_for_edit(&lib.paths.config_file())
+        .expect("read the server's config back")
+        .expect("a file was written");
+    assert_eq!(config.proxy, None, "the proxy key is gone");
+
+    shutdown(&mut client).await;
+    within(server.shutdown()).await.expect("the last save ran");
+}
+
+/// The settings a stub server answers: a view whose program is shown and not editable, as a real server
+/// answers every request that does not carry the launch secret.
+fn stub_view(program: &Path) -> Value {
+    json!({
+        "speed": {
+            "download_kib": 0,
+            "upload_kib": 0,
+            "active_downloads": 3,
+            "active_seeds": null,
+            "active_total": null
+        },
+        "downloads": {
+            "default_dir": std::env::temp_dir(),
+            "unfinished_dir": null,
+            "start_paused": false,
+            "watch_dir": null,
+            "on_complete": { "program": program, "editable": false },
+            "watch_problem": null,
+            "on_complete_problem": null
+        }
+    })
+}
+
+/// A server's program is its config file's to hold: the view says it is not editable, and a downloads save
+/// from the remote backend never sends the `on_complete` key, whatever the screen handed in.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_program_is_not_editable() {
+    let program = std::env::current_exe().expect("this test's own binary");
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let view = stub_view(&program);
+    let get_view = view.clone();
+    let put_view = view.clone();
+    let seen = Arc::clone(&bodies);
+    let fake = Fake::plain();
+    let addr = serve(
+        api_routes(get(events))
+            .route(
+                "/api/v1/settings",
+                get(move || {
+                    let body = get_view.clone();
+                    async move { Json(body) }
+                }),
+            )
+            .route(
+                "/api/v1/settings/downloads",
+                put(move |Json(body): Json<Value>| {
+                    let seen = Arc::clone(&seen);
+                    let answer = put_view.clone();
+                    async move {
+                        seen.lock().expect("the test state").push(body);
+                        Json(answer)
+                    }
+                }),
+            )
+            .with_state(fake),
+    )
+    .await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for_state(&mut client, true).await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    let loaded = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) => Some(view.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(!loaded.downloads.on_complete.editable);
+    assert_eq!(loaded.downloads.on_complete.program, Some(program.clone()));
+
+    // The screen hands in a program anyway.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Downloads(fbtt_core::DownloadsChange {
+            default_dir: std::env::temp_dir(),
+            unfinished_dir: None,
+            start_paused: true,
+            watch_dir: None,
+            on_complete: Some(fbtt_core::OnCompleteSet {
+                program: Some(program),
+            }),
+        })
+    ))));
+    let lines = notices_until(&mut client, |lines| {
+        lines.iter().any(|line| line == "Saved.")
+    })
+    .await;
+    assert!(lines.iter().any(|line| line == "Saved."), "{lines:?}");
+
+    let bodies = bodies.lock().expect("the test state").clone();
+    assert_eq!(bodies.len(), 1, "one save, one request: {bodies:?}");
+    assert_eq!(bodies[0]["start_paused"], json!(true), "the section went");
+    assert!(
+        bodies[0].get("on_complete").is_none(),
+        "a remote client never names the program: {:?}",
+        bodies[0]
+    );
+
+    shutdown(&mut client).await;
+}
+
+/// A server older than the settings routes answers `404`: the settings are `Unsupported`, nothing spins,
+/// and the limits still save through the engine routes as they always did.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_server_settings_are_unsupported_and_limits_still_save() {
+    let limits_bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let seen = Arc::clone(&limits_bodies);
+    let fake = Fake::plain();
+    let addr = serve(
+        api_routes(get(events))
+            .route(
+                "/api/v1/session/limits",
+                put(move |Json(body): Json<Value>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().expect("the test state").push(body);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/session/queue",
+                put(|Json(_): Json<Value>| async { StatusCode::NO_CONTENT }),
+            )
+            .with_state(fake),
+    )
+    .await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for_state(&mut client, true).await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    wait_for(&mut client, |snapshot| {
+        (snapshot.settings == SettingsState::Unsupported).then_some(())
+    })
+    .await;
+    // Still connected: a missing route is not a lost link.
+    wait_for_state(&mut client, true).await;
+
+    // A save says the server is too old.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Speed(fbtt_core::LiveLimits {
+            download_kib: 50,
+            upload_kib: 0,
+            active_downloads: None,
+            active_seeds: None,
+            active_total: None,
+        })
+    ))));
+    let lines = notices_until(&mut client, |lines| {
+        lines.iter().any(|line| line.contains("too old"))
+    })
+    .await;
+    assert!(
+        lines.iter().any(|line| line
+            == "This server is too old to change its settings here. Update it to change them."),
+        "{lines:?}"
+    );
+
+    // And the old path works.
+    assert!(client.send(Command::SetLimits(fbtt_core::LiveLimits {
+        download_kib: 50,
+        upload_kib: 0,
+        active_downloads: None,
+        active_seeds: None,
+        active_total: None,
+    })));
+    within(async {
+        loop {
+            if !limits_bodies.lock().expect("the test state").is_empty() {
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await;
+    let bodies = limits_bodies.lock().expect("the test state").clone();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+
+    shutdown(&mut client).await;
+}
+
+/// A Default folder changed from a remote screen is where the next add with no folder goes: the server's
+/// roots stay where they were, so the backend follows the answer of the save, not the first root.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_add_without_dir_follows_a_changed_default_folder() {
+    let lib = Library::new("remote_default_follow", vec![alice()], vec![]);
+    let (server, addr) = lib.serve().await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::Password, Some("alice"), None),
+        Secret::Password("hunter2".to_string().into()),
+        None,
+    );
+    let connected = wait_for_state(&mut client, true).await;
+    assert_eq!(connected.default_dir, lib.config.download_dir);
+
+    // A folder inside the one root the server serves.
+    let new = lib.config.download_dir.join("elsewhere");
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Downloads(fbtt_core::DownloadsChange {
+            default_dir: new.clone(),
+            unfinished_dir: None,
+            start_paused: false,
+            watch_dir: None,
+            on_complete: None,
+        })
+    ))));
+    let shown = wait_for(&mut client, |snapshot| {
+        (snapshot.default_dir == new).then(|| snapshot.default_dir.clone())
+    })
+    .await;
+    assert_eq!(shown, new, "the snapshot shows the new default");
+
+    let uri = "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a&dn=follows";
+    let id = TorrentId::from_wire_hash(
+        fbt::Magnet::parse(uri)
+            .expect("a magnet")
+            .info_hashes
+            .wire_hash(),
+    );
+    assert!(client.send(Command::Add {
+        source: AddSource::Magnet(uri.to_string()),
+        dir: None,
+    }));
+    let row = wait_for(&mut client, |snapshot| {
+        snapshot.torrents.iter().find(|row| row.id == id).cloned()
+    })
+    .await;
+    assert!(
+        row.save_path.starts_with(&new) || row.save_path.ends_with("elsewhere"),
+        "the add landed in the new default folder: {:?}",
+        row.save_path
+    );
+
+    shutdown(&mut client).await;
+    within(server.shutdown()).await.expect("the last save ran");
+}
+
+/// The blocklist through the remote backend: a privacy save names a file inside the server's folders,
+/// and Update now answers with the view the load left, the count of ranges in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_remote_backend_saves_a_blocklist_and_updates_it() {
+    let lib = Library::new("remote_blocklist", vec![alice()], vec![]);
+    let list = lib.config.download_dir.join("block.p2p");
+    std::fs::create_dir_all(&lib.config.download_dir).expect("make the download folder");
+    std::fs::write(&list, "one:10.7.0.1-10.7.0.9\n10.8.0.0/16\n").expect("write the list");
+    let (server, addr) = lib.serve().await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::Password, Some("alice"), None),
+        Secret::Password("hunter2".to_string().into()),
+        None,
+    );
+    wait_for_state(&mut client, true).await;
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Privacy(PrivacyConfig {
+            blocklist: Some(list.to_string_lossy().into_owned()),
+            ..PrivacyConfig::default()
+        }),
+    ))));
+    let saved = text(notice_that(&mut client, |notice| matches!(notice, Notice::Info(_))).await);
+    assert_eq!(saved, "Saved.");
+    assert!(client.send(Command::UpdateBlocklist));
+    let state = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) if view.privacy.blocklist_state.ranges == 2 => {
+            Some(view.privacy.blocklist_state.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert!(state.problem.is_none(), "{state:?}");
+
+    shutdown(&mut client).await;
+    within(server.shutdown()).await.expect("the last save ran");
+}
+
+/// Update now on a server from before the blocklist: the `404` names only that route, so the line is
+/// the usual "too old" one and the settings state stays as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn update_now_on_an_old_server_changes_nothing_else() {
+    let fake = Fake::plain();
+    let addr = serve(old_server_routes(&fake)).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+    assert!(client.send(Command::UpdateBlocklist));
+    let line = text(notice_that(&mut client, |notice| matches!(notice, Notice::Error(_))).await);
+    assert!(line.contains("too old"), "{line}");
+    assert!(matches!(
+        client.snapshot().settings,
+        SettingsState::Loaded(_)
+    ));
+    shutdown(&mut client).await;
+}
+
+/// A blocklist source of the wrong shape is refused before the request is built, in the server's own
+/// words; the old server here would have answered any privacy save with a `404`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_blocklist_source_is_refused_before_it_is_sent() {
+    let fake = Fake::plain();
+    let addr = serve(old_server_routes(&fake)).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Privacy(PrivacyConfig {
+            blocklist: Some("http://user:secret@lists.example/block.p2p".to_string()),
+            ..PrivacyConfig::default()
+        }),
+    ))));
+    let line = text(notice_that(&mut client, |notice| matches!(notice, Notice::Error(_))).await);
+    assert_eq!(line, "Write a file path or an http or https address.");
+    shutdown(&mut client).await;
+}
+
+/// An Advanced section with a cache over the bound is refused before the request is built, in the
+/// words the server would use. The server here is the older one with no advanced route, so a request
+/// that went out would come back as "too old" instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_cache_is_refused_before_it_is_sent() {
+    let fake = Fake::plain();
+    let addr = serve(old_server_routes(&fake)).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Advanced(AdvancedChange {
+            cache_size_mib: 16385,
+            recheck_on_completion: false,
+            preallocate: false,
+        }),
+    ))));
+    let line = text(notice_that(&mut client, |notice| matches!(notice, Notice::Error(_))).await);
+    assert_eq!(
+        line, "The disk cache must be from 0 to 16384 MiB.",
+        "the client's own check answered, and no request went out"
+    );
+
+    // A good one goes out, and the old server's 404 names that route only.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Advanced(AdvancedChange {
+            cache_size_mib: 8,
+            recheck_on_completion: false,
+            preallocate: false,
+        }),
+    ))));
+    let line = text(notice_that(&mut client, |notice| matches!(notice, Notice::Error(_))).await);
+    assert!(line.contains("too old"), "{line}");
+    let snap = client.snapshot();
+    assert!(
+        matches!(snap.settings, SettingsState::Loaded(_)),
+        "the 404 named the advanced route, not the settings this server has: {snap:?}"
+    );
+
+    shutdown(&mut client).await;
+}
+
+/// `Save(Advanced)` against a real server: the section goes out as `PUT /api/v1/settings/advanced`,
+/// the server writes it and puts its engine under it, and the view that comes back shows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_advanced_save_round_trip() {
+    let lib = Library::new("remote_advanced", vec![alice()], vec![]);
+    let (server, addr) = lib.serve().await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::Password, Some("alice"), None),
+        Secret::Password("hunter2".to_string().into()),
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+
+    let change = AdvancedChange {
+        cache_size_mib: 8,
+        recheck_on_completion: true,
+        preallocate: true,
+    };
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Advanced(change)
+    ))));
+    let line = text(notice_that(&mut client, |notice| matches!(notice, Notice::Info(_))).await);
+    assert_eq!(line, "Saved.");
+    let view = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) if view.advanced == change => Some(view.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(view.advanced, change);
+    assert_eq!(
+        server.disk_settings(),
+        fbt::DiskSettings::new(8 * 1024 * 1024, fbt::AllocationMode::Full, true)
+    );
+
+    shutdown(&mut client).await;
+    within(server.shutdown()).await.expect("the last save ran");
 }

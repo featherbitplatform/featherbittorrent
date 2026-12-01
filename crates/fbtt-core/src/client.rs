@@ -12,10 +12,15 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
-use crate::config::Limits;
+use crate::config::{AltSpeedConfig, Limits, PlayerConfig, PrivacyConfig, SeedingConfig};
+use crate::proxy::ProxyHealth;
+use crate::settings::{
+    AdvancedChange, ConnectionChange, DownloadsChange, ProxyChange, SettingsView,
+};
 
 /// Commands the backend queues before [`Client::send`] starts refusing them. It
 /// handles one at a time and each is short, so 64 is more than a person can type.
@@ -119,8 +124,9 @@ pub struct Totals {
 /// The limits the running session is under, in the units a person states them in.
 ///
 /// A rate of 0 KiB/s is unlimited and a queue count of `None` is unlimited, as in
-/// [`Limits`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// [`Limits`]. This is also the `speed` half of what a settings screen shows, so it crosses
+/// the wire to a browser in the same shape it is read in ([`crate::SettingsView`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveLimits {
     /// Download rate in KiB/s (0: unlimited).
     pub download_kib: u64,
@@ -355,6 +361,81 @@ pub struct Snapshot {
     /// The devices a server lets sign in, from the last [`Command::Devices`]; `None` until one is asked
     /// for, which is also what a library with no server to manage them keeps showing.
     pub devices: Option<Vec<DeviceRow>>,
+    /// What the Settings screen shows, from the last [`SettingsCommand::Load`] or save; see
+    /// [`SettingsState`].
+    pub settings: SettingsState,
+    /// Whether the alternative pair is in force right now.
+    ///
+    /// `None` means the backend cannot answer: a remote backend's settings are not loaded yet, or
+    /// its server is from before this switch existed. A screen shows the switch only when it knows;
+    /// the settings view (`SettingsView.alt_speed.active`) is where a server that has the switch
+    /// says which way it is.
+    pub alt_speed: Option<bool>,
+    /// How the proxy is doing, in the product's own words: `Off` without a proxy. A remote backend reads
+    /// it from the server every few seconds, a local one from its own engine, and a screen only draws it.
+    pub proxy: ProxyHealth,
+    /// The media player this TUI starts a file in: its own machine's `player:` setting, as the run
+    /// started with it or as [`Command::SavePlayer`] last saved it, whichever backend is driving.
+    pub player: PlayerConfig,
+}
+
+/// What the screen asks of a backend's settings.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingsCommand {
+    /// Read the settings: the answer is [`Snapshot::settings`].
+    Load,
+    /// Change one section and save it. The answer is the new [`Snapshot::settings`] and a
+    /// [`Notice::Info`] saying `Saved.`, or a [`Notice::Error`] with the reason and nothing changed.
+    Save(SettingsChange),
+}
+
+/// One section of the settings, whole, as a form submits it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingsChange {
+    /// The running rates and queue counts.
+    Speed(LiveLimits),
+    /// The alternative pair and its window. The stored `active` survives the save: the section a
+    /// surface submits carries the switch's value as it read it, and writing that back would let a
+    /// save of the two rates move a switch nobody touched (see
+    /// [`AltSpeedConfig::apply`](crate::AltSpeedConfig::apply) - the route and the backend both
+    /// apply it this way).
+    AltSpeed(AltSpeedConfig),
+    /// The folders, the switch and (on a library run in this process only) the program to run.
+    Downloads(DownloadsChange),
+    /// The proxy every connection goes through, applied to the running engine at once. Its `Debug`
+    /// never prints a password ([`PasswordChange`](crate::PasswordChange)).
+    Proxy(ProxyChange),
+    /// The seeding limits and the action taken when one is reached: the whole section, the way the
+    /// route takes it.
+    Seeding(SeedingConfig),
+    /// The connection settings: the port, the two forwarding switches, the two peer limits and the
+    /// encryption policy, applied to the running engine at once.
+    Connection(ConnectionChange),
+    /// The privacy settings: the DHT, PEX and local peer discovery switches, the network interface
+    /// traffic is bound to and the blocklist's source, applied to the running engine at once.
+    Privacy(PrivacyConfig),
+    /// The Advanced section: the disk cache size, the recheck on completion and pre-allocation,
+    /// applied to the running engine at once.
+    Advanced(AdvancedChange),
+}
+
+/// What a snapshot knows about the settings.
+///
+/// `Loaded` holds the view itself rather than a box, which is the shape the screens are written against:
+/// one of these lives in each snapshot, so the size of the unused variants costs nothing worth a box.
+/// The paths in a view are raw, because they are values that go back to the server: a surface must pass
+/// them through `fbt::display_safe` when it draws them.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum SettingsState {
+    /// Nothing has asked yet.
+    #[default]
+    NotLoaded,
+    /// The settings as the backend last read them.
+    Loaded(SettingsView),
+    /// The server is too old to have settings routes: its limits still save through
+    /// [`Command::SetLimits`], and everything else is set in its config file.
+    Unsupported,
 }
 
 /// What a torrent is being added from.
@@ -398,6 +479,11 @@ pub enum Command {
     },
     /// Change the running rates and queue counts, and save them.
     SetLimits(LiveLimits),
+    /// Turn the alternative speed limits on or off: the switch moves, the engine takes the pair
+    /// the switch names, and the file records the answer so the next run starts the same way
+    /// (see [`Snapshot::alt_speed`]). The schedule hears nothing about it - the loop's memory is
+    /// its own last answer, never the switch (see [`crate::alt_speed::spawn`]).
+    SetAltSpeed(bool),
     /// Which pane to keep fresh, or nothing.
     Watch(Option<(TorrentId, DetailTab)>),
     /// What folders may be named as a destination: the places to start from when `None`, otherwise the
@@ -415,6 +501,18 @@ pub enum Command {
         /// The file to play, or the backend's choice when `None`.
         file: Option<usize>,
     },
+    /// Read or change the settings; see [`SettingsCommand`].
+    Settings(SettingsCommand),
+    /// Load the blocklist again from the source the privacy settings name (Update now). The result
+    /// reaches the screen as the settings view's `privacy.blocklist_state`.
+    UpdateBlocklist,
+    /// Save the media player this TUI starts a file in. The player belongs to the machine the TUI
+    /// runs on, so both backends write that machine's own `config.yaml` (only its `player:` key
+    /// changes) and a remote backend never sends it to its server. Checked with
+    /// [`player_problem`](crate::config::player_problem); the answer is a [`Notice::Info`] saying
+    /// `Saved.` or a [`Notice::Error`] with that problem's line, and the next play uses it
+    /// ([`Snapshot::player`]).
+    SavePlayer(PlayerConfig),
     /// Save everything and stop. Dropping every [`Client`] is the same as this.
     Shutdown,
 }

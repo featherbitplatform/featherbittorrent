@@ -3,89 +3,17 @@
 //! every wait so a backend that stops answering fails instead of hanging.
 
 use std::fs;
-use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
 
-use fbtt_core::scratch::ScratchDir;
 use fbtt_core::{
     AddSource, Client, ClientParts, Command, Config, ConfigLoad, Connection, Detail, DetailTab,
-    DeviceCommand, DirListing, FilePriority, FileRow, LibraryLock, LiveLimits, LocalBackend,
-    Notice, Paths, RowState, Snapshot, TorrentId, TorrentRow,
+    DeviceCommand, DirListing, DownloadsChange, FilePriority, FileRow, LiveLimits, Notice,
+    OnCompleteSet, RowState, SettingsChange, SettingsCommand, SettingsState, Snapshot, TorrentId,
 };
-use tokio::task::JoinHandle;
 
-/// How long a test waits for anything from the backend.
-const DEADLINE: Duration = Duration::from_secs(60);
-/// How long the engine's own status is polled at, when there is no snapshot to
-/// wait on (the seed has none of ours).
-const POLL: Duration = Duration::from_millis(50);
-/// A 1 MiB download, big enough that pieces and rates mean something.
-const MIB: usize = 1 << 20;
-
-/// Runs `what` under the deadline, so a backend that never answers is a failure
-/// with a message rather than a hung test job.
-async fn within<T>(what: impl Future<Output = T>) -> T {
-    tokio::time::timeout(DEADLINE, what)
-        .await
-        .unwrap_or_else(|_| panic!("nothing happened within {} seconds", DEADLINE.as_secs()))
-}
-
-/// Waits for the backend to publish a different snapshot; false once it has stopped.
-async fn changed(client: &mut Client) -> bool {
-    client.changed().changed().await.is_ok()
-}
-
-/// The settings every session in these tests runs on: loopback on a port the OS
-/// picks, and no DHT, LSD, UPnP or NAT-PMP.
-fn loopback(config: &Config) -> fbt::Settings {
-    let mut settings = config.session_settings();
-    settings.listen_addrs = vec!["127.0.0.1:0".parse().expect("a loopback listen address")];
-    settings.dht_enabled = false;
-    settings.enable_lsd = false;
-    settings.enable_upnp = false;
-    settings.enable_natpmp = false;
-    settings
-}
-
-/// Deterministic file content, so a download can be compared with what was
-/// seeded. A xorshift keeps it varied without a dependency.
-fn sample(len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
-    let mut state: u32 = 0x2545_f491;
-    while out.len() < len {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        out.extend_from_slice(&state.to_le_bytes());
-    }
-    out.truncate(len);
-    out
-}
-
-/// Writes `bytes` to `<dir>/<name>`, making the directory first, and returns the
-/// path written.
-fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
-    fs::create_dir_all(dir).expect("make a directory for a test file");
-    let path = dir.join(name);
-    fs::write(&path, bytes).expect("write a test file");
-    path
-}
-
-/// The `.torrent` for the file or directory at `path`, hashed off the task that
-/// waits for it.
-async fn torrent_for(path: &Path) -> Vec<u8> {
-    let path = path.to_path_buf();
-    within(tokio::task::spawn_blocking(move || {
-        fbt::CreateTorrent::new(path)
-            .build(&mut |_done, _total| ControlFlow::Continue(()))
-            .expect("hash the test torrent")
-    }))
-    .await
-    .expect("the hashing task ran")
-}
+mod support;
+use support::*;
 
 /// The piece length the in-order test hashes its torrent with: 64 KiB, four 16 KiB blocks, so each of
 /// its 1 MiB files is exactly 16 pieces. `CreateTorrent`'s own choice for a 3 MiB torrent is the 16 KiB
@@ -115,114 +43,11 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// The 20-byte hash a snapshot row's id stands for.
-fn wire_of(id: &TorrentId) -> fbt::InfoHashV1 {
-    id.0.parse().expect("a torrent id is 40 hex digits")
-}
-
-/// The id the backend gives a torrent with these info hashes.
-fn id_of(info_hashes: &fbt::InfoHashes) -> TorrentId {
-    TorrentId::from_wire_hash(info_hashes.wire_hash())
-}
-
-/// A library in its own temporary directory: `config/`, `data/` and the place
-/// downloads go, plus the config that points at them. The directory goes when
-/// the test that made it is done.
-struct Library {
-    dir: ScratchDir,
-    paths: Paths,
-    config: Config,
-}
-
-impl Library {
-    fn new(tag: &str) -> Library {
-        let dir = ScratchDir::new(tag);
-        Library {
-            paths: Paths {
-                config_dir: dir.path().join("config"),
-                data_dir: dir.path().join("data"),
-            },
-            config: Config {
-                download_dir: dir.path().join("downloads"),
-                ..Config::default()
-            },
-            dir,
-        }
-    }
-
-    /// Takes the library lock and starts a backend on it. The returned session is
-    /// the same engine the backend drives, so a test can point it at a peer.
-    async fn start(&self) -> (Client, JoinHandle<Result<(), String>>, fbt::Session) {
-        self.start_on(self.config.clone()).await
-    }
-
-    /// The same, on a config the caller changed first: which settings a run works on is what its saves
-    /// write back, and some tests want a library whose config chose to serve (see
-    /// `limits_save_keeps_allowed_roots_default`).
-    async fn start_on(
-        &self,
-        config: Config,
-    ) -> (Client, JoinHandle<Result<(), String>>, fbt::Session) {
-        let lock = LibraryLock::acquire(&self.paths.lock_file()).expect("lock the library");
-        within(LocalBackend::start_for_test(
-            loopback(&config),
-            config,
-            &self.paths,
-            lock,
-        ))
-        .await
-        .expect("start the backend")
-    }
-}
-
-/// Waits for a snapshot matching `ready`, and fails if the backend stops first.
-async fn wait_for(client: &mut Client, ready: impl Fn(&Snapshot) -> bool) -> Arc<Snapshot> {
-    within(async {
-        loop {
-            let snapshot = client.snapshot();
-            if ready(&snapshot) {
-                return snapshot;
-            }
-            if !changed(client).await {
-                panic!("the backend stopped before the snapshot said what we waited for");
-            }
-        }
-    })
-    .await
-}
-
-/// The row for `id`, if the snapshot lists it.
-fn row_of(snapshot: &Snapshot, id: &TorrentId) -> Option<TorrentRow> {
-    snapshot.torrents.iter().find(|row| row.id == *id).cloned()
-}
-
 /// The watched file list for `id`, when that is what the detail pane holds.
 fn files_of(snapshot: &Snapshot, id: &TorrentId) -> Option<Vec<FileRow>> {
     match snapshot.detail.as_ref() {
         Some((watched, Detail::Files(rows))) if watched == id => Some(rows.clone()),
         _ => None,
-    }
-}
-
-/// The next notice the backend sent. Notices arrive in the order they were
-/// raised, so a test can read them one by one.
-async fn notice(client: &mut Client) -> Notice {
-    within(client.notice())
-        .await
-        .expect("the backend still has its notices open")
-}
-
-fn error_text(notice: Notice) -> String {
-    match notice {
-        Notice::Error(text) => text,
-        other => panic!("expected an error notice, got {other:?}"),
-    }
-}
-
-fn info_text(notice: Notice) -> String {
-    match notice {
-        Notice::Info(text) => text,
-        other => panic!("expected an info notice, got {other:?}"),
     }
 }
 
@@ -253,68 +78,6 @@ fn listing_in(snapshot: &Snapshot) -> DirListing {
 /// The directories inside one folder, spelled out in the order a listing reports them.
 fn names(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| (*name).to_string()).collect()
-}
-
-/// Asks the backend to stop and waits for it: its task only resolves once the state file is
-/// written and the library lock is released. Its `Err` is the message the binary would print,
-/// so a test that expected the save to work fails on it rather than on a missing file later.
-async fn shutdown(client: Client, task: JoinHandle<Result<(), String>>) {
-    assert!(client.send(Command::Shutdown), "the queue takes Shutdown");
-    let outcome = within(task)
-        .await
-        .expect("the backend stopped cleanly, with its state written");
-    assert_eq!(outcome, Ok(()), "the last save reported no problem");
-}
-
-/// Waits for `session` to have a torrent that is seeding: the seed must have its
-/// data checked before it has anything to give a peer.
-async fn wait_until_seeding(session: &fbt::Session) {
-    within(async {
-        loop {
-            if session
-                .torrents_status()
-                .iter()
-                .any(|status| status.state == fbt::TorrentState::Seeding)
-            {
-                return;
-            }
-            tokio::time::sleep(POLL).await;
-        }
-    })
-    .await
-}
-
-/// A library with one complete torrent already on disk: it seeds itself without
-/// a peer, so the backend's check is the only thing to wait for. Returns the
-/// row id and the file's path.
-async fn seeding_library(
-    tag: &str,
-) -> (
-    Library,
-    Client,
-    JoinHandle<Result<(), String>>,
-    TorrentId,
-    PathBuf,
-) {
-    let lib = Library::new(tag);
-    let file = write_file(&lib.config.download_dir, "payload.bin", &sample(MIB));
-    let bytes = torrent_for(&file).await;
-    let metainfo = fbt::Metainfo::from_bytes(&bytes).expect("the torrent we just made");
-    let id = id_of(&metainfo.info_hashes);
-    let (mut client, task, _) = lib.start().await;
-    assert!(
-        client.send(Command::Add {
-            source: AddSource::File(bytes),
-            dir: None,
-        }),
-        "the queue takes the torrent"
-    );
-    assert_eq!(info_text(notice(&mut client).await), "Added payload.bin");
-    wait_for(&mut client, |snapshot| {
-        row_of(snapshot, &id).is_some_and(|row| row.state == RowState::Seeding)
-    })
-    .await;
-    (lib, client, task, id, file)
 }
 
 /// A torrent added from a `.torrent` downloads the bytes a second session is
@@ -635,6 +398,7 @@ async fn failed_restore_keeps_backup() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_backup_blocks_state_writes() {
+    use fbtt_core::{LibraryLock, LocalBackend};
     use std::os::unix::fs::PermissionsExt;
 
     let lib = Library::new("local_backup_blocked");
@@ -651,7 +415,7 @@ async fn failed_backup_blocks_state_writes() {
     fs::set_permissions(&lib.paths.data_dir, fs::Permissions::from_mode(0o500))
         .expect("make the data directory read-only");
 
-    let (mut client, task, engine) = within(LocalBackend::start_for_test(
+    let (mut client, task, engine, _automation) = within(LocalBackend::start_for_test(
         loopback(&lib.config),
         lib.config.clone(),
         &lib.paths,
@@ -1180,7 +944,25 @@ async fn played_file_downloads_its_pieces_in_order() {
     wait_until_seeding(&seed).await;
     let seed_addr = seed.local_addr();
 
-    let (mut client, task, engine) = lib.start().await;
+    // One piece's worth of block requests in flight to the one peer, and no more. The order the engine
+    // reports pieces *finished* in is the order their requests were answered and then hashed, and the
+    // engine hashes on a pool of threads: with the default of hundreds of requests in flight, all 16
+    // pieces are asked for at once and a loaded machine finishes them in any order (a run under load saw
+    // 17 first, another 27 before 25). With a single piece in flight the next piece is only asked for
+    // after the previous one's blocks have arrived, so what the test reads - the first piece to finish,
+    // and a bounded inversion - is a fact about the order the picker chose, not about thread scheduling.
+    let mut settings = loopback(&lib.config);
+    settings.max_outstanding_requests =
+        usize::try_from(PIECE64 / (16 * 1024)).expect("a small count");
+    let lock = fbtt_core::LibraryLock::acquire(&lib.paths.lock_file()).expect("lock the library");
+    let (mut client, task, engine, _automation) = within(fbtt_core::LocalBackend::start_for_test(
+        settings,
+        lib.config.clone(),
+        &lib.paths,
+        lock,
+    ))
+    .await
+    .expect("start the backend");
     assert!(
         client.send(Command::Add {
             source: AddSource::File(bytes),
@@ -1511,5 +1293,213 @@ async fn local_devices_is_a_notice() {
     );
     drop(snapshot);
 
+    shutdown(client, task).await;
+}
+
+/// The settings the snapshot carries, when they have been loaded.
+fn loaded(snapshot: &Snapshot) -> Option<fbtt_core::SettingsView> {
+    match &snapshot.settings {
+        SettingsState::Loaded(view) => Some(view.clone()),
+        _ => None,
+    }
+}
+
+/// A downloads change that keeps what the library has, going to `default_dir`.
+fn downloads_to(default_dir: PathBuf) -> DownloadsChange {
+    DownloadsChange {
+        default_dir,
+        unfinished_dir: None,
+        start_paused: false,
+        watch_dir: None,
+        on_complete: None,
+    }
+}
+
+/// `Load` fills the settings in, and a speed save changes the running view, says `Saved.` and writes the
+/// limits to the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_settings_load_and_save_speed_persist() {
+    let lib = Library::new("local_settings_speed");
+    let (mut client, task, _) = lib.start().await;
+    assert_eq!(client.snapshot().settings, SettingsState::NotLoaded);
+
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    let first = wait_for(&mut client, |snapshot| loaded(snapshot).is_some()).await;
+    let view = loaded(&first).expect("loaded");
+    assert_eq!(view.speed, LiveLimits::from(lib.config.limits));
+    assert_eq!(view.downloads.default_dir, lib.config.download_dir);
+    drop(first);
+
+    let mut limits = LiveLimits::from(lib.config.limits);
+    limits.download_kib = 123;
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Speed(limits)
+    ))));
+    assert_eq!(info_text(notice(&mut client).await), "Saved.");
+    let saved = wait_for(&mut client, |snapshot| {
+        loaded(snapshot).is_some_and(|view| view.speed.download_kib == 123)
+    })
+    .await;
+    assert_eq!(saved.limits.download_kib, 123);
+    drop(saved);
+
+    match Config::load(&lib.paths).expect("read the config back") {
+        ConfigLoad::Loaded(config) => assert_eq!(config.limits.download_kib, 123),
+        other => panic!("the new limits are in the config file, got {other:?}"),
+    }
+    shutdown(client, task).await;
+}
+
+/// A downloads save moves the default folder: the snapshot says so, and a torrent added with no folder
+/// lands there. The file holds it too.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_downloads_save_changes_default_dir_for_new_adds() {
+    let lib = Library::new("local_settings_default_dir");
+    let (mut client, task, _) = lib.start().await;
+    let elsewhere = lib.dir.path().join("elsewhere");
+
+    let mut change = downloads_to(elsewhere.clone());
+    change.start_paused = true;
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Downloads(change)
+    ))));
+    assert_eq!(info_text(notice(&mut client).await), "Saved.");
+    let snapshot = wait_for(&mut client, |snapshot| snapshot.default_dir == elsewhere).await;
+    assert_eq!(
+        loaded(&snapshot)
+            .expect("a save publishes the view")
+            .downloads
+            .default_dir,
+        elsewhere
+    );
+    drop(snapshot);
+
+    let uri = "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a&dn=lands-there";
+    let id = id_of(&fbt::Magnet::parse(uri).expect("a magnet").info_hashes);
+    assert!(client.send(Command::Add {
+        source: AddSource::Magnet(uri.to_string()),
+        dir: None,
+    }));
+    let added = wait_for(&mut client, |snapshot| row_of(snapshot, &id).is_some()).await;
+    assert_eq!(
+        row_of(&added, &id).expect("the row").save_path,
+        elsewhere,
+        "an add with no folder goes where the save said"
+    );
+    drop(added);
+
+    match Config::load(&lib.paths).expect("read the config back") {
+        ConfigLoad::Loaded(config) => {
+            assert_eq!(config.download_dir, elsewhere);
+            assert!(config.downloads.start_paused);
+        }
+        other => panic!("the downloads section is in the file, got {other:?}"),
+    }
+    shutdown(client, task).await;
+}
+
+/// The program is the TUI's own to set, because the engine runs in this process.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_program_is_editable() {
+    let lib = Library::new("local_settings_program");
+    let (mut client, task, _) = lib.start().await;
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    let snapshot = wait_for(&mut client, |snapshot| loaded(snapshot).is_some()).await;
+    let view = loaded(&snapshot).expect("loaded");
+    assert!(view.downloads.on_complete.editable);
+    assert_eq!(view.downloads.on_complete.program, None);
+    drop(snapshot);
+
+    // A program that exists and is never run: validation looks, and the engine is not asked to finish
+    // anything here.
+    let program = std::env::current_exe().expect("this test's own binary");
+    let mut change = downloads_to(lib.config.download_dir.clone());
+    change.on_complete = Some(OnCompleteSet {
+        program: Some(program.clone()),
+    });
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Downloads(change)
+    ))));
+    assert_eq!(info_text(notice(&mut client).await), "Saved.");
+    let snapshot = wait_for(&mut client, |snapshot| {
+        loaded(snapshot).is_some_and(|view| view.downloads.on_complete.program.is_some())
+    })
+    .await;
+    assert_eq!(
+        loaded(&snapshot)
+            .expect("loaded")
+            .downloads
+            .on_complete
+            .program,
+        Some(program)
+    );
+    drop(snapshot);
+    shutdown(client, task).await;
+}
+
+/// A change that fails validation says why and changes nothing: not the snapshot, not the file, and not
+/// where the next add goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_invalid_downloads_is_an_error_and_changes_nothing() {
+    let lib = Library::new("local_settings_invalid");
+    let (mut client, task, _) = lib.start().await;
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    wait_for(&mut client, |snapshot| loaded(snapshot).is_some()).await;
+
+    // The unfinished folder is the default folder, which is a refusal on every host.
+    let elsewhere = lib.dir.path().join("elsewhere");
+    let mut change = downloads_to(elsewhere.clone());
+    change.unfinished_dir = Some(elsewhere.clone());
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Downloads(change)
+    ))));
+    assert_eq!(
+        error_text(notice(&mut client).await),
+        "The unfinished folder must be different from the default folder."
+    );
+
+    // A command after it is answered after it, so by the time this snapshot is here the refused one has
+    // been handled.
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    let snapshot = wait_for(&mut client, |snapshot| loaded(snapshot).is_some()).await;
+    assert_eq!(snapshot.default_dir, lib.config.download_dir);
+    assert_eq!(
+        loaded(&snapshot).expect("loaded").downloads.default_dir,
+        lib.config.download_dir
+    );
+    assert_eq!(
+        loaded(&snapshot).expect("loaded").downloads.unfinished_dir,
+        None
+    );
+    drop(snapshot);
+    assert!(
+        !lib.paths.config_file().exists(),
+        "a refused save writes no file"
+    );
+    shutdown(client, task).await;
+}
+
+/// The order is validate, write, apply: a write that fails applies nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_failed_write_applies_nothing() {
+    let lib = Library::new("local_settings_unwritable");
+    // A folder where the file belongs: it cannot be replaced by a file.
+    fs::create_dir_all(lib.paths.config_file()).expect("a folder in the file's place");
+    let (mut client, task, _) = lib.start().await;
+    let elsewhere = lib.dir.path().join("elsewhere");
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Downloads(downloads_to(elsewhere))
+    ))));
+    let line = error_text(notice(&mut client).await);
+    assert!(!line.is_empty());
+
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    let snapshot = wait_for(&mut client, |snapshot| loaded(snapshot).is_some()).await;
+    assert_eq!(
+        snapshot.default_dir, lib.config.download_dir,
+        "nothing was applied for a save that was not written"
+    );
+    drop(snapshot);
     shutdown(client, task).await;
 }

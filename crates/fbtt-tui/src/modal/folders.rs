@@ -381,6 +381,10 @@ mod tests {
             default_dir: PathBuf::from("/downloads"),
             dirs,
             devices: None,
+            settings: fbtt_core::SettingsState::NotLoaded,
+            alt_speed: None,
+            proxy: fbtt_core::proxy::ProxyHealth::Off,
+            player: fbtt_core::PlayerConfig::default(),
         }
     }
 

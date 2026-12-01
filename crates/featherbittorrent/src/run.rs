@@ -16,7 +16,7 @@ use std::time::Instant;
 use crossterm::event::EventStream;
 
 use fbtt_core::ui_state::{LastUsed, RemoteTarget, UiState};
-use fbtt_core::{Config, ConfigLoad, LibraryLock, LogoSetting, Notice, Paths};
+use fbtt_core::{ClientMachine, Config, ConfigLoad, LibraryLock, LogoSetting, Notice, Paths};
 use fbtt_tui::{Modal, Model};
 
 use crate::backend::{Backend, LockOutcome, Start, initial_target, named_server};
@@ -78,10 +78,10 @@ pub async fn run() -> ExitCode {
         Err(error) => return fail(&error),
     };
 
-    // The media player this run opens a file in, taken out of that config before it is handed to the engine:
-    // a switch reads `config.yaml` again for its limits (see `crate::switch::local_config`), and a player is
-    // not a limit - one run does not change players halfway through. A file whose player setting was unusable
-    // came back with the default one in it, which is what this copies.
+    // The media player this run starts with, taken out of that config before it is handed to the engine: a
+    // connection started below carries it in its snapshots (a local engine reads it from its own config). A
+    // player save changes it from then on, in `config.yaml` and in the snapshots. A file whose player setting
+    // was unusable came back with the default one in it, which is what this copies.
     let player = config.player.clone();
 
     // Which backend the last run used is what decides everything after this: `ui.yaml`, beside
@@ -210,7 +210,15 @@ pub async fn run() -> ExitCode {
                 Login::remembered(target.clone(), from_keychain)
             };
             (
-                Backend::start_remote(target.clone(), secret, gateway_key),
+                Backend::start_remote(
+                    target.clone(),
+                    secret,
+                    gateway_key,
+                    ClientMachine {
+                        paths: paths.clone(),
+                        player: player.clone(),
+                    },
+                ),
                 Some(login),
                 ask,
                 notice,
@@ -220,10 +228,12 @@ pub async fn run() -> ExitCode {
 
     let mut model = Model::new();
     if let Some(notice) = first_notice {
-        model.push_notice(notice, Instant::now());
+        // A fresh model: no screen is open, so no command can be owed.
+        let _ = model.push_notice(notice, Instant::now());
     }
     if let Some(problem) = notice {
-        model.push_notice(Notice::Error(problem), Instant::now());
+        // A fresh model: no screen is open, so no command can be owed.
+        let _ = model.push_notice(Notice::Error(problem), Instant::now());
     }
     if let Some(target) = &ask {
         model.modal = Some(Modal::connect(Some(target)));
@@ -249,7 +259,7 @@ pub async fn run() -> ExitCode {
     // write), and the delete that follows a refusal of a kept password. It is made here, before the screen,
     // because it lives as long as the screen does - every backend this run switches to sends its work on this
     // same queue, and the loop reads the answers whenever they turn up.
-    let mut work = Work::new(&paths, &player, &store);
+    let mut work = Work::new(&paths, &store);
 
     // The event stream is made once for the whole screen and let go before the last save: its reader owns
     // stdin, and switching backends changes which library the screen talks to, not who owns the keyboard.
@@ -322,6 +332,10 @@ pub async fn run() -> ExitCode {
 }
 
 /// What the run starts on, once `ui.yaml`, this library and the keychain have been asked about.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "built once at start-up; variant sizes differ by platform"
+)]
 enum Opening {
     /// Drive this library's engine, on `config`, holding its lock.
     Engine { config: Config, lock: LibraryLock },

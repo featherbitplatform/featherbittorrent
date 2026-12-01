@@ -539,3 +539,188 @@ it('bearer_token_is_not_added_to_a_foreign_absolute_stream_url', async () => {
     `${BASE}/stream/relative?token=desk-token`,
   )
 })
+
+const SETTINGS_ANSWER = JSON.stringify({
+  speed: { download_kib: null, upload_kib: null, active_downloads: null, active_seeds: null, active_total: null },
+  downloads: {
+    default_dir: '/data',
+    unfinished_dir: null,
+    start_paused: false,
+    watch_dir: null,
+    on_complete: { program: null, editable: false },
+    watch_problem: null,
+    on_complete_problem: null,
+  },
+})
+
+it('the settings routes use the product paths and carry the csrf token on a change', async () => {
+  const speed = { download_kib: 64, upload_kib: null, active_downloads: 3, active_seeds: null, active_total: 8 }
+  const read = clientFor(200, SETTINGS_ANSWER)
+  expect((await read.client.settings()).downloads.default_dir).toBe('/data')
+  expect([read.seen[0].method, read.seen[0].url]).toEqual(['GET', '/api/v1/settings'])
+
+  const put = clientFor(200, SETTINGS_ANSWER)
+  await put.client.saveSpeed(speed)
+  expect([put.seen[0].method, put.seen[0].url]).toEqual(['PUT', '/api/v1/settings/speed'])
+  expect(JSON.parse(String(put.seen[0].body))).toEqual(speed)
+  expect(put.seen[0].headers.get('x-csrf-token')).toBe('tok')
+})
+
+it('save_proxy_puts_the_form_fields_only', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  const change = {
+    type: 'socks5' as const,
+    host: 'proxy.example',
+    port: 1080,
+    username: 'ana',
+    password: { set: 'pw' },
+    // Anything else on the object is not the form's and is not sent.
+    extra: 'no',
+  }
+  await client.saveProxy(change)
+  expect([seen[0].method, seen[0].url]).toEqual(['PUT', '/api/v1/settings/proxy'])
+  expect(JSON.parse(String(seen[0].body))).toEqual({
+    type: 'socks5',
+    host: 'proxy.example',
+    port: 1080,
+    username: 'ana',
+    password: { set: 'pw' },
+  })
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+})
+
+it('save_downloads_never_sends_on_complete', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  const input = {
+    default_dir: '/data',
+    unfinished_dir: '/data/part',
+    start_paused: true,
+    watch_dir: null,
+    // A caller that holds the whole object must not be able to send the program through this page.
+    on_complete: { program: '/bin/evil', editable: true },
+  }
+  await client.saveDownloads(input)
+  expect([seen[0].method, seen[0].url]).toEqual(['PUT', '/api/v1/settings/downloads'])
+  const sent = JSON.parse(String(seen[0].body)) as Record<string, unknown>
+  expect(sent).toEqual({ default_dir: '/data', unfinished_dir: '/data/part', start_paused: true, watch_dir: null })
+  expect('on_complete' in sent).toBe(false)
+})
+
+it('save_downloads_sends_on_complete_only_when_asked_for_explicitly', async () => {
+  const input = { default_dir: '/data', unfinished_dir: null, start_paused: false, watch_dir: null }
+  const set = clientFor(200, SETTINGS_ANSWER)
+  await set.client.saveDownloads(input, { onComplete: { program: '/usr/bin/x' } })
+  expect(JSON.parse(String(set.seen[0].body))).toEqual({ ...input, on_complete: { program: '/usr/bin/x' } })
+  const clear = clientFor(200, SETTINGS_ANSWER)
+  await clear.client.saveDownloads(input, { onComplete: { program: null } })
+  expect(JSON.parse(String(clear.seen[0].body)).on_complete).toEqual({ program: null })
+  const plain = clientFor(200, SETTINGS_ANSWER)
+  await plain.client.saveDownloads(input, {})
+  expect('on_complete' in JSON.parse(String(plain.seen[0].body))).toBe(false)
+})
+
+it('save_alt_speed_puts_the_whole_section', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  const alt = {
+    download_kib: 30,
+    upload_kib: 5,
+    active: false,
+    schedule: { enabled: true, from: '22:00', to: '06:00', days: ['mon', 'fri'] },
+  }
+  await client.saveAltSpeed(alt)
+  expect([seen[0].method, seen[0].url]).toEqual(['PUT', '/api/v1/settings/alt-speed'])
+  expect(JSON.parse(String(seen[0].body))).toEqual(alt)
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+})
+
+it('save_seeding_puts_the_whole_section', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  const seeding = {
+    ratio: 1.5,
+    minutes: 60,
+    action: 'remove',
+    extra: 'not sent',
+  } as unknown as { ratio: number; minutes: number; action: 'pause' | 'remove' }
+  await client.saveSeeding(seeding)
+  expect([seen[0].method, seen[0].url]).toEqual(['PUT', '/api/v1/settings/seeding'])
+  expect(JSON.parse(String(seen[0].body))).toEqual({ ratio: 1.5, minutes: 60, action: 'remove' })
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+})
+
+it('save_connection_puts_the_flat_section', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  const change = {
+    listen_port: 51413,
+    random_port: false,
+    upnp: true,
+    natpmp: false,
+    max_connections: 200,
+    max_connections_per_torrent: 50,
+    encryption: 'forced',
+    port_in_use: 1,
+    incoming_off_for_proxy: true,
+  } as unknown as Parameters<typeof client.saveConnection>[0]
+  await client.saveConnection(change)
+  expect([seen[0].method, seen[0].url]).toEqual(['PUT', '/api/v1/settings/connection'])
+  expect(JSON.parse(String(seen[0].body))).toStrictEqual({
+    listen_port: 51413,
+    random_port: false,
+    upnp: true,
+    natpmp: false,
+    max_connections: 200,
+    max_connections_per_torrent: 50,
+    encryption: 'forced',
+  })
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+})
+
+it('save_privacy_puts_every_key', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  const change = {
+    dht: false,
+    pex: true,
+    lsd: true,
+    interface: null,
+    blocklist: null,
+    forced_off: { dht: true, pex: false, lsd: false },
+    interfaces: ['en0'],
+  } as unknown as Parameters<typeof client.savePrivacy>[0]
+  await client.savePrivacy(change)
+  expect([seen[0].method, seen[0].url]).toEqual(['PUT', '/api/v1/settings/privacy'])
+  // The nulls are sent as keys: the route refuses a body that leaves one out, and any key it does not know.
+  expect(JSON.parse(String(seen[0].body))).toStrictEqual({ dht: false, pex: true, lsd: true, interface: null, blocklist: null })
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+})
+
+it('save_advanced_puts_every_field', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  const change = {
+    cache_size_mib: 0,
+    recheck_on_completion: false,
+    preallocate: true,
+    extra: 'not sent',
+  } as unknown as Parameters<typeof client.saveAdvanced>[0]
+  await client.saveAdvanced(change)
+  expect([seen[0].method, seen[0].url]).toEqual(['PUT', '/api/v1/settings/advanced'])
+  // Every field, the zero and the false ones included: the route refuses a body that leaves one out.
+  expect(JSON.parse(String(seen[0].body))).toStrictEqual({ cache_size_mib: 0, recheck_on_completion: false, preallocate: true })
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+})
+
+it('update_blocklist_posts_and_interfaces_reads', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  await client.updateBlocklist()
+  expect([seen[0].method, seen[0].url]).toEqual(['POST', '/api/v1/settings/blocklist/update'])
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+  const listed = clientFor(200, '[{"name":"wg0","addresses":["10.0.0.2"]}]')
+  expect(await listed.client.interfaces()).toEqual([{ name: 'wg0', addresses: ['10.0.0.2'] }])
+  expect([listed.seen[0].method, listed.seen[0].url]).toEqual(['GET', '/api/v1/settings/interfaces'])
+})
+
+it('set_alt_speed_active_sends_the_switch_only', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  await client.setAltSpeedActive(true)
+  expect([seen[0].method, seen[0].url]).toEqual(['PUT', '/api/v1/settings/alt-speed/active'])
+  expect(JSON.parse(String(seen[0].body))).toEqual({ active: true })
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+})

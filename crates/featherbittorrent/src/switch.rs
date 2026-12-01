@@ -41,14 +41,14 @@ use ratatui::layout::{Constraint, Layout};
 use ratatui::style::Stylize;
 use ratatui::widgets::{Fill, Paragraph};
 use tokio::runtime::Handle;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use fbtt_core::client::ClientParts;
 use fbtt_core::player::{self, SystemLookup};
 use fbtt_core::ui_state::{LastUsed, RemoteTarget, UiState};
 use fbtt_core::{
-    Command, Config, ConfigLoad, Connection, LibraryLock, LinkState, Notice, Paths, PlayTarget,
-    PlayerConfig, Secret, Snapshot,
+    ClientMachine, Command, Config, ConfigLoad, Connection, LibraryLock, LinkState, Notice, Paths,
+    PlayTarget, PlayerConfig, Secret, Snapshot,
 };
 use fbtt_tui::graphics::place::{AfterDraw, LogoView, Placement, Placer, PreparedLogos};
 use fbtt_tui::{Action, ConnectRequest, ConnectTarget, Modal, Model, format, theme, view};
@@ -67,6 +67,25 @@ const SAVING: &str = "Saving...";
 /// What the footer says when a key press produced a command the backend would not take:
 /// its queue was full, so that press did nothing and the person should press it again.
 const BUSY: &str = "Busy, try again";
+
+/// Sends what a notice gave the screen. The settings screen owes the backend one command of its
+/// own when the normal change is answered well and the alternative half is still unsaved; a full
+/// queue drops it and says so.
+pub(crate) fn send_actions(
+    model: &mut Model,
+    actions: Vec<Action>,
+    commands: &fbtt_core::Commands,
+) {
+    for action in actions {
+        if let Action::Command(command) = action
+            && !commands.send(command)
+            && !model.quit_requested()
+        {
+            // The BUSY line cannot owe a command: the screen consumes it as the save's answer.
+            let _ = model.push_notice(Notice::Error(BUSY.to_string()), Instant::now());
+        }
+    }
+}
 /// What the footer says when the connect screen asks for the library this run already drives: the answer is
 /// that nothing changes, so the press needs a word rather than silence.
 const ALREADY_ON_THIS_LIBRARY: &str = "This library is already running its own engine";
@@ -178,10 +197,10 @@ fn remembered_ui(login: &Login) -> Option<LastUsed> {
 /// macOS a keychain can be waiting for somebody to unlock it - so neither happens on the thread that draws
 /// the screen: each goes to this run's one worker thread (see [`Jobs`], [`send_work`]) and whatever it says
 /// arrives on this queue, which the loop reads whenever it turns up (see [`run_loop`]). What a job needs -
-/// this library's files, where its connect passwords live, and which media player a file opens in -
-/// travels with the job because that is all this run ever sends away for. The config does not: a switch
-/// reads `config.yaml` again (see [`local_config`]) because it needs the answer in hand before it can start
-/// an engine on it, and that read happens between two turns of the loop, where nothing is drawing.
+/// this library's files and where its connect passwords live - travels with the job because that is all
+/// this run ever sends away for. The config does not: a switch reads `config.yaml` again (see
+/// [`local_config`]) because it needs the answer in hand before it can start an engine on it, and that
+/// read happens between two turns of the loop, where nothing is drawing.
 ///
 /// The worker thread holds the only sending end of that notice queue, which is what keeps it open for the
 /// run's whole life: a queue with no senders left reads as a closed one, and the loop would be told there is
@@ -192,9 +211,6 @@ fn remembered_ui(login: &Login) -> Option<LastUsed> {
 pub struct Work<'a> {
     /// Where this library's files are: `config.yaml`, `ui.yaml`, the lock.
     pub paths: &'a Paths,
-    /// Which media player this run opens a file in: the setting `config.yaml` had when this run started,
-    /// which is not re-read on the way (`play_file` in this module starts the player with it).
-    pub player: &'a PlayerConfig,
     /// Where a connect password lives between runs.
     pub store: &'a Arc<dyn SecretStore + Send + Sync>,
     rx: mpsc::Receiver<Notice>,
@@ -222,11 +238,7 @@ struct Jobs {
 impl<'a> Work<'a> {
     /// The queue for one run's off-screen work, with its two ends wired together and the thread that does
     /// the work already started.
-    pub fn new(
-        paths: &'a Paths,
-        player: &'a PlayerConfig,
-        store: &'a Arc<dyn SecretStore + Send + Sync>,
-    ) -> Work<'a> {
+    pub fn new(paths: &'a Paths, store: &'a Arc<dyn SecretStore + Send + Sync>) -> Work<'a> {
         // Eight lines is more than this run can have in flight at once - a sign-in's two writes, the delete
         // that follows a refusal, and the line about a file somebody asked to play. A queue that did fill up
         // would wait on the thread it was sent to, which is allowed to wait, rather than the screen, which
@@ -248,7 +260,6 @@ impl<'a> Work<'a> {
         });
         Work {
             paths,
-            player,
             store,
             rx,
             jobs: Jobs { tx: jobs_tx },
@@ -578,12 +589,16 @@ pub async fn run_session<'a>(
                         backend = next;
                         login = next_login.map(|login| *login);
                         for notice in notices {
-                            screen.model.push_notice(notice, Instant::now());
+                            // The connect dialog owns the keyboard here: no screen is open, so
+                            // no command can be owed.
+                            let _ = screen.model.push_notice(notice, Instant::now());
                         }
                     }
                     Switched::Kept(current, notice) => {
                         backend = current;
-                        screen.model.push_notice(notice, Instant::now());
+                        // The connect dialog owns the keyboard here: no screen is open, so no
+                        // command can be owed.
+                        let _ = screen.model.push_notice(notice, Instant::now());
                     }
                 }
             }
@@ -622,7 +637,6 @@ async fn run_loop(
     let jobs = work.jobs.clone();
     let rx = &mut work.rx;
     let paths = work.paths;
-    let player = work.player;
     let store = Arc::clone(work.store);
     // The runtime this loop's off-screen work reaches back in through: starting a media player is a task,
     // and the job that starts one waits for its one line from the thread it was sent to (see
@@ -680,7 +694,9 @@ async fn run_loop(
                             // this was the quit itself, which the `Saving...` screen answers.
                             Action::Command(command) => {
                                 if !parts.commands.send(command) && !model.quit_requested() {
-                                    model.push_notice(Notice::Error(BUSY.to_string()), Instant::now());
+                                    // The BUSY line cannot owe a command: the screen consumes
+                                    // it as the save's answer.
+                                    let _ = model.push_notice(Notice::Error(BUSY.to_string()), Instant::now());
                                 }
                             }
                             // Quitting is not a command to this backend: the `Saving...` screen
@@ -785,15 +801,20 @@ async fn run_loop(
                             // every other piece of off-screen work, and what comes back on the queue below is
                             // the line about what was opened.
                             Notice::Play(target) => {
+                                // The player the newest snapshot carries: this machine's, as the run
+                                // started with it or as a player save since has changed it.
                                 play_file(
                                     &jobs,
                                     runtime.clone(),
-                                    player.clone(),
+                                    player_to_play(&parts.snapshots),
                                     paths.play_dir(),
                                     target,
                                 );
                             }
-                            other => model.push_notice(other, Instant::now()),
+                            other => {
+                                let actions = model.push_notice(other, Instant::now());
+                                send_actions(model, actions, &parts.commands);
+                            }
                         }
                     }
                     if let Some(target) = refused {
@@ -802,7 +823,8 @@ async fn run_loop(
                         // the address already in it, because this run chose that address and the person did
                         // not type it. Where a dialog is already up, that dialog keeps the keyboard: what a
                         // person is half-way through typing outranks our question about it.
-                        model.push_notice(Notice::Error(SAVED_PASSWORD_REFUSED.to_string()), Instant::now());
+                        let actions = model.push_notice(Notice::Error(SAVED_PASSWORD_REFUSED.to_string()), Instant::now());
+                        send_actions(model, actions, &parts.commands);
                         if model.modal.is_none() {
                             model.modal = Some(Modal::connect(Some(&target)));
                         }
@@ -822,7 +844,8 @@ async fn run_loop(
             // queue cannot happen while this loop runs: `work` keeps a sender of its own open between jobs, and
             // a queue with a live sender is never closed - so there is nothing to report when nothing arrives.
             done = once(rx.recv()) => if let Some(notice) = done {
-                model.push_notice(notice, Instant::now());
+                let actions = model.push_notice(notice, Instant::now());
+                send_actions(model, actions, &parts.commands);
                 dirty = true;
             },
             _ = frame.tick() => {
@@ -959,7 +982,17 @@ where
             // which is what the empty table beside the connect screen is for. Nothing is remembered about it
             // yet - not the address, not the password - because nobody has reached it yet.
             (
-                Backend::start_remote(target, secret, gateway_key),
+                // The player this TUI runs is this machine's, carried over from the backend it had:
+                // the connection saves it into this machine's `config.yaml`, never the server's.
+                Backend::start_remote(
+                    target,
+                    secret,
+                    gateway_key,
+                    ClientMachine {
+                        paths: work.paths.clone(),
+                        player: snap.player.clone(),
+                    },
+                ),
                 Some(login),
                 Vec::new(),
             )
@@ -1185,12 +1218,24 @@ fn forget(target: RemoteTarget, store: &Arc<dyn SecretStore + Send + Sync>, jobs
     });
 }
 
+/// The player a Play starts: the newest snapshot's, this machine's player as the run started with it or
+/// as a player save since changed it.
+///
+/// Read off the channel, never the screen's own copy: a player save answers `Saved.` and then publishes,
+/// and the loop can drain the notices - the `Saved.` and a Play pressed right after it - before its
+/// snapshot branch has taken the snapshot that carries the save. The channel's current value is the
+/// newest whatever has or has not been marked seen.
+fn player_to_play(snapshots: &watch::Receiver<Arc<Snapshot>>) -> PlayerConfig {
+    snapshots.borrow().player.clone()
+}
+
 /// Ask the media player to open one target, and send back the one line about it.
 ///
 /// [`fbtt_core::player`] finds mpv or VLC, writes a private playlist when the file is an address rather
 /// than a file, and starts the player without that address ever reaching its command line (decision 3 of
-/// the milestone 3 plan). The player config is the one this run loaded at start, not the one a switch
-/// re-reads for its limits: one run does not change players halfway through.
+/// the milestone 3 plan). The player config is the one the latest snapshot carries: this machine's, as
+/// the run started with it or as a player save (`Command::SavePlayer`) since changed it, whichever
+/// backend is driving.
 ///
 /// This screen waits for none of it. A job on this run's worker thread is handed to that thread as
 /// `'static`, so the job carries the config, the target and a handle to the runtime rather than borrowing
@@ -1795,6 +1840,19 @@ mod tests {
         );
     }
 
+    /// The machine a connection in these tests runs on: no test saves a player, so nothing is ever
+    /// written under it.
+    fn unused_machine() -> fbtt_core::ClientMachine {
+        let dir = std::env::temp_dir().join("featherbittorrent-switch-tests-never-written");
+        fbtt_core::ClientMachine {
+            paths: Paths {
+                config_dir: dir.join("config"),
+                data_dir: dir.join("data"),
+            },
+            player: PlayerConfig::default(),
+        }
+    }
+
     /// An engine start, in the shape `switch_onward` takes it: boxed, so that a test can hand in a starter
     /// of its own - one that fails on purpose - where production hands in `Backend::start_local`.
     type Starter = Pin<Box<dyn Future<Output = Result<Backend, String>>>>;
@@ -1803,7 +1861,7 @@ mod tests {
     /// the tests below, so it hands back a connection rather than an engine.
     fn started(what: RemoteTarget) -> impl FnOnce(Config, Paths, LibraryLock) -> Starter {
         move |_config, _paths, _lock| {
-            let backend = Backend::start_remote(what.clone(), Secret::None, None);
+            let backend = Backend::start_remote(what.clone(), Secret::None, None, unused_machine());
             Box::pin(async move { Ok(backend) })
         }
     }
@@ -1839,7 +1897,7 @@ mod tests {
             program: missing.display().to_string(),
             ..PlayerConfig::default()
         };
-        let work = Work::new(&paths, &player, &store);
+        let work = Work::new(&paths, &store);
 
         play_file(
             &work.jobs,
@@ -1884,8 +1942,7 @@ mod tests {
         let (_dir, paths) = scratch_library("work_keep_then_forget");
         let fake = Arc::new(FakeStore::new());
         let store: Arc<dyn SecretStore + Send + Sync> = fake.clone();
-        let player = PlayerConfig::default();
-        let work = Work::new(&paths, &player, &store);
+        let work = Work::new(&paths, &store);
         let mut login = Login::answered(server.clone(), keep());
         settle(&mut login, work.store, work.paths, &work.jobs);
         forget(server.clone(), work.store, &work.jobs);
@@ -1911,8 +1968,7 @@ mod tests {
         let fake = Arc::new(FakeStore::new());
         fake.put(account, "stale");
         let store: Arc<dyn SecretStore + Send + Sync> = fake.clone();
-        let player = PlayerConfig::default();
-        let work = Work::new(&paths, &player, &store);
+        let work = Work::new(&paths, &store);
         forget(server.clone(), work.store, &work.jobs);
         let mut login = Login::answered(server.clone(), keep());
         settle(&mut login, work.store, work.paths, &work.jobs);
@@ -1946,8 +2002,7 @@ mod tests {
         // engine on. It is not passed to `switch_onward` at all - the file is what it reads.
         let fake = Arc::new(FakeStore::new());
         let store: Arc<dyn SecretStore + Send + Sync> = fake.clone();
-        let player = PlayerConfig::default();
-        let work = Work::new(&paths, &player, &store);
+        let work = Work::new(&paths, &store);
 
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&seen);
@@ -1956,14 +2011,14 @@ mod tests {
                 .lock()
                 .expect("no panic inside the lock")
                 .push(config.limits.download_kib);
-            let backend = Backend::start_remote(nowhere(), Secret::None, None);
+            let backend = Backend::start_remote(nowhere(), Secret::None, None, unused_machine());
             drop((paths, lock));
             Box::pin(async move { Ok(backend) })
         };
 
         // The connection this run is running on, which the switch below replaces. Its own first snapshot is
         // what the screen carries in, so no test has to invent one.
-        let running = Backend::start_remote(nowhere(), Secret::None, None);
+        let running = Backend::start_remote(nowhere(), Secret::None, None, unused_machine());
         let mut snap = running.initial_snapshot();
         let mut model = Model::new();
         let mut logos: Option<std::sync::Arc<fbtt_tui::graphics::place::PreparedLogos>> = None;
@@ -2045,10 +2100,9 @@ mod tests {
 
         let fake = Arc::new(FakeStore::new());
         let store: Arc<dyn SecretStore + Send + Sync> = fake.clone();
-        let player = PlayerConfig::default();
-        let work = Work::new(&paths, &player, &store);
+        let work = Work::new(&paths, &store);
 
-        let running = Backend::start_remote(before.clone(), Secret::None, None);
+        let running = Backend::start_remote(before.clone(), Secret::None, None, unused_machine());
         let mut snap = running.initial_snapshot();
         let mut model = Model::new();
         let mut logos: Option<std::sync::Arc<fbtt_tui::graphics::place::PreparedLogos>> = None;
@@ -2111,8 +2165,7 @@ mod tests {
         fs::write(paths.config_file(), "listen_port: 6881\n").expect("a config");
         let fake = Arc::new(FakeStore::new());
         let store: Arc<dyn SecretStore + Send + Sync> = fake.clone();
-        let player = PlayerConfig::default();
-        let work = Work::new(&paths, &player, &store);
+        let work = Work::new(&paths, &store);
 
         let server = RemoteTarget {
             url: "https://bit.example".to_string(),
@@ -2120,7 +2173,7 @@ mod tests {
             user: Some("alice".to_string()),
             ..RemoteTarget::default()
         };
-        let running = Backend::start_remote(nowhere(), Secret::None, None);
+        let running = Backend::start_remote(nowhere(), Secret::None, None, unused_machine());
         let mut snap = running.initial_snapshot();
         let mut model = Model::new();
         let mut logos: Option<std::sync::Arc<fbtt_tui::graphics::place::PreparedLogos>> = None;
@@ -2279,8 +2332,7 @@ mod tests {
 
         let fake = Arc::new(FakeStore::new());
         let store: Arc<dyn SecretStore + Send + Sync> = fake.clone();
-        let player = PlayerConfig::default();
-        let work = Work::new(&paths, &player, &store);
+        let work = Work::new(&paths, &store);
         let borrowed = RemoteTarget {
             url: "http://127.0.0.1:8090".to_string(),
             ..RemoteTarget::default()
@@ -2463,6 +2515,30 @@ mod tests {
             .position(|window| window == needle)
     }
 
+    /// A Play pressed right after a player save starts the saved player, even while the loop has not yet
+    /// taken the snapshot that carries it: the newest value on the channel wins over the screen's copy.
+    #[test]
+    fn play_uses_the_newest_snapshots_player() {
+        let old = snapshot();
+        let (tx, mut rx) = tokio::sync::watch::channel(std::sync::Arc::new(old.clone()));
+        // The loop has seen this one: it is what the screen draws.
+        rx.borrow_and_update();
+        let saved = fbtt_core::PlayerConfig {
+            program: "the-saved-player".to_string(),
+            args: Vec::new(),
+        };
+        tx.send(std::sync::Arc::new(fbtt_core::Snapshot {
+            player: saved.clone(),
+            ..old
+        }))
+        .expect("the receiver is alive");
+
+        assert_eq!(super::player_to_play(&rx), saved);
+        // Once the loop has taken it, the answer is the same.
+        rx.borrow_and_update();
+        assert_eq!(super::player_to_play(&rx), saved);
+    }
+
     fn snapshot() -> fbtt_core::Snapshot {
         fbtt_core::Snapshot {
             connection: fbtt_core::Connection::Local,
@@ -2483,6 +2559,10 @@ mod tests {
             default_dir: std::path::PathBuf::new(),
             dirs: None,
             devices: None,
+            settings: fbtt_core::SettingsState::NotLoaded,
+            alt_speed: None,
+            proxy: fbtt_core::proxy::ProxyHealth::Off,
+            player: fbtt_core::PlayerConfig::default(),
         }
     }
 

@@ -21,11 +21,17 @@
  * rates and the buttons, into the app's title bar through the slots in `titleBarSlots`, with the
  * buttons at the toolbar's 36px so they fit the bar.
  *
+ * A refused click on `Use alternative limits` shows the server's own words beside the toggle until the
+ * next click; the settings are read again either way, so the toggle shows what the server holds.
+ *
  * @module components/Header
  */
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { LogOut, Plus, Settings } from 'lucide-react'
+import { errorMessage } from '../api/client'
+import type { Api, AltSpeedSettings } from '../api/client'
 import { formatRate } from '../format'
 import type { LinkState } from '../live'
 import Button from './Button'
@@ -50,6 +56,10 @@ export interface HeaderProps {
   onAdd(): void
   /** Whether a modal view covers the page: the header is then out of reach. */
   inert?: boolean
+  /** The proxy warning, when the screen has one to show: it sits beside the connection pill, in the desktop app's title bar too. */
+  proxyBanner?: ReactNode
+  /** The client the header reads the alternative limits through. No client, no toggle. */
+  client?: Api
 }
 
 /** The pill's words while a retry pause is running: it counts down once per second and, when the pause is spent, says the retry is happening rather than showing a frozen number. The header keys it on the loop's failure count rather than on the pause, because the top of the ladder repeats: two 30-second pauses in a row are two failures, and the second one starts its count over instead of inheriting the first one's spent zero. */
@@ -78,10 +88,70 @@ export default function Header({
   onSettings,
   onAdd,
   inert = false,
+  proxyBanner = null,
+  client,
 }: HeaderProps) {
   const lost = link.phase === 'lost'
   const slots = useTitleBarSlots()
   const desktop = slots !== null
+  // The alternative limits, as the settings last said them: null until the answer lands, or on a
+  // server that has no `alt_speed` at all (which is then not shown).
+  const [alt, setAlt] = useState<AltSpeedSettings | null>(null)
+  const [altBusy, setAltBusy] = useState(false)
+  // The server's words for the last click it refused, until the next click.
+  const [altProblem, setAltProblem] = useState<string | null>(null)
+  // The mounted flag: a read that lands after the header left the screen does nothing. The id:
+  // only the answer to the latest read is applied, so a slow read never overwrites a newer one.
+  const mounted = useRef(false)
+  const requestId = useRef(0)
+  const busy = useRef(false)
+
+  const refresh = useCallback(async () => {
+    if (client === undefined) return
+    const id = ++requestId.current
+    try {
+      const all = await client.settings()
+      if (!mounted.current || id !== requestId.current) return
+      // An answer without the alternative pair is not the pair: the toggle stays off.
+      if (typeof all?.alt_speed === 'object' && all.alt_speed !== null) setAlt(all.alt_speed)
+    } catch {
+      // A read that failed keeps whatever was last shown.
+    }
+  }, [client])
+
+  useEffect(() => {
+    if (client === undefined) return
+    mounted.current = true
+    // refresh is async: the state it sets lands after the read, not in the effect body.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void refresh()
+    const timer = setInterval(() => {
+      void refresh()
+    }, 60_000)
+    return () => {
+      mounted.current = false
+      clearInterval(timer)
+    }
+  }, [client, refresh])
+
+  async function toggleAlt(): Promise<void> {
+    if (client === undefined || alt === null || busy.current) return
+    busy.current = true
+    setAltBusy(true)
+    setAltProblem(null)
+    try {
+      await client.setAltSpeedActive(!alt.active)
+    } catch (cause) {
+      // Said beside the toggle; the re-read below shows the truth, whatever the server did.
+      if (mounted.current) setAltProblem(errorMessage(cause))
+    } finally {
+      busy.current = false
+      if (mounted.current) setAltBusy(false)
+    }
+    if (!mounted.current) return
+    // After a click the header re-reads the settings, the same way it reads them every 60 s.
+    await refresh()
+  }
   const brand = (
     <div className="flex items-center gap-2.5">
       <img className={`${desktop ? 'h-5' : 'h-6.5'} w-auto object-contain`} src="/favicon.png" alt="" />
@@ -118,13 +188,36 @@ export default function Header({
     </div>
   )
   const size = desktop ? 'sm' : 'md'
+  const toggle = alt !== null && (
+    <div className="flex items-center gap-2">
+      <Button
+        size={size}
+        variant="secondary"
+        aria-pressed={alt.active}
+        aria-busy={altBusy}
+        className="aria-pressed:border-accent-light aria-pressed:text-strong"
+        onClick={() => {
+          void toggleAlt()
+        }}
+      >
+        Use alternative limits
+      </Button>
+      {alt.active && <span className="text-[13px] text-muted">Alternative limits on</span>}
+      {altProblem !== null && (
+        <span role="alert" className="text-[13px] text-error">
+          {altProblem}
+        </span>
+      )}
+    </div>
+  )
   const buttons = (
     <div className="flex items-center gap-2">
+      {toggle}
       <Button size={size} onClick={onAdd}>
         <Plus className="h-4 w-4" aria-hidden="true" />
         Add torrent
       </Button>
-      <Button size={size} variant="secondary" data-settings-opener onClick={onSettings}>
+      <Button size={size} variant="secondary" data-settings-opener onClick={() => { onSettings() }}>
         <Settings className="h-4 w-4" aria-hidden="true" />
         Settings
       </Button>
@@ -146,6 +239,7 @@ export default function Header({
             <div inert={inert} className="flex min-w-0 items-center gap-4">
               {brand}
               {pill}
+              {proxyBanner}
             </div>,
             slots.lead,
           )}
@@ -165,6 +259,7 @@ export default function Header({
     <header inert={inert} className="flex flex-wrap items-center gap-4 border-b border-rule bg-sunken px-5 py-3">
       {brand}
       {pill}
+      {proxyBanner}
       {rates}
       {buttons}
     </header>

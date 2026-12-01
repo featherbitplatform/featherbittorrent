@@ -16,7 +16,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Args;
-use fbtt_core::{Config, ConfigLoad, LibraryLock, LockError, Paths, web_ui_env_override};
+use fbtt_core::{
+    Config, ConfigLoad, EngineOptions, LibraryLock, LockError, Paths, web_ui_env_override,
+};
 use fbtt_server::{Server, ServerError};
 use tracing_subscriber::filter::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
@@ -131,7 +133,7 @@ pub async fn run(paths: &Paths, debug: &ServeDebug) -> Result<(), Failure> {
 /// Starts the server on the engine's settings: what the config says, with `--offline` applied in a build
 /// that has that switch, and with `FBTT_WEB_UI` applied over the config's server section in every build.
 /// There is one start path in every build, because taking the settings as an argument is not a test hook -
-/// see [`Server::start_with_settings`] - so no feature that only tests ask for is linked into a release
+/// see [`Server::start_with_options`] - so no feature that only tests ask for is linked into a release
 /// binary here.
 ///
 /// This is the one place `serve` reads the process environment; everything the override decides is in
@@ -156,15 +158,18 @@ async fn open(
             "server.web_ui is set, but this is the headless build: there is no web UI to serve"
         );
     }
+    // `--offline` is not folded into the settings: it is an override the server keeps for the whole
+    // run, applied last on every start and every later change ([`fbtt_core::engine_network`]), so a
+    // settings save cannot turn discovery or port forwarding back on under it.
     #[cfg(debug_assertions)]
-    let settings = offline_settings(&config, debug.offline());
+    let options = EngineOptions::new(debug.offline());
     #[cfg(not(debug_assertions))]
-    let settings = {
+    let options = {
         // A release build has no switches to read, so the config's own settings are the answer.
         let _ = debug;
-        config.session_settings()
+        EngineOptions::new(false)
     };
-    Server::start_with_settings(settings, config, paths, lock).await
+    Server::start_with_options(config.settings_before_proxy(), config, paths, lock, options).await
 }
 
 /// `FBTT_WEB_UI`, applied to the config's server section: when the environment names an answer it wins
@@ -179,25 +184,6 @@ fn apply_web_ui_env(config: &mut Config, env: &dyn Fn(&str) -> Option<String>) {
     if let Some(server) = config.server.as_mut() {
         server.web_ui = Some(on);
     }
-}
-
-/// The engine's settings, with `--offline` applied: every socket on loopback and
-/// nothing that could leave the machine. A test uses this to hold a real server on
-/// one address it chose, the way `fbtt-server`'s own tests do.
-#[cfg(debug_assertions)]
-fn offline_settings(config: &Config, offline: bool) -> fbt::Settings {
-    let mut settings = config.session_settings();
-    if offline {
-        settings.listen_addrs = vec![std::net::SocketAddr::new(
-            std::net::Ipv4Addr::LOCALHOST.into(),
-            config.listen_port,
-        )];
-        settings.dht_enabled = false;
-        settings.enable_lsd = false;
-        settings.enable_upnp = false;
-        settings.enable_natpmp = false;
-    }
-    settings
 }
 
 /// What a loaded config means for `serve`: whether to serve it as read (no wizard)

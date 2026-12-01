@@ -583,6 +583,40 @@ fn serve_refuses_before_asking() {
     );
 }
 
+/// A `config.yaml` that names a proxy the app cannot use refuses the run: one line
+/// saying what is wrong, exit 1, the file left where it is and no `.bad` beside it,
+/// because starting on defaults would connect directly, which is the leak this
+/// setting exists to close.
+#[test]
+fn serve_refuses_a_config_whose_proxy_is_unusable() {
+    let scratch = Scratch::new("serve_bad_proxy");
+    fs::write(
+        scratch.config_file(),
+        "proxy:\n  type: socks5\n  host: \"\"\n  port: 1080\n",
+    )
+    .expect("write a config that names an unusable proxy");
+
+    let run = Run::start(&scratch, &["serve"], "", "bad_proxy");
+    let (code, stdout, stderr) = run.wait(1);
+    assert_eq!(code, 1, "an unusable proxy is refused: {stderr}");
+    assert!(
+        stderr.contains("Enter the proxy's host name or address."),
+        "the line names the problem: {stderr}"
+    );
+    assert!(
+        !stdout.contains("Download folder"),
+        "the wizard never ran: {stdout}"
+    );
+    assert!(
+        scratch.config_file().exists(),
+        "the config file is left in place"
+    );
+    assert!(
+        !scratch.config_dir.join("config.yaml.bad").exists(),
+        "nothing was set aside"
+    );
+}
+
 /// A server run starts on the config file, answers over HTTP, and stops on its own
 /// terms: exit code 0, the library released for whatever starts next.
 #[test]
@@ -635,6 +669,40 @@ fn serve_stops_cleanly() {
     assert!(released.is_ok(), "the lock went with the server");
 }
 
+/// `serve --offline` keeps discovery off whatever the file says: a config with the DHT and local peer
+/// discovery on is served with both forced off, and the server's own settings view says so. The
+/// override is the run's, kept for every later change, not folded into the settings it started on.
+#[test]
+fn serve_offline_keeps_discovery_off_whatever_the_file_says() {
+    if !cfg!(debug_assertions) {
+        eprintln!("serve_offline_keeps_discovery_off: skipped - a release build has no --offline");
+        return;
+    }
+    let scratch = Scratch::new("serve_offline_privacy");
+    fs::write(
+        scratch.config_file(),
+        "listen_port: 0\nserver:\n  bind: 127.0.0.1:0\nprivacy:\n  dht: true\n  lsd: true\n",
+    )
+    .expect("write a config file");
+    let mut run = Run::start(&scratch, &["serve"], "", "offline_privacy");
+    let stderr = run.wait_for_stderr("listening on ");
+    let address = stderr
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("listening on "))
+        .expect("the first line is the address")
+        .trim()
+        .to_string();
+    let (status, body) = http_get_body(&address, "/api/v1/settings");
+    assert_eq!(status, 200, "{body}");
+    let view: serde_json::Value = serde_json::from_str(&body).expect("a JSON view");
+    assert_eq!(view["privacy"]["dht"], true, "{view}");
+    assert_eq!(view["privacy"]["forced_off"]["dht"], true, "{view}");
+    assert_eq!(view["privacy"]["forced_off"]["lsd"], true, "{view}");
+    let (code, _, stderr) = run.stop();
+    assert_eq!(code, 0, "{stderr}");
+}
+
 /// `serve` on a library something else is using says who, and leaves without
 /// opening an engine on somebody else's resume data.
 #[test]
@@ -682,6 +750,32 @@ fn http_get(address: &str, path: &str) -> u16 {
     let mut rest = String::new();
     let _ = reader.read_to_string(&mut rest);
     code
+}
+
+/// [`http_get`], with the body: the status code and the body text, read to the end of a
+/// `Connection: close` answer (no chunked encoding is asked for or expected from these routes).
+fn http_get_body(address: &str, path: &str) -> (u16, String) {
+    let mut socket = TcpStream::connect(address).expect("the server accepts a connection");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("a read timeout");
+    write!(
+        socket,
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .expect("write a request");
+    let mut answer = String::new();
+    let _ = BufReader::new(socket).read_to_string(&mut answer);
+    let code = answer
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .expect("a status code in the status line");
+    let body = answer
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    (code, body)
 }
 
 /// A scratch library: its own config and data directories, removed at the end.

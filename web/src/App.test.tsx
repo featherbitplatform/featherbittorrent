@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { LAST_SECTION_KEY } from './components/settings/sections'
 import App from './App'
 import { UNREACHABLE_COPY } from './live'
 import { SESSION_ENDED, session } from './session'
@@ -33,18 +34,31 @@ const SESSION_BODY = {
   dht_nodes: 120,
 }
 
+const SETTINGS_BODY = {
+  speed: { download_kib: null, upload_kib: null, active_downloads: null, active_seeds: null, active_total: null },
+  downloads: {},
+}
+
 /** Every read fails the way a dead server makes fetch fail: the promise itself. */
 const dead = (): Promise<unknown> => Promise.reject(new TypeError('fetch failed'))
 
 /** The same server, answering: signed in, an empty table, a session row. */
 function alive(url: string): Promise<unknown> {
   if (url.includes('/auth/')) return answer({ auth: true, subject: 'alice', csrf: 'csrf-value' })
+  if (url.endsWith('/api/v1/settings')) return answer(SETTINGS_BODY)
   if (url.includes('/torrents')) return answer([])
   if (url.includes('/api/v1/session')) return answer(SESSION_BODY)
   return answer({})
 }
 
-afterEach(cleanup)
+beforeEach(() => {
+  // These tests are about the Speed section; Downloads opens first on a fresh page.
+  window.localStorage.setItem(LAST_SECTION_KEY, 'speed')
+})
+afterEach(() => {
+  cleanup()
+  window.localStorage.clear()
+})
 installDialogShim()
 
 describe('the page as a whole', () => {
@@ -165,7 +179,7 @@ describe('the screens in the desktop frame', () => {
     // The wrapper that keeps the table mounted under Settings still hides it there.
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
     expect(root!.parentElement!.hasAttribute('hidden'), 'the Torrents wrapper is not hidden under Settings').toBe(true)
-    const settings = screen.getByRole('heading', { name: 'Server' }).closest('.min-h-dvh')
+    const settings = screen.getByRole('heading', { name: 'Speed' }).closest('.min-h-dvh')
     expect(settings, 'the Settings root lost min-h-dvh').not.toBeNull()
     expect(boxless(settings!.parentElement, container), 'a box sits between the frame and the Settings root').toEqual([])
     world.behavior = null
@@ -178,11 +192,11 @@ describe('the Settings screen in the page', () => {
     render(<App />)
     await waitFor(() => screen.getByRole('button', { name: 'Settings' }))
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
-    expect(screen.getByRole('heading', { name: 'Server' }) !== null, 'Settings did not open').toBe(true)
+    expect(screen.getByRole('heading', { name: 'Speed' }) !== null, 'Settings did not open').toBe(true)
     expect(screen.queryByRole('button', { name: 'Add torrent' }), 'the table stayed under Settings').toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Back to torrents' }))
     await waitFor(() => screen.getByRole('button', { name: 'Add torrent' }))
-    expect(screen.queryByRole('heading', { name: 'Server' }), 'Settings stayed after Back').toBeNull()
+    expect(screen.queryByRole('heading', { name: 'Speed' }), 'Settings stayed after Back').toBeNull()
     world.behavior = null
   })
 
@@ -231,10 +245,52 @@ describe('the Settings screen in the page', () => {
       window.dispatchEvent(new PopStateEvent('popstate'))
     })
     expect(
-      screen.queryByRole('heading', { name: 'Server' }),
+      screen.queryByRole('heading', { name: 'Speed' }),
       'the browser back did not close Settings',
     ).toBeNull()
     await waitFor(() => screen.getByRole('button', { name: 'Add torrent' }))
+    push.mockRestore()
+    world.behavior = null
+  })
+})
+
+describe('leaving Settings with unsaved changes', () => {
+  /** Settings open on Speed with the download limit edited and not saved. */
+  async function dirtySettings(): Promise<void> {
+    world.behavior = alive
+    render(<App />)
+    await waitFor(() => screen.getByRole('button', { name: 'Settings' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
+    const field = (await screen.findByLabelText('Download limit KiB/s')) as HTMLInputElement
+    await waitFor(() => expect(field.value).toBe('0'))
+    fireEvent.change(field, { target: { value: '64' } })
+  }
+
+  it('header_show_torrents_with_unsaved_changes_asks', async () => {
+    await dirtySettings()
+    // The header's Add torrent asks for the Torrents screen back; the table is hidden under Settings here.
+    fireEvent.click(screen.getByRole('button', { name: 'Add torrent', hidden: true }))
+    expect(screen.getByText('You have unsaved changes in Speed.')).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Speed', level: 2 }), 'Settings closed without asking').toBeTruthy()
+    // Discarding answers the question and then does what was asked: Settings closes.
+    fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }))
+    expect(screen.queryByRole('heading', { name: 'Speed', level: 2 })).toBeNull()
+    world.behavior = null
+  })
+
+  it('browser_back_with_unsaved_changes_asks', async () => {
+    const push = vi.spyOn(window.history, 'pushState')
+    await dirtySettings()
+    expect(push).toHaveBeenCalledTimes(1)
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'))
+    })
+    expect(screen.getByText('You have unsaved changes in Speed.')).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Speed', level: 2 }), 'Settings closed without asking').toBeTruthy()
+    // The entry the browser just left is put back, so a later Back still lands on the same place.
+    expect(push, 'the history entry was not put back').toHaveBeenCalledTimes(2)
+    fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }))
+    expect(screen.queryByRole('heading', { name: 'Speed', level: 2 })).toBeNull()
     push.mockRestore()
     world.behavior = null
   })
@@ -247,7 +303,7 @@ describe('the Add dialog over the torrents screen', () => {
     await waitFor(() => screen.getByRole('button', { name: 'Settings' }))
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
     expect(
-      screen.getByRole('heading', { name: 'Server' }) !== null,
+      screen.getByRole('heading', { name: 'Speed' }) !== null,
       'Settings did not open',
     ).toBe(true)
 
@@ -258,7 +314,7 @@ describe('the Add dialog over the torrents screen', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Add torrent', hidden: true }))
 
     expect(
-      screen.queryByRole('heading', { name: 'Server' }),
+      screen.queryByRole('heading', { name: 'Speed' }),
       'pressing Add left Settings on screen',
     ).toBeNull()
     const dialog = screen.getByRole('dialog', { name: 'Add torrent' })

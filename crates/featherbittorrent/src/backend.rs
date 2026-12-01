@@ -19,10 +19,12 @@ use std::time::Instant;
 use fbtt_core::client::{ClientParts, Command, Commands};
 use fbtt_core::ui_state::{LastUsed, RemoteTarget, UiState};
 use fbtt_core::{
-    Config, ConfigLoad, LibraryLock, LocalBackend, LockError, Paths, RemoteBackend, Secret,
-    Snapshot,
+    ClientMachine, Config, ConfigLoad, LibraryLock, LocalBackend, LockError, Paths, RemoteBackend,
+    Secret, Snapshot,
 };
 use fbtt_tui::{ConnectTarget, Model};
+
+use crate::switch::send_actions;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
@@ -59,7 +61,9 @@ impl Backend {
     }
 
     /// Connects to `target`, signed in with `secret`, with `gateway_key` sent under whatever header the target
-    /// names for a gateway standing in front of it.
+    /// names for a gateway standing in front of it. `machine` is this machine's library and the player this
+    /// TUI starts a file in: a player save on the connection writes that library's `config.yaml`, never the
+    /// server's.
     ///
     /// Nothing here waits or fails: [`RemoteBackend::start`] reports an unusable address, a credential that
     /// does not go with the method, or a header named without the key to send under it, through the client,
@@ -68,9 +72,10 @@ impl Backend {
         target: RemoteTarget,
         secret: Secret,
         gateway_key: Option<Zeroizing<String>>,
+        machine: ClientMachine,
     ) -> Backend {
         Backend::Remote {
-            parts: RemoteBackend::start(target, secret, gateway_key).split(),
+            parts: RemoteBackend::start_on(target, secret, gateway_key, machine).split(),
         }
     }
 
@@ -136,7 +141,9 @@ impl Backend {
         parts.commands.send(Command::Shutdown);
         show(model);
         while let Ok(notice) = parts.notices.try_recv() {
-            model.push_notice(notice, Instant::now());
+            // The settings screen may owe the backend one command while it is stopping: send it.
+            let actions = model.push_notice(notice, Instant::now());
+            send_actions(model, actions, &parts.commands);
             show(model);
         }
         // Every channel gone is the same as `Shutdown` to a backend that never got one.

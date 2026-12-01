@@ -11,11 +11,12 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fbtt_core::{
     Command, Connection, Detail, DetailTab, DeviceCommand, FilePriority, FileRow, Notice, RowState,
-    Snapshot, TorrentRow,
+    SettingsCommand, Snapshot, TorrentRow,
 };
 
 use crate::modal::{self, Modal};
 use crate::model::{Action, Model, visible_rows};
+use crate::settings::{ScreenAnswer, SettingsScreen};
 
 /// Every key the model answers, and what pressing it does. The help screen lists all of
 /// them; [`FOOTER_KEYS`] chooses which of them a person needs without looking, so those
@@ -39,6 +40,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("a", "add"),
     ("d", "delete"),
     ("S", "settings"),
+    ("A", "use alternative limits"),
     ("c", "connect"),
     ("K", "devices"),
     ("?", "help"),
@@ -88,6 +90,18 @@ pub(crate) fn handle(model: &mut Model, key: KeyEvent, snap: &Snapshot) -> Vec<A
     if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
         return quit_press(model, snap);
     }
+    // The settings screen owns the keyboard while it is open, Ctrl+S included, which is why it is
+    // asked before the modifier filter below.
+    if let Some(screen) = model.settings.as_mut() {
+        return match screen.on_key(key, snap) {
+            ScreenAnswer::Stay => Vec::new(),
+            ScreenAnswer::Close => {
+                model.settings = None;
+                Vec::new()
+            }
+            ScreenAnswer::Send(command) => vec![Action::Command(command)],
+        };
+    }
     // `Ctrl+O` is the one modified key a dialog has to be given: its whole job is to put a folder into
     // the add dialog's destination field, and the only place it can come from is the list the backend
     // names. Anywhere else it means nothing, so it is dropped rather than reaching the map below as an
@@ -123,6 +137,14 @@ pub(crate) fn handle(model: &mut Model, key: KeyEvent, snap: &Snapshot) -> Vec<A
         code => {
             // Any other key answers the pending confirmation by not confirming it.
             model.cancel_quit();
+            // The alternative limits: the switch the `A` key owns. It is inert while the
+            // backend cannot answer for it, which is what an old server says.
+            if code == KeyCode::Char('A') {
+                return match snap.alt_speed {
+                    Some(current) => vec![Action::Command(Command::SetAltSpeed(!current))],
+                    None => Vec::new(),
+                };
+            }
             if model.files_focused {
                 return file_list_keys(model, code, snap);
             }
@@ -146,7 +168,11 @@ pub(crate) fn handle(model: &mut Model, key: KeyEvent, snap: &Snapshot) -> Vec<A
                 // These open a dialog, which then answers every key itself.
                 KeyCode::Char('/') => model.modal = Some(Modal::Filter),
                 KeyCode::Char('a') => model.modal = Some(Modal::add(snap)),
-                KeyCode::Char('S') => model.modal = Some(Modal::settings(snap)),
+                // The full-screen settings: it is asked for the settings it shows as it opens.
+                KeyCode::Char('S') => {
+                    model.settings = Some(SettingsScreen::open(snap));
+                    return vec![Action::Command(Command::Settings(SettingsCommand::Load))];
+                }
                 KeyCode::Char('?') => model.modal = Some(Modal::Help),
                 // The connect screen is prefilled with what this run connected to last, so that
                 // changing one thing about a server does not mean typing it again.
@@ -207,7 +233,9 @@ fn stream_press(model: &mut Model, rows: &[&TorrentRow], snap: &Snapshot) -> Vec
         let Some(file) = file else {
             // Without a file list there is nothing to name; the state says why.
             if is_metadata {
-                model.push_notice(
+                // No screen is open here: the main screen owns the keyboard, so no command
+                // can be owed.
+                let _ = model.push_notice(
                     Notice::Error("the torrent has no metadata yet".to_string()),
                     Instant::now(),
                 );
@@ -224,7 +252,8 @@ fn stream_press(model: &mut Model, rows: &[&TorrentRow], snap: &Snapshot) -> Vec
         None => return Vec::new(),
     };
     if matches!(row.state, RowState::Metadata) {
-        model.push_notice(
+        // No screen is open here: the main screen owns the keyboard, so no command can be owed.
+        let _ = model.push_notice(
             Notice::Error("the torrent has no metadata yet".to_string()),
             Instant::now(),
         );

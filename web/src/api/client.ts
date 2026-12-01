@@ -58,10 +58,236 @@ export interface DirectoryListing {
   dirs: string[]
 }
 
+/**
+ * The schedule of the alternative speed limits, as `GET /api/v1/settings` answers it under
+ * `alt_speed.schedule` (this product's own route, not in the OpenAPI document). `from` and `to` are
+ * `HH:MM` in the local time of the machine the engine runs on, and `days` is a lower-case
+ * three-letter name per day.
+ */
+export interface AltSpeedSchedule {
+  enabled: boolean
+  from: string
+  to: string
+  days: string[]
+}
+
+/**
+ * The alternative speed limits, as `GET /api/v1/settings` answers them under `alt_speed`. The two
+ * rates are in KiB/s and 0 means unlimited (not `null`, unlike `speed`). The switch is a fact about
+ * the moment the answer was read: a save of the rates leaves it where the file has it.
+ */
+export interface AltSpeedSettings {
+  download_kib: number
+  upload_kib: number
+  active: boolean
+  schedule: AltSpeedSchedule
+}
+
+/** What happens to a torrent when a seeding limit is reached: the torrent is paused, or removed keeping its files. */
+export type SeedAction = 'pause' | 'remove'
+
+/**
+ * The seeding limits, as `GET /api/v1/settings` answers them under `seeding`. Each limit is `null`
+ * for no limit; the action is lower case on the wire, the same as the config file.
+ */
+export interface SeedingSettings {
+  ratio: number | null
+  minutes: number | null
+  action: SeedAction
+}
+
+/**
+ * The advanced disk settings, as `GET /api/v1/settings` answers them under `advanced` (the server's
+ * `AdvancedView`): the engine's disk cache in MiB (0 writes straight through), whether a finished
+ * download's data is checked again before it seeds, and whether a new torrent's files get their full
+ * size on disk up front. `PUT /api/v1/settings/advanced` takes the same three fields, every one of them.
+ */
+export interface AdvancedSettings {
+  cache_size_mib: number
+  recheck_on_completion: boolean
+  preallocate: boolean
+}
+
+/** How peer connections are encrypted, lower case on the wire as in the config file. */
+export type Encryption = 'forced' | 'preferred' | 'disabled'
+
+/**
+ * The connection settings, as `GET /api/v1/settings` answers them under `connection`. `listen_port` is
+ * the port the config file names; `port_in_use` is the port the engine listens on right now (a drawn
+ * one while `random_port` is on), `null` when nothing listens; `incoming_off_for_proxy` says the running
+ * proxy has turned incoming connections and port forwarding off.
+ */
+export interface ConnectionSettings {
+  listen_port: number
+  port_in_use: number | null
+  random_port: boolean
+  upnp: boolean
+  natpmp: boolean
+  max_connections: number
+  max_connections_per_torrent: number
+  encryption: Encryption
+  incoming_off_for_proxy: boolean
+}
+
+/** What `PUT /api/v1/settings/connection` takes: the port and the whole section, flat. */
+export interface ConnectionChange {
+  listen_port: number
+  random_port: boolean
+  upnp: boolean
+  natpmp: boolean
+  max_connections: number
+  max_connections_per_torrent: number
+  encryption: Encryption
+}
+
+/** Which discovery switches an override (the proxy, an interface binding, an offline run) keeps off. */
+export interface ForcedOff {
+  dht: boolean
+  pex: boolean
+  lsd: boolean
+}
+
+/** How the blocklist did when it was last loaded; `problem` is the server's line when the last load failed. */
+export interface BlocklistState {
+  ranges: number
+  skipped: number
+  updated_unix: number | null
+  problem: string | null
+}
+
+/**
+ * The privacy settings, as `GET /api/v1/settings` answers them under `privacy`: the section as the
+ * config file holds it, plus what the engine makes of it. `interface_up` is `null` with no interface
+ * set and `false` while no traffic flows through it; `interfaces` are the names the engine's machine
+ * has now.
+ */
+export interface PrivacySettings {
+  dht: boolean
+  pex: boolean
+  lsd: boolean
+  interface: string | null
+  blocklist: string | null
+  forced_off: ForcedOff
+  interface_up: boolean | null
+  interfaces: string[]
+  blocklist_state: BlocklistState
+}
+
+/** What `PUT /api/v1/settings/privacy` takes: every key, `interface` and `blocklist` `null` for none. */
+export interface PrivacyChange {
+  dht: boolean
+  pex: boolean
+  lsd: boolean
+  interface: string | null
+  blocklist: string | null
+}
+
+/** One network interface, as `GET /api/v1/settings/interfaces` lists it. */
+export interface NetworkInterface {
+  name: string
+  addresses: string[]
+}
+
 /** One paired device, as `GET /api/v1/auth/devices` lists it (this product's own route, not in the OpenAPI document). */
 export interface DeviceRow {
   name: string
   fingerprint: string
+}
+
+/**
+ * The speed and queue settings, as `GET /api/v1/settings` answers them under `speed` (this product's own
+ * route, not in the OpenAPI document). A rate is in KiB/s, a count is a number, and `null` is unlimited.
+ */
+export interface SpeedSettings {
+  download_kib: number | null
+  upload_kib: number | null
+  active_downloads: number | null
+  active_seeds: number | null
+  active_total: number | null
+}
+
+/** What a server says about running a program on completion: the program, and whether this page may set it. */
+export interface OnCompleteState {
+  program: string | null
+  editable: boolean
+}
+
+/** The downloads settings, as `GET /api/v1/settings` answers them under `downloads`. */
+export interface DownloadsSettings {
+  default_dir: string
+  unfinished_dir: string | null
+  start_paused: boolean
+  watch_dir: string | null
+  on_complete: OnCompleteState
+  watch_problem: string | null
+  on_complete_problem: string | null
+}
+
+/** What `PUT /api/v1/settings/downloads` takes from this page. Never the program on completion: a server reads it only from its config file. */
+export interface DownloadsInput {
+  default_dir: string
+  unfinished_dir: string | null
+  start_paused: boolean
+  watch_dir: string | null
+}
+
+/**
+ * The program on completion, sent only on purpose: the desktop app's This computer view (the server says
+ * `editable`) names it through this, and `program: null` means run nothing. A save that does not pass it
+ * leaves the key out, which the server reads as "keep what the config has".
+ */
+export interface OnCompleteChange {
+  program: string | null
+}
+
+/**
+ * The proxy section of the settings (`type` is `none` when there is none). The password is never in it:
+ * `password_saved` says whether one is stored and `password_storage` where it is kept.
+ */
+export interface ProxySettings {
+  type: string
+  host?: string
+  port?: number
+  username?: string | null
+  password_saved?: boolean
+  password_storage?: 'config_file' | 'keychain' | 'unavailable'
+}
+
+/** What to do with the stored proxy password: keep it, remove it, or replace it. */
+export type PasswordChange = 'keep' | 'clear' | { set: string }
+
+/** What `PUT /api/v1/settings/proxy` takes: every field of the form and what to do with the password. */
+export interface ProxyChange {
+  type: 'none' | 'http' | 'socks5'
+  host: string
+  port: number
+  username: string | null
+  password: PasswordChange
+}
+
+/**
+ * How the proxy is doing, as `GET /api/v1/settings/proxy/state` answers. The reason is display-safe
+ * and never carries the proxy's address or login.
+ */
+export type ProxyHealth =
+  | { state: 'off' | 'ok' | 'udp_not_relayed' | 'login_refused' }
+  | { state: 'unreachable'; reason?: string }
+
+/** The whole settings object, as every settings route answers it. A server older than the proxy setting has no `proxy`. */
+export interface ProductSettings {
+  speed: SpeedSettings
+  downloads: DownloadsSettings
+  proxy?: ProxySettings
+  /** The alternative pair and its window. A server older than this feature has no `alt_speed`. */
+  alt_speed?: AltSpeedSettings
+  /** The seeding limits and the action taken when one is reached. A server older than this feature has no `seeding`. */
+  seeding?: SeedingSettings
+  /** The port, forwarding, peer limits and encryption. A server older than this feature has no `connection`. */
+  connection?: ConnectionSettings
+  /** The discovery switches, the interface and the blocklist. A server older than this feature has no `privacy`. */
+  privacy?: PrivacySettings
+  /** The disk cache and the two disk switches. A server older than this feature has no `advanced`. */
+  advanced?: AdvancedSettings
 }
 
 /** The kind of track a file carries, as the media probe says it. */
@@ -197,6 +423,19 @@ export interface Api {
   setSessionLimits(downloadBps: number | null, uploadBps: number | null): Promise<void>
   queueSettings(): Promise<components['schemas']['QueueSettingsDto']>
   setQueueSettings(settings: components['schemas']['QueueSettingsDto']): Promise<void>
+  settings(): Promise<ProductSettings>
+  proxyState(): Promise<ProxyHealth>
+  saveSpeed(speed: SpeedSettings): Promise<ProductSettings>
+  saveAltSpeed(altSpeed: AltSpeedSettings): Promise<ProductSettings>
+  setAltSpeedActive(active: boolean): Promise<ProductSettings>
+  saveProxy(change: ProxyChange): Promise<ProductSettings>
+  saveSeeding(seeding: SeedingSettings): Promise<ProductSettings>
+  saveConnection(change: ConnectionChange): Promise<ProductSettings>
+  savePrivacy(change: PrivacyChange): Promise<ProductSettings>
+  saveAdvanced(advanced: AdvancedSettings): Promise<ProductSettings>
+  interfaces(): Promise<NetworkInterface[]>
+  updateBlocklist(): Promise<ProductSettings>
+  saveDownloads(downloads: DownloadsInput, options?: { onComplete?: OnCompleteChange }): Promise<ProductSettings>
   devices(): Promise<DeviceRow[]>
   addDevice(name: string, publicKey: string): Promise<DeviceRow>
   removeDevice(name: string): Promise<void>
@@ -206,6 +445,7 @@ export interface Api {
 const TORRENTS = '/api/v1/torrents'
 const MEDIA = '/api/v1/media'
 const STREAM_TOKENS = '/api/v1/stream-tokens'
+const SETTINGS = '/api/v1/settings'
 const DEVICES = '/api/v1/auth/devices'
 
 /**
@@ -389,6 +629,135 @@ export function createClient(
       sendJson('/api/v1/session/limits', 'PUT', { download: downloadBps, upload: uploadBps } satisfies components['schemas']['LimitsRequest']),
     queueSettings: () => json('/api/v1/session/queue', 'GET'),
     setQueueSettings: (settings) => sendJson('/api/v1/session/queue', 'PUT', settings),
+    settings: () => json(SETTINGS, 'GET'),
+    proxyState: () => json(`${SETTINGS}/proxy/state`, 'GET'),
+    saveSpeed: (speed) =>
+      json(
+        `${SETTINGS}/speed`,
+        'PUT',
+        JSON.stringify({
+          download_kib: speed.download_kib,
+          upload_kib: speed.upload_kib,
+          active_downloads: speed.active_downloads,
+          active_seeds: speed.active_seeds,
+          active_total: speed.active_total,
+        }),
+        'application/json',
+      ),
+    // The whole section, picked field by field, so nothing but the form's own fields goes out.
+    saveAltSpeed: (altSpeed) =>
+      json(
+        `${SETTINGS}/alt-speed`,
+        'PUT',
+        JSON.stringify({
+          download_kib: altSpeed.download_kib,
+          upload_kib: altSpeed.upload_kib,
+          active: altSpeed.active,
+          schedule: {
+            enabled: altSpeed.schedule.enabled,
+            from: altSpeed.schedule.from,
+            to: altSpeed.schedule.to,
+            days: altSpeed.schedule.days,
+          },
+        }),
+        'application/json',
+      ),
+    // The switch, and nothing else: the one route a hand on the switch uses.
+    setAltSpeedActive: (active) =>
+      json(
+        `${SETTINGS}/alt-speed/active`,
+        'PUT',
+        JSON.stringify({ active }),
+        'application/json',
+      ),
+    // Picked field by field, so nothing but the form's own fields goes out.
+    saveSeeding: (seeding) =>
+      json(
+        `${SETTINGS}/seeding`,
+        'PUT',
+        JSON.stringify({
+          ratio: seeding.ratio,
+          minutes: seeding.minutes,
+          action: seeding.action,
+        }),
+        'application/json',
+      ),
+    // Flat and picked field by field, so nothing but the form's own fields goes out.
+    saveConnection: (change) =>
+      json(
+        `${SETTINGS}/connection`,
+        'PUT',
+        JSON.stringify({
+          listen_port: change.listen_port,
+          random_port: change.random_port,
+          upnp: change.upnp,
+          natpmp: change.natpmp,
+          max_connections: change.max_connections,
+          max_connections_per_torrent: change.max_connections_per_torrent,
+          encryption: change.encryption,
+        }),
+        'application/json',
+      ),
+    // Every field, picked one by one: the route refuses a body that leaves one out, and any key it
+    // does not know, so the whole section always goes out and nothing else does.
+    saveAdvanced: (advanced) =>
+      json(
+        `${SETTINGS}/advanced`,
+        'PUT',
+        JSON.stringify({
+          cache_size_mib: advanced.cache_size_mib,
+          recheck_on_completion: advanced.recheck_on_completion,
+          preallocate: advanced.preallocate,
+        }),
+        'application/json',
+      ),
+    // Every key, the two nulls included: the route refuses a body that leaves one out, and any key it
+    // does not know, so the whole section always goes out and nothing else does.
+    savePrivacy: (change) =>
+      json(
+        `${SETTINGS}/privacy`,
+        'PUT',
+        JSON.stringify({
+          dht: change.dht,
+          pex: change.pex,
+          lsd: change.lsd,
+          interface: change.interface ?? null,
+          blocklist: change.blocklist ?? null,
+        }),
+        'application/json',
+      ),
+    interfaces: () => json(`${SETTINGS}/interfaces`, 'GET'),
+    // Update now: the server answers once the load is done, or after a few seconds with it still running.
+    updateBlocklist: () => json(`${SETTINGS}/blocklist/update`, 'POST'),
+    // Picked field by field, so nothing but the form's own fields goes out.
+    saveProxy: (change) =>
+      json(
+        `${SETTINGS}/proxy`,
+        'PUT',
+        JSON.stringify({
+          type: change.type,
+          host: change.host,
+          port: change.port,
+          username: change.username,
+          password: change.password,
+        }),
+        'application/json',
+      ),
+    // Picked field by field: the program on completion is never taken from the caller's object, even
+    // when it carries one. It goes only through the explicit `onComplete` option.
+    saveDownloads: (downloads, options) =>
+      json(
+        `${SETTINGS}/downloads`,
+        'PUT',
+        JSON.stringify({
+          default_dir: downloads.default_dir,
+          unfinished_dir: downloads.unfinished_dir,
+          start_paused: downloads.start_paused,
+          watch_dir: downloads.watch_dir,
+          ...(options?.onComplete === undefined ? {} : { on_complete: { program: options.onComplete.program } }),
+        }),
+        'application/json',
+      ),
     devices: () => json(DEVICES, 'GET'),
     addDevice: (name, publicKey) =>
       json(DEVICES, 'POST', JSON.stringify({ name, public_key: publicKey }), 'application/json'),

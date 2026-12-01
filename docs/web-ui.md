@@ -240,14 +240,184 @@ creates parent folders, and a name that already exists is refused. The server al
 
 ## Settings
 
-The `Settings` button in the header opens the Settings screen; `Back to torrents` returns to the list, and
-so does the browser's back button or a phone's back gesture. It has three sections.
+The `Settings` button in the header opens the Settings page; `Back to torrents` stays at the top of it and
+returns to the list, and so does the browser's back button or a phone's back gesture.
 
-### Server
+The page shows one section at a time. A list of sections is on the left, in groups: `Torrents` (Downloads, Speed, Proxy, Seeding, Connection, Privacy, Advanced),
+`Access` (Devices, Keyboard shortcuts) and, in the desktop app only, `This app` (Window, Serve the web UI,
+Instances). Pick a section with a click, `Enter` or `Space` and its heading is focused; the arrow keys (`Home` and
+`End` go to the first and last) move through the list and open each section as they go, but keep the focus
+on the list, so you can keep going. A section that is not built yet is not listed. The page opens on the
+last section you used, and on Downloads the first time. On a phone the list becomes a `Jump to` menu at the top.
 
-The five server settings are `Download limit KiB/s`, `Upload limit KiB/s`, `Active downloads`,
-`Active seeds` and `Active total`. The rates are in KiB/s, and 0 or an empty field means unlimited.
-`Save` applies them to the running server.
+Each section has its own `Save`. If you leave a section that holds changes (by picking another section,
+pressing `Back to torrents`, pressing the header's button that asks for the torrent list back, using the
+browser's back button or closing the tab), the page asks `You have unsaved changes in <Section>.`:
+`Save changes` saves them and goes on, `Discard changes` drops them, and `Escape` closes the question and
+keeps you where you were.
+
+### Downloads
+
+The section has the settings that say what happens to a torrent once it is added: `Default folder` (where
+finished files go), `Unfinished folder` (a folder a torrent works in until it is whole, switched on with `Use
+an unfinished folder`), `Start torrents paused`, `Watch folder` (a folder whose `.torrent` files are picked
+up as they land, switched on with `Use a watch folder`) and `Run a program on completion`. Each folder is
+chosen with the same folder picker as the Add dialog, on the folders the server allows, so there is no box to
+type a path into. `Save` writes the section to the server's `config.yaml`; when the server refuses it (the
+unfinished folder is the same as the default folder, a folder outside the allowed ones) the reason is shown
+under the form and everything you typed is kept. A watch folder or a program the server could not use shows
+the server's reason under its field.
+
+The program is the one setting a browser cannot change. On a server it is read only from `config.yaml`, so
+the page shows the configured path (or `None`) with `Set in the server's config file` and has no field for
+it. Only the desktop app's `This computer` view, which talks to its own engine with the secret it started
+it with, can name the program, and there it is a text field. A save sends the program only when you changed
+it. The program is started with the torrent's name and folder as two separate arguments and is not waited
+for.
+
+The Add dialog starts from the same section: `Start paused` is ticked when `Start torrents paused` is on,
+and the folder tree starts in the `Default folder`; you can still change both for one torrent. On a server
+older than the settings routes the dialog keeps its earlier start (unticked, and the first folder the server
+allows).
+
+### Speed
+
+The five speed settings are `Download limit KiB/s` and `Upload limit KiB/s`, then, under `Queue`, `Active
+downloads`, `Active seeds` and `Active total`. The rates are in KiB/s, and 0 or an empty field means
+unlimited. `Save` applies them to the running server and writes them to the server's `config.yaml`, so they
+are there again the next time it starts. While the alternative limits are on, the two rates are written to
+`config.yaml` but the engine stays under the alternative pair until the limits are switched off; the queue
+counts apply at once either way. A server older than this page answers without a settings route: the
+section then says `This server is too old to change its settings here. Update it to change them.` and
+still saves the same five numbers through the engine's own routes.
+
+Under `Queue`, a server that has them carries a second pair of limits, under `Alternative limits`:
+`Alternative download limit KiB/s` and `Alternative upload limit KiB/s`, in KiB/s with 0 or an empty field
+meaning unlimited. Under `Schedule`, `Switch on a schedule` decides whether the window below it moves the
+switch on its own, and the window is `From` and `To` (times of day, `HH:MM`) and the seven day checkboxes,
+`Mon` to `Sun`. The times are the local time of the machine the engine runs on, and a window that ends
+before it starts belongs to the day it starts on; equal times cover the whole listed day. `Save` sends only
+what changed: the speed request when the normal half changed, the alternative request when the alternative
+half changed, the speed request first when both changed. A `From` or `To` that is not a time from 00:00 to 23:59 is refused
+in the form with `Write the time as HH:MM, from 00:00 to 23:59.`, and a schedule with no day checked with
+`Choose at least one day.`, with nothing sent. The switch itself is not in the form: it is the
+header's `Use alternative limits` button, which shows `Alternative limits on` while the alternative pair is
+in force, and it is re-read every 60 seconds and after a click. A server without the alternative limits has
+no `Alternative limits` and no `Schedule` block, and no toggle in the header; saving Speed works as before.
+
+### Proxy
+
+`Proxy type` is `None`, `HTTP` or `SOCKS5`. With a proxy, `Host`, `Port`, an optional `User name` and `Password` follow; with `None`
+they are hidden and `Save` removes the proxy. While a proxy is set, every connection goes through it, so incoming connections,
+port forwarding and local peer discovery are off, and an HTTP proxy also turns off the DHT, uTP and UDP trackers; the section says
+so under the fields. `Save` switches the running engine to the new setting at once and writes it to the server's `config.yaml`.
+
+The password is never shown or filled in. When one is stored the field says `saved`; leave it alone to keep it, type to replace it,
+or press `Clear password` to remove it. The server keeps a stored password only for the same host and port, so after you edit
+either one the field asks `Enter the password again when the proxy's host or port changes.` and `Save` stays off until you type
+the password or choose `Clear password`. Changing only the type or the user name keeps `saved`. Where there is no system
+keychain the section adds `This system has no keychain, so the proxy password is kept in config.yaml.`
+
+A proxy that cannot be reached, or that refuses the login, is said at the top of the section (`Can't reach the proxy`, with the
+reason) and in a button in the header of the torrent list that opens this section. `This proxy does not relay UDP, so the DHT and
+UDP trackers are off` is shown when the proxy answers TCP only. When the server refuses a change, its reason is shown under the
+form and what you typed is kept. On an engine bound to a network interface that cannot take the new proxy yet, the save is
+kept: the section shows the server's line (`Saved, but ...`), the form shows what was saved, and nothing is sent until the
+engine can apply it. A server older than the proxy setting says `This server is too old to change its settings
+here. Update it to change them.`
+
+### Seeding
+
+`Stop seeding at ratio` is the share ratio at which a torrent stops seeding: a plain number from 0 to 9999, or an empty
+field for no limit. `Stop seeding after minutes` is the seeding time in minutes at which a torrent stops seeding: a
+whole number from 1 to 525600, or an empty field for no limit. `0` is not no limit for either one. `When a limit is
+reached` says what happens: `Pause the torrent`, the engine pauses the torrent and nothing else is done, or `Remove the
+torrent, keep its files`, the torrent is removed and its files are kept. The line under the fields says
+`Limits apply to queued torrents, not to ones you started by force.`: Limits apply to torrents the queue manages. A torrent you start by force, or resume by hand after a limit paused it, seeds on past the limit. `Save` applies the limits to the running engine and writes them to the server's `config.yaml`, so the next run
+starts under the same limits.
+
+A field that is not a plain number is refused in the form, with nothing sent and the typed text kept: `The ratio must be
+a number from 0 to 9999.` and `The seeding time must be from 1 to 525600 minutes.` A refusal the server gives is shown
+under the form with the server's own words and what you typed is kept. A server older than the seeding setting says
+`This server is too old to change its settings here. Update it to change them.`
+
+### Connection
+
+`Listening port` is the port the engine listens on for incoming peers, a number from 1 to 65535. With `Use a random port on each
+start` on, each start draws a port from 49152 to 65535 instead and the field keeps the port you wrote; turning it on takes effect at
+the next start, turning it off moves the engine to `Listening port` at once. When the engine listens on another port than the one
+saved, the section says `Port in use now: <N>` under the field. `Forward the port with UPnP` and `Forward the port with NAT-PMP`
+ask the router to forward that port. `Maximum connections` is the number of peers across all torrents, from 2 to 10000, and
+`Maximum connections per torrent` the number for one torrent, from 1 to the maximum. `Encryption` is `Preferred` (try an encrypted
+connection and fall back to a plain one), `Forced` (encrypted connections only) or `Disabled`. While a proxy is set the section
+says `While a proxy is set, incoming connections and port forwarding are off.`, and they stay off whatever the switches say.
+
+`Save` applies the section to the running engine without a restart and writes it to the server's `config.yaml`. A number that is
+not a plain whole number in its range is refused in the form with nothing sent: `The port must be a number from 1 to 65535.`,
+`Maximum connections must be from 2 to 10000.` or `Connections per torrent must be from 1 to the maximum connections.` A port
+the engine cannot listen on is refused by the server with `Can't listen on port <N>: <reason>`, and the engine keeps the port it
+had. A refusal the server gives is shown under the form with the server's own words and what you typed is kept. On an engine
+bound to a network interface that cannot take the new settings yet, the save is kept: the section shows the server's line
+(`Saved, but ...`), the form shows what was saved, and nothing is sent until the engine can apply it. The save is also kept when the
+server answers that the section was saved and bound but the engine did not take all of it (`Saved and bound, but ...`). A server older
+than the connection settings says `This server is too old to change its settings here. Update it to change them.`
+
+### Privacy
+
+`DHT`, `Peer exchange` and `Local peer discovery` are the three ways the engine finds peers besides trackers. A switch that
+something else keeps off is shown off, cannot be changed, and says why beside it. `Off while a proxy is set` is said only for
+a switch a proxy turns off: local peer discovery under any proxy, and the DHT under an HTTP proxy or a SOCKS5 proxy that does
+not relay UDP; a proxy never turns off peer exchange. `Off while a network interface is set` is said for local peer discovery
+with no proxy set, since it does not run while traffic is bound to an interface. Every other switch kept off says `Off for
+this run`: the running engine has it off for another reason, a debug run started with `--offline` until the server stops,
+any other reason until the section is saved again. What you saved comes back when the reason goes away, and
+saving the section keeps it.
+
+`Network interface` is `Any` or one of the interfaces the engine's machine has, for a VPN for example. The line under it says
+`Traffic leaves only through this interface. Names are still looked up by the system.`: the engine sends only from that
+interface's addresses, the system's routing still decides where a packet goes, and host names are still resolved by the system's
+own resolver. While the interface is missing or down nothing is sent at all, never through another interface, and the section
+says `Waiting for <interface>: no traffic until it is back`. A saved interface that is away stays selected: saving the other
+privacy settings keeps it, and no traffic flows until it is back. Choosing `Any` and saving unbinds. A name that is not the
+saved one and is not on the engine's machine is refused.
+
+`Blocklist` takes `File or web address`: an absolute file path on the server (inside the folders it allows) or an `http` or
+`https` address, or an empty field for none. Anything else is refused in the form with `Write a file path or an http or https
+address.`, and a file outside the allowed folders by the server with `Choose a file inside the server's allowed folders.`
+Peers whose address is in the list are refused. The section shows `<N> ranges blocked` and `<N> lines skipped` for the list in
+force, and `Can't load the blocklist: <reason>` when the last load failed (the previous list then stays in force). The list is
+loaded when the section is saved with a new source, which happens after the save answers, so the section reads the settings
+again every 2 seconds until the counts change, for at most about a minute. `Update now` loads the saved source again. The
+button answers once the load is done or after at most 10 seconds, so for a slow web address the counts can appear some seconds
+after it answers: the section keeps reading the settings the same way until they change. [docs/server.md](server.md) has the
+formats and limits a list may have.
+
+`Save` applies the section to the running engine without a restart and writes it to the server's `config.yaml`. When the
+engine cannot use a new interface yet, the save is kept, the section shows the server's line saying nothing is sent until it
+can, and the form shows what was saved. The same holds when the server answers that the interface was bound and saved but the
+engine did not take all of the change (its line starts with `Saved and bound`). A server older than the privacy settings says
+`This server is too old to change its settings here. Update it to change them.`, and one older than `Update now` says it in
+place of that button only.
+
+### Advanced
+
+`Disk cache MiB` is the engine's piece cache, up to this many MiB across all torrents: verified pieces wait in memory so
+they reach the disk in fewer, larger writes, and written pieces are kept there to serve peers. Memory use goes up to this
+size whenever the cache fills, while seeding as well as downloading, plus up to 4 pieces per downloading torrent. It is a
+whole number from 0 to 16384. 0 writes every piece as soon as it is verified and turns off the read cache too, which can
+slow downloads to what the disk's write latency allows, so keep it for testing or for a machine very short of memory. `Check files again when a download completes` reads a finished download's data again before it seeds;
+pieces that fail are downloaded again. `Reserve disk space for new torrents` gives each wanted file of a torrent added
+afterwards its full size on disk before the download starts, so a full disk shows then rather than in the middle of the
+download. The recheck and the reserved space each have a cost, which [docs/server.md](server.md) describes with their
+`config.yaml` keys. `Save` applies the section to the running engine without a restart and writes it to the server's
+`config.yaml`.
+
+A cache size that is not a plain whole number from 0 to 16384 is refused in the form, with nothing sent and the typed
+text kept: `The disk cache must be from 0 to 16384 MiB.` A refusal the server gives is shown under the form with the
+server's own words, and so is an engine that did not take the change (the server then puts the file back); either way
+what you typed is kept. A server older than the advanced settings says `This server is too old to change its settings
+here. Update it to change them.` The media player is not here: it belongs to the terminal client, which sets its own in
+its Advanced section.
 
 ### Devices
 

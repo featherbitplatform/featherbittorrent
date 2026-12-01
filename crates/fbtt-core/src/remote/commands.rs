@@ -7,9 +7,11 @@
 use std::path::PathBuf;
 
 use crate::client::{
-    AddSource, Command, DeviceCommand, DirListing, FilePriority, LiveLimits, Notice, TorrentId,
+    AddSource, Command, DeviceCommand, DirListing, FilePriority, LiveLimits, Notice,
+    SettingsChange, SettingsCommand, SettingsState, TorrentId,
 };
 use crate::engine::map::{clean, rate_bytes};
+use crate::remote::bodies::ApiError;
 use crate::remote::routes::{encode, torrent_route};
 use crate::remote::{Backend, map};
 
@@ -34,6 +36,9 @@ impl Backend {
                 self.set_file_priority(&id, file, priority).await;
             }
             Command::SetLimits(limits) => self.set_limits(limits).await,
+            // The switch on the alternative pair, flipped by hand: the route's answer is the whole
+            // view, so the snapshot's switch moves with the server's answer (see [`Self::alt_speed`]).
+            Command::SetAltSpeed(active) => self.alt_speed(active).await,
             // The pane the screen just chose is answered by the read that follows it, so it appears now
             // rather than on the next tick.
             Command::Watch(target) => {
@@ -42,6 +47,10 @@ impl Backend {
             }
             Command::ListDirs(path) => self.dirs = Some(self.list_dirs(path).await),
             Command::Devices(command) => self.devices(command).await,
+            Command::Settings(command) => self.settings(command).await,
+            Command::UpdateBlocklist => self.update_blocklist().await,
+            // The player is this machine's, not the server's: written here, never sent.
+            Command::SavePlayer(player) => self.save_player(player).await,
             // Playing a file: a stream address from the server's token route, checked
             // before it reaches a player, through the relay for a gateway target.
             Command::Stream { id, file } => self.stream(&id, file).await,
@@ -241,4 +250,294 @@ impl Backend {
             }
         }
     }
+
+    /// One [`Command::Settings`]: `GET /api/v1/settings` to load, and the matching `PUT` to save. The
+    /// server's answer to either is the whole view, which is what the next snapshot carries. A server
+    /// older than these routes answers `404`, which is [`SettingsState::Unsupported`] and nothing worse:
+    /// its limits still save through [`Command::SetLimits`].
+    pub(crate) async fn settings(&mut self, command: SettingsCommand) {
+        self.settings_round(command, false).await;
+    }
+
+    /// The same, and with `quiet` an answer that is an error says nothing: the read made on connecting
+    /// is for learning the default folder, not something a person asked for.
+    ///
+    /// The view's paths are the server's own text and are kept raw, because they are values that go back
+    /// to the server; a surface must pass them through [`fbt::display_safe`] when it draws them.
+    pub(crate) async fn settings_round(&mut self, command: SettingsCommand, quiet: bool) {
+        let saving = !matches!(command, SettingsCommand::Load);
+        // A `404` on the alt-speed save names only that route: the switch route beside it answers a
+        // `404` the same way for itself (see [`Self::alt_speed`]), and neither may report Speed,
+        // Downloads and Proxy as "too old" on a server from before the alternative pair, which has
+        // all of those and answers their view without the section.
+        let alt_speed_only = matches!(
+            command,
+            SettingsCommand::Save(
+                SettingsChange::AltSpeed(_)
+                    | SettingsChange::Seeding(_)
+                    | SettingsChange::Connection(_)
+                    | SettingsChange::Privacy(_)
+                    | SettingsChange::Advanced(_)
+            )
+        );
+        // A seeding section that is not a section the app may write is refused before the request is
+        // built: a NaN ratio would go out as `null`, the server would read it as no limit and
+        // answer "Saved.", and the file would lose the limit.
+        if let SettingsCommand::Save(SettingsChange::Seeding(section)) = &command
+            && let Err(problem) = crate::settings::validate_seeding(section)
+        {
+            self.notify(Notice::Error(problem.message().to_owned()));
+            return;
+        }
+        // A connection change is checked the same way: the server refuses a bad one too, but the
+        // answer should not depend on the server having the route, and nothing is sent that the
+        // app may not write.
+        if let SettingsCommand::Save(SettingsChange::Connection(change)) = &command
+            && let Err(problem) = crate::settings::validate_connection(change)
+        {
+            self.notify(Notice::Error(problem.message().to_owned()));
+            return;
+        }
+        // A privacy change can only be checked so far here: whether the interface exists is the
+        // server's machine's question. A name that is empty is no interface on any machine, so it is
+        // refused before it is sent.
+        if let SettingsCommand::Save(SettingsChange::Privacy(change)) = &command
+            && change
+                .interface
+                .as_deref()
+                .is_some_and(|name| name.trim().is_empty())
+        {
+            self.notify(Notice::Error(
+                crate::SettingsProblem::NoSuchInterface.message().to_owned(),
+            ));
+            return;
+        }
+        // The blocklist's source is checked for its shape here (an absolute path or an http or https
+        // address, no login in it); whether a file is inside the allowed folders is the server's question.
+        if let SettingsCommand::Save(SettingsChange::Privacy(change)) = &command
+            && let Err(problem) =
+                crate::settings::validate_blocklist_source(change.blocklist.as_deref())
+        {
+            self.notify(Notice::Error(problem.message().to_owned()));
+            return;
+        }
+        // An Advanced section with a cache over the bound is refused here in the server's words, so the
+        // answer does not depend on the server having the route.
+        if let SettingsCommand::Save(SettingsChange::Advanced(change)) = &command
+            && let Err(problem) = crate::settings::validate_advanced(change)
+        {
+            self.notify(Notice::Error(problem.message().to_owned()));
+            return;
+        }
+        let request = match command {
+            SettingsCommand::Load => self.api.get("/api/v1/settings"),
+            SettingsCommand::Save(SettingsChange::Speed(limits)) => {
+                self.api.put_json("/api/v1/settings/speed", &limits)
+            }
+            SettingsCommand::Save(SettingsChange::Downloads(mut change)) => {
+                // The program is the server's own config file's to hold: a remote client never names it,
+                // whatever the screen handed in, and an absent key keeps what the file has.
+                change.on_complete = None;
+                self.api.put_json("/api/v1/settings/downloads", &change)
+            }
+            // The password travels only when the person typed a new one (`{"set": ..}`); keeping or
+            // clearing it says so instead, and the server's answer says only whether one is saved.
+            SettingsCommand::Save(SettingsChange::Proxy(change)) => {
+                self.api.put_json("/api/v1/settings/proxy", &change)
+            }
+            // Rates and schedule for the alternative pair, in the server's own section shape. The
+            // `active` the body carries is the screen's copy of what it loaded; the route keeps the
+            // server's answer for that, as the switch belongs to its own route (see [`Self::alt_speed`]).
+            SettingsCommand::Save(SettingsChange::AltSpeed(section)) => {
+                self.api.put_json("/api/v1/settings/alt-speed", &section)
+            }
+            // The seeding section, in the server's own shape: the ratio, the minutes and the
+            // action. A server from before this route answers `404`, which the guard above keeps
+            // from marking the whole settings state unsupported.
+            SettingsCommand::Save(SettingsChange::Seeding(section)) => {
+                self.api.put_json("/api/v1/settings/seeding", &section)
+            }
+            // The connection settings, in the server's own shape: the port and the section. A server
+            // from before this route answers `404`, which the guard above keeps from marking the whole
+            // settings state unsupported.
+            SettingsCommand::Save(SettingsChange::Connection(change)) => {
+                self.api.put_json("/api/v1/settings/connection", &change)
+            }
+            // The privacy section, in the server's own shape. A server from before this route answers
+            // `404`, which the guard above keeps from marking the whole settings state unsupported.
+            SettingsCommand::Save(SettingsChange::Privacy(change)) => {
+                self.api.put_json("/api/v1/settings/privacy", &change)
+            }
+            // The Advanced section, in the server's own shape: the cache size and the two switches.
+            // A server from before this route answers `404`, which the guard above keeps from marking
+            // the whole settings state unsupported.
+            SettingsCommand::Save(SettingsChange::Advanced(change)) => {
+                self.api.put_json("/api/v1/settings/advanced", &change)
+            }
+        };
+        match self.api.json::<map::SettingsDto>(request).await {
+            Ok(dto) => {
+                self.loaded_view(dto);
+                if saving {
+                    // The rates this view carries are the file's normal pair, not what the server
+                    // is running under: while the alternative pair is in force the two differ, and
+                    // the live header must show what the engine is under (see
+                    // [`Snapshot::alt_speed`]). A save changes the file, so the next round re-reads
+                    // the live pair from the engine rather than trusting the view's.
+                    self.want_limits = true;
+                    self.notify(Notice::Info("Saved.".to_owned()));
+                }
+                // Where a torrent goes when the add names no folder, and what the snapshot shows as the
+                // default, are the server's own answer, stored by [`Self::loaded_view`].
+            }
+            Err(ApiError::NotFound(_)) => {
+                // The settings routes are absent altogether on a server that predates them; on the
+                // alternative pair's two routes only, this state stays exactly as it was (see the
+                // note on `alt_speed_only` above).
+                if !alt_speed_only {
+                    self.settings = SettingsState::Unsupported;
+                }
+                if saving && !quiet {
+                    self.notify(Notice::Error(TOO_OLD.to_owned()));
+                }
+            }
+            Err(_) if quiet => {}
+            Err(problem) => {
+                // Only an answer of the server's can be a save that stands: a lost link or a refused
+                // credential gets no second request, which would only make the next command wait.
+                let answered = matches!(problem, ApiError::Answer(_));
+                self.notify(problem.notice());
+                // A save the server answered with an error may still stand (`interface_not_applied`,
+                // a `saved_partly` line: file, memory and engine all moved). A quiet read follows, so
+                // this view is the server's own, as the local backend's is; a failed read says nothing.
+                if saving
+                    && answered
+                    && let Ok(dto) = self
+                        .api
+                        .json::<map::SettingsDto>(self.api.get("/api/v1/settings"))
+                        .await
+                {
+                    self.loaded_view(dto);
+                    self.want_limits = true;
+                }
+            }
+        }
+    }
+
+    /// Stores one answer of the settings routes: both complaint lines are the server's text about
+    /// its own disk and get cleaned, the answer about the alternative pair's key decides whether
+    /// this server knows the switch at all (see [`Snapshot::alt_speed`]), and the view's default
+    /// folder becomes what this client adds to. Every read or save whose reply is the whole view
+    /// ends here ([`Self::settings_round`], [`Self::alt_speed`]).
+    fn loaded_view(&mut self, dto: map::SettingsDto) {
+        let mut view = dto.view;
+        view.downloads.watch_problem = view.downloads.watch_problem.map(|line| clean(&line));
+        view.downloads.on_complete_problem =
+            view.downloads.on_complete_problem.map(|line| clean(&line));
+        // The interface names and the blocklist's complaint are the server's machine's text. The
+        // configured name is cleaned the same way as the list's, so it is found in it.
+        view.privacy.interface = view.privacy.interface.map(|name| clean(&name));
+        view.privacy.interfaces = view
+            .privacy
+            .interfaces
+            .iter()
+            .map(|name| clean(name))
+            .collect();
+        view.privacy.blocklist_state.problem = view
+            .privacy
+            .blocklist_state
+            .problem
+            .map(|line| clean(&line));
+        // An absent key means this server's view has no alternative pair, so the switch is not
+        // known here - not off, and not to be guessed - and the 60 s watch has nothing to keep
+        // current on such a server (see [`Self::poll_alt_speed`]).
+        self.alt_speed_known = dto.alt_speed.is_some();
+        view.alt_speed = dto.alt_speed.unwrap_or_default();
+        self.default_dir = view.downloads.default_dir.clone();
+        self.settings = SettingsState::Loaded(view);
+    }
+
+    /// The media player this TUI starts a file in, saved into this machine's own `config.yaml`: checked
+    /// with the rule a file is read with, written on the blocking pool through the same edit every
+    /// save makes, and carried by the next snapshot. Only `player:` changes: every key the file had is
+    /// kept, keys it did not have and that are at their default are not added (so a machine with no
+    /// file yet gets one holding only the player, and it stays that small), and a file that cannot be
+    /// read is left as it is with its problem as the answer. The server is never asked
+    /// anything: a player is the machine's that runs it, not the library's.
+    pub(crate) async fn save_player(&mut self, player: crate::config::PlayerConfig) {
+        if let Some(problem) = crate::config::player_problem(&player) {
+            self.notify(Notice::Error(problem));
+            return;
+        }
+        let Some(paths) = self.paths.clone() else {
+            self.notify(Notice::Error(NO_CONFIG_HERE.to_owned()));
+            return;
+        };
+        let saved = player.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            crate::Config::edit_file(&paths, None, move |config| {
+                config.player = saved;
+                Ok(())
+            })
+        })
+        .await;
+        match written {
+            Ok(Ok(())) => {
+                self.player = player;
+                self.notify(Notice::Info("Saved.".to_owned()));
+            }
+            Ok(Err(problem)) => self.notify(Notice::Error(clean(&problem))),
+            Err(joined) => self.notify(Notice::Error(clean(&format!(
+                "the config could not be written: {joined}"
+            )))),
+        }
+    }
+
+    /// Update now: `POST /api/v1/settings/blocklist/update`, whose answer is the whole view with the
+    /// load's result in `privacy.blocklist_state` (or the state before it, when the load outlasts the
+    /// route's wait; the next settings read carries it then). A `404` names only this route: a server
+    /// from before the blocklist says so, and the settings state stays as it is.
+    pub(crate) async fn update_blocklist(&mut self) {
+        let request = self.api.post("/api/v1/settings/blocklist/update");
+        match self.api.json::<map::SettingsDto>(request).await {
+            Ok(dto) => self.loaded_view(dto),
+            Err(ApiError::NotFound(_)) => self.notify(Notice::Error(TOO_OLD.to_owned())),
+            Err(problem) => self.notify(problem.notice()),
+        }
+    }
+
+    /// Turn the server's alternative pair on or off: `PUT /api/v1/settings/alt-speed/active`, a
+    /// body that is just the answer, and whose reply is the whole view like every other save on
+    /// this server - so the switch on the snapshot and the copy of the section on the screen land
+    /// on the server's answer together, the same event a hand on a local run produces. The engine
+    /// moves under the other pair with the switch, and that is not what the view's `speed` says,
+    /// so this asks the next round to re-read it (see [`Self::settings_round`]'s save arm).
+    ///
+    /// A `404` here names only this route: the settings routes it sits beside may well be there -
+    /// a server from before the switch has all of them and answers their view without the
+    /// section - so the settings state stays as it is and the line is the plain complaint.
+    pub(crate) async fn alt_speed(&mut self, active: bool) {
+        let request = self.api.put_json(
+            "/api/v1/settings/alt-speed/active",
+            &map::AltSpeedActive { active },
+        );
+        match self.api.json::<map::SettingsDto>(request).await {
+            Ok(dto) => {
+                self.loaded_view(dto);
+                self.want_limits = true;
+            }
+            Err(ApiError::NotFound(_)) => self.notify(Notice::Error(TOO_OLD.to_owned())),
+            Err(problem) => self.notify(problem.notice()),
+        }
+    }
 }
+
+/// What a save answers when the route it asked for is not on this server: said in the plan's own
+/// words.
+const TOO_OLD: &str =
+    "This server is too old to change its settings here. Update it to change them.";
+
+/// What a player save answers on a connection started without this machine's paths
+/// ([`crate::RemoteBackend::start`]): there is no `config.yaml` here to write it into.
+const NO_CONFIG_HERE: &str =
+    "This connection has no config file on this machine to save the player in.";

@@ -15,9 +15,10 @@
 //!   the only message that task answers to is its stop signal going away - which happens by itself when
 //!   the [`Server`] is dropped, so a run that forgets to shut down still ends with the state written.
 //!
-//! The engine settings come from [`Config::session_settings`]; [`Server::start_with_settings`] takes
-//! them as an argument instead, which is how a test - or the binary's debug-only offline mode - keeps
-//! every socket where the caller put it.
+//! The engine settings come from [`Config::settings_before_proxy`], with the config's `proxy:` applied
+//! when the engine starts; [`Server::start_with_settings`] takes them as an argument instead, which is how
+//! a test - or the binary's debug-only offline mode - keeps every socket where the caller put it. The
+//! settings as handed in are kept as the base a proxy changed at runtime is derived over.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -26,8 +27,9 @@ use std::time::Duration;
 
 use fbt::{SessionError, Settings};
 use fbt_api::{ApiConfig, ApiError, ApiServer, Auth};
+use fbtt_core::downloads::Automation;
 use fbtt_core::engine::SAVE_EVERY;
-use fbtt_core::{Config, Engine, LibraryLock, Notice, Paths};
+use fbtt_core::{Config, Engine, EngineOptions, LibraryLock, Notice, Paths};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -95,16 +97,56 @@ pub struct DesktopAccess {
     /// accept the launch secret alone. `true`: serve the config's `server` section exactly as
     /// [`Server::start`] does, and accept the launch secret beside its logins.
     pub expose: bool,
+    /// Where the proxy password is kept instead of `config.yaml`: the system keychain the app files its
+    /// passwords in. With one that is [`available`](ProxyPasswordStore::available), the engine starts on
+    /// the password it holds, a proxy save writes the password there and never into the file, and the
+    /// view says `keychain`. With one that is not, the password stays in `config.yaml` as for the CLI and
+    /// the view says `unavailable`. `None` is a server with no keychain at all (the view says
+    /// `config_file`).
+    ///
+    /// Every call goes through one [`KeychainWorker`](crate::KeychainWorker), in order, the app's own
+    /// start included, so a call that runs late never lands after one handed in behind it.
+    pub proxy_password: Option<Arc<crate::KeychainWorker>>,
 }
 
 impl std::fmt::Debug for DesktopAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never the secret: a `Debug` printing ends up beside a panic message.
+        // Never the secret: a `Debug` printing ends up beside a panic message. Nor the store: only
+        // whether there is one that saves.
         f.debug_struct("DesktopAccess")
             .field("origins", &self.origins)
             .field("expose", &self.expose)
+            .field(
+                "proxy_password_store",
+                &self.proxy_password.as_ref().map(|store| store.available()),
+            )
             .finish_non_exhaustive()
     }
+}
+
+/// The one place the desktop app keeps This computer's proxy password: the system keychain, behind this
+/// trait so a test answers from memory and never wakes the real store.
+///
+/// The password never leaves the process through it: nothing here is logged, and an implementation's
+/// `Debug`, if it has one, must not print what it holds. The errors are one line to show, and carry no
+/// password.
+pub trait ProxyPasswordStore: Send + Sync {
+    /// The password saved, or `None` when there is none or the store would not say.
+    fn get(&self) -> Option<String>;
+    /// Saves `password`, replacing whatever was there.
+    ///
+    /// # Errors
+    ///
+    /// The line to show when the store did not save it.
+    fn set(&self, password: &str) -> Result<(), String>;
+    /// Takes the password out. Nothing saved is already done.
+    ///
+    /// # Errors
+    ///
+    /// The line to show when the store did not take it out.
+    fn clear(&self) -> Result<(), String>;
+    /// Whether this system has a store to save in at all.
+    fn available(&self) -> bool;
 }
 
 /// A running featherbittorrent server: the library, the API and the save in between them.
@@ -126,6 +168,31 @@ pub struct Server {
     stop: mpsc::Sender<()>,
     /// The task that owns the engine. Its answer is the last save's failure, if it had one.
     saving: JoinHandle<Result<(), String>>,
+    /// The loop that keeps the alternative pair to its window, started beside the engine
+    /// ([`fbtt_core::alt_speed`]). Aborted first in [`shutdown`](Self::shutdown): a flip must not land on a
+    /// session that is being written out, and the next start recomputes the window's answer from the clock
+    /// on its first reading anyway.
+    alt_speed: JoinHandle<()>,
+    /// The task that acts on the seeding limits, started beside the automation
+    /// ([`fbtt_core::seeding`]). Aborted with the scheduler in [`shutdown`](Self::shutdown): a removal
+    /// it is about to make must not land on a session that is being written out, and the next start
+    /// recomputes nothing - the limits are the file's, and the task is only the one that acts on them.
+    seeding: JoinHandle<()>,
+    /// The task that turns the loop's edges into writes ([`routes::set_alt_speed_active`]). Awaited after the
+    /// loop is aborted, because an edge already on its way has to finish writing before the engine is saved -
+    /// and it ends on its own once the loop's sender is gone, so this cannot wait on anything that is not
+    /// already running.
+    alt_edges: JoinHandle<()>,
+    /// The interface watcher ([`fbtt_core::interfaces::spawn_watcher`]): it lists the machine's
+    /// interfaces every few seconds. Aborted and awaited in [`shutdown`](Self::shutdown) beside the
+    /// seeding task.
+    watcher: JoinHandle<()>,
+    /// The task that applies the watcher's lists through [`routes::Shared::rebind`], under the config
+    /// lock. Awaited after the watcher is aborted; it ends by itself once the watcher's sender is gone.
+    rebinding: JoinHandle<()>,
+    /// The blocklist loader ([`fbtt_core::blocklist::Blocklist::spawn`]). Aborted and awaited in
+    /// [`shutdown`](Self::shutdown) beside the watcher, so no filter lands on a session being written out.
+    blocklist: JoinHandle<()>,
 }
 
 impl Server {
@@ -148,7 +215,15 @@ impl Server {
         paths: &Paths,
         lock: LibraryLock,
     ) -> Result<Self, ServerError> {
-        Self::build(config.session_settings(), config, paths, lock, None).await
+        Self::build(
+            config.settings_before_proxy(),
+            config,
+            paths,
+            lock,
+            None,
+            EngineOptions::default(),
+        )
+        .await
     }
 
     /// [`start`](Self::start) with the engine's settings given rather than taken from the config.
@@ -158,7 +233,12 @@ impl Server {
     /// serve` uses it for its debug-only offline mode - every socket on loopback, no DHT, no multicast -
     /// and a test uses it for the same reason on a bigger scale, keeping one run's traffic inside the
     /// machine while still serving the same config file. [`start`](Self::start) is this call with
-    /// [`Config::session_settings`] handed to it, which is what a normal run wants.
+    /// [`Config::settings_before_proxy`] handed to it, which is what a normal run wants.
+    ///
+    /// The config's `proxy:` is applied to `settings` when the engine starts, whatever they say: hand in
+    /// the settings before the proxy, because they are what a proxy removed over the API goes back to.
+    ///
+    /// Seed limits set on the settings passed in are ignored: the config's seeding section decides, and is applied once the seeding task is subscribed.
     ///
     /// # Errors
     ///
@@ -169,7 +249,63 @@ impl Server {
         paths: &Paths,
         lock: LibraryLock,
     ) -> Result<Self, ServerError> {
-        Self::build(settings, config, paths, lock, None).await
+        Self::build(
+            settings,
+            config,
+            paths,
+            lock,
+            None,
+            EngineOptions::default(),
+        )
+        .await
+    }
+
+    /// [`start_with_settings`](Self::start_with_settings) with the run's options: `serve --offline`
+    /// (discovery and port forwarding off and every socket on loopback, over every saved setting and on
+    /// every later change), and where the interface list comes from. `serve` starts here in every build,
+    /// with `offline` false in a release build.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`start`](Self::start).
+    pub async fn start_with_options(
+        settings: Settings,
+        config: Config,
+        paths: &Paths,
+        lock: LibraryLock,
+        options: EngineOptions,
+    ) -> Result<Self, ServerError> {
+        Self::build(settings, config, paths, lock, None, options).await
+    }
+
+    /// [`start_with_settings`](Self::start_with_settings) with the alt-speed scheduler's tick and
+    /// clock given to it as well: what a schedule test needs in order to drive a window on a clock
+    /// it moves and never read the machine's own wall while that window is enabled. The engine's
+    /// settings, the config and everything else are exactly as the plain start has them. Only the
+    /// `test-support` feature compiles it in (see [`fbtt_core::alt_speed::spawn`]).
+    #[cfg(feature = "test-support")]
+    pub async fn start_with_clock<C>(
+        settings: Settings,
+        config: Config,
+        paths: &Paths,
+        lock: LibraryLock,
+        tick: Duration,
+        clock: C,
+    ) -> Result<Self, ServerError>
+    where
+        C: Fn() -> (fbtt_core::Day, fbtt_core::ClockTime) + Send + 'static,
+    {
+        Self::build_with_clock(
+            settings,
+            config,
+            paths,
+            lock,
+            None,
+            tick,
+            clock,
+            EngineOptions::default(),
+        )
+        .await
     }
 
     /// The engine the desktop app starts for its own window: [`start_with_settings`](Self::start_with_settings)
@@ -192,22 +328,83 @@ impl Server {
         lock: LibraryLock,
         access: DesktopAccess,
     ) -> Result<Self, ServerError> {
+        Self::start_desktop_with_options(
+            settings,
+            config,
+            paths,
+            lock,
+            access,
+            EngineOptions::default(),
+        )
+        .await
+    }
+
+    /// [`start_desktop`](Self::start_desktop) with the run's options: what the desktop app's tests start
+    /// on, `offline` on, so every save they make keeps discovery and port forwarding off and every socket
+    /// on loopback, as `serve --offline` does.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`start_desktop`](Self::start_desktop).
+    pub async fn start_desktop_with_options(
+        settings: Settings,
+        config: Config,
+        paths: &Paths,
+        lock: LibraryLock,
+        access: DesktopAccess,
+        options: EngineOptions,
+    ) -> Result<Self, ServerError> {
         // Checked before anything starts. Counted in characters, as the secret is text; the app's own is
         // ASCII, so this is its byte length too.
         if access.launch_secret.chars().count() < MIN_LAUNCH_SECRET_CHARS {
             return Err(ServerError::LaunchSecret);
         }
-        Self::build(settings, config, paths, lock, Some(access)).await
+        Self::build(settings, config, paths, lock, Some(access), options).await
     }
 
-    /// The three starts, which differ only in where the settings came from and in the desktop access.
+    /// The three starts, which differ only in where the settings came from and in the desktop
+    /// access - all of them with the production scheduler tick and clock, one minute and the
+    /// machine's own clock (see [`build_with_clock`]).
     async fn build(
         settings: Settings,
         config: Config,
         paths: &Paths,
         lock: LibraryLock,
         desktop: Option<DesktopAccess>,
+        options: EngineOptions,
     ) -> Result<Self, ServerError> {
+        Self::build_with_clock(
+            settings,
+            config,
+            paths,
+            lock,
+            desktop,
+            fbtt_core::alt_speed::SCHEDULER_TICK,
+            fbtt_core::alt_speed::clock_now,
+            options,
+        )
+        .await
+    }
+
+    /// The three starts, plus the alt-speed scheduler's tick and clock: production hands in one
+    /// minute and [`fbtt_core::alt_speed::clock_now`], and the `test-support` constructor starts a
+    /// server on a test's short tick and moving clock, so schedule edges land on the next reading
+    /// rather than on the next real minute (see [`fbtt_core::alt_speed::spawn`]).
+    // Each argument is one thing a start hands over once.
+    #[allow(clippy::too_many_arguments)]
+    async fn build_with_clock<C>(
+        settings: Settings,
+        config: Config,
+        paths: &Paths,
+        lock: LibraryLock,
+        desktop: Option<DesktopAccess>,
+        tick: Duration,
+        clock: C,
+        options: EngineOptions,
+    ) -> Result<Self, ServerError>
+    where
+        C: Fn() -> (fbtt_core::Day, fbtt_core::ClockTime) + Send + 'static,
+    {
         // The section this server was started from. A config with none is not a contradiction: `serve`
         // only gets here once something chose to serve, but a caller that hands its own settings (a test,
         // or a run serving a library somewhere other than where its config points) may hand a config that
@@ -231,6 +428,9 @@ impl Server {
                 cors_origins.push(origin.clone());
             }
         }
+        let proxy_password = desktop
+            .as_ref()
+            .and_then(|access| access.proxy_password.clone());
         let launch = desktop.map(|access| (access.launch_secret, !access.expose));
         // No password is taken on the secret-only engine: its login routes are not there.
         let passwords_in_use = !secret_only && !server.auth.users.is_empty();
@@ -260,6 +460,56 @@ impl Server {
             None
         };
 
+        // The settings as handed in are the base a proxy saved at runtime is derived over, so removing it
+        // brings back what this run started on; the engine starts on them with the config's proxy applied,
+        // whatever the caller did, so a run never starts direct on a config that names a proxy.
+        let base_settings = settings.clone();
+        let mut settings = settings;
+        // On the desktop app's engine the file holds no password: the keychain's is the one the engine
+        // logs in with, asked under a deadline. A password the file still holds (one the keychain
+        // would not take at the app's start) is used as it is. A SOCKS5 login with no password to hand
+        // (the keychain lost it, or is out of reach this run) cannot be handed to the engine, so the
+        // engine starts on the proxy with no login: the proxy refuses it, the Proxy section says so, and
+        // the password can be typed again. Never direct.
+        let mut proxy = config.proxy.clone();
+        if let (Some(setting), Some(store)) = (proxy.as_mut(), proxy_password.as_ref())
+            && setting.password.as_deref().is_none_or(str::is_empty)
+        {
+            // A keychain that does not answer in time is no password at hand, not a start that waits.
+            if store.available() {
+                setting.password = match store.get().await {
+                    Ok(password) => password,
+                    Err(problem) => {
+                        tracing::warn!("{}", problem.message());
+                        None
+                    }
+                };
+            }
+            if setting.validate().is_err() && setting.validate_password_elsewhere().is_ok() {
+                tracing::warn!(
+                    "no proxy password is at hand; the proxy is used with no login until one is saved"
+                );
+                setting.username = None;
+            }
+        }
+        // The overrides in the one order every path uses ([`fbtt_core::engine_network`]): the interface
+        // binding from the list the machine has now, the proxy, then `--offline`. A configured interface
+        // that is missing binds the engine to nothing: the server starts and sends nothing.
+        let interfaces = Arc::clone(options.interfaces());
+        let list = fbtt_core::interfaces::list_now(&interfaces).await;
+        let binding = fbtt_core::Binding::resolve(config.privacy.interface.as_deref(), &list);
+        settings.set_network(fbtt_core::engine_network(
+            &base_settings,
+            &binding,
+            proxy.as_ref(),
+            options.offline,
+        ));
+        if let Some(name) = binding.name.as_deref()
+            && !binding.up()
+        {
+            tracing::warn!("{}", fbtt_core::interfaces::waiting_for(name));
+        }
+        settings.set_seed_limits(fbt::SeedLimits::default());
         let (mut engine, start_problems) = Engine::start(settings, paths, lock)
             .await
             .map_err(ServerError::Engine)?;
@@ -269,24 +519,132 @@ impl Server {
             warn_notice(&problem);
         }
 
+        // Per-torrent reports from the saves this task makes: a torrent whose resume data would not come
+        // back is worth a line every time it is left out, and the queue is bounded on purpose - the save
+        // must not wait on a log that has stopped keeping up. The downloads automation reports on the
+        // same queue, so it is made here, once, and both of them are handed a handle on it.
+        let (reports, reading_reports) = mpsc::channel::<Notice>(REPORTS);
+        engine.report_to(reports.clone());
+        // The unfinished folder, the watch folder and the program a finished torrent runs, beside the
+        // engine this server serves. `editable` is false: a server reads the program from its own
+        // `config.yaml` and a browser has no business naming a program to run on the machine it is only
+        // visiting (see `OnCompleteView`). The handle goes to the routes so the settings they answer with
+        // can carry what went wrong with these two things (Task A3), and `shutdown` stops it.
+        // The seeding action, beside the automation: it reads the action from the channel this
+        // run writes after every successful save, and reports on the same queue the automation
+        // and the engine report on. It is spawned before the automation, which takes the sender
+        // that reports on this queue - the seeding task gets its own clone.
+        let (seeding_tx, seeding_rx) = tokio::sync::watch::channel(config.seeding.clone());
+        let seeding =
+            fbtt_core::seeding::spawn(engine.session().clone(), seeding_rx, reports.clone());
+        // The limits are applied after the seeding task subscribes, so no torrent reaches a limit unseen.
+        if let Err(e) = engine.session().set_seed_limits(config.seeding.limits()) {
+            tracing::warn!("the seeding limits could not be applied: {e}");
+        }
+
+        let automation = Automation::spawn(
+            engine.session().clone(),
+            config.download_dir.clone(),
+            config.downloads.clone(),
+            false,
+            reports,
+        );
+
+        // The alternative pair's window, kept by a loop beside the engine: it reads the clock once a minute,
+        // and when the window's answer differs from the one it computed last it hands over the answer rather
+        // than acting on it itself. Both channels are unbounded because the loop sends at most one edge a
+        // minute and a settings save one window, and the task on the other end of each reads everything it
+        // is given (see [`fbtt_core::alt_speed`]). The loop starts from this run's own file: its window, and
+        // the switch as the file has it, so a run that comes up inside an open window is under the
+        // alternative pair from its first reading rather than a minute into it.
+        let (alt_edges_tx, alt_edges_rx) = mpsc::unbounded_channel();
+        let (alt_updates_tx, alt_updates_rx) = mpsc::unbounded_channel();
+        let alt_start = (config.alt_speed.schedule.clone(), config.alt_speed.active);
+        let alt_speed = fbtt_core::alt_speed::spawn(
+            alt_start.0,
+            alt_start.1,
+            tick,
+            clock,
+            alt_updates_rx,
+            fbtt_core::alt_speed::edge_sender(alt_edges_tx),
+        );
+
         // What the routes know, built on the library they answer about: the torrent routes - the one that
         // hands out an address to stream a file from included - read the same session fbt-api is handed
         // below, and every clone of a session is the same session. It comes after the engine for that
         // reason: a route cannot be given a library that does not exist yet.
+        // The blocklist loader, on the same session. A file source must be inside the folders this server
+        // serves, checked again at every load, links followed.
+        let roots_for_blocklist: Arc<[fs::Root]> = roots.clone().into();
+        let (blocklist, blocklist_task) = fbtt_core::blocklist::Blocklist::spawn(
+            engine.session().clone(),
+            Some(roots_for_blocklist),
+            options.blocklist_exempt(),
+        );
+        let start_blocklist = config.privacy.blocklist.clone();
         let shared = Arc::new(Shared::new(
             config,
             paths.clone(),
             roots,
             dummy_password_hash,
             engine.session().clone(),
+            base_settings,
             launch,
+            proxy_password,
+            proxy,
+            automation,
+            alt_updates_tx,
+            seeding_tx,
+            &options,
+            binding,
+            blocklist,
         ));
+        // The first load, now that the engine is up. A list that fails to load does not stop the start: it
+        // is logged and the state's problem says so.
+        if start_blocklist.is_some() {
+            shared.request_blocklist(start_blocklist);
+        }
 
-        // Per-torrent reports from the saves this task makes: a torrent whose resume data would not come
-        // back is worth a line every time it is left out, and the queue is bounded on purpose - the save
-        // must not wait on a log that has stopped keeping up.
-        let (reports, reading_reports) = mpsc::channel::<Notice>(REPORTS);
-        engine.report_to(reports);
+        // The interface watcher lists; the task below applies each list under the config lock, the way
+        // a save applies, so the two never race. It ends by itself once the watcher (the only sender) is
+        // gone.
+        let (lists_tx, mut lists_rx) = tokio::sync::watch::channel(list);
+        let watcher =
+            fbtt_core::interfaces::spawn_watcher(interfaces, options.watch_every(), lists_tx);
+        // A weak handle: a server dropped without `shutdown` lets go of its state, this task ends at the
+        // next list, and the watcher with it once its receiver is gone.
+        let rebinding = {
+            let shared = Arc::downgrade(&shared);
+            tokio::spawn(async move {
+                while lists_rx.changed().await.is_ok() {
+                    let list = lists_rx.borrow_and_update().clone();
+                    let Some(shared) = shared.upgrade() else {
+                        return;
+                    };
+                    shared.rebind(list).await;
+                }
+            })
+        };
+
+        // An edge the window computed is applied by the same code a hand on the switch drives, through the
+        // same write: the loop never touches the file or the engine itself, so a schedule flip and a browser
+        // flipping the same switch cannot leave the file, the switch and the engine three different answers.
+        // This task ends by itself when the loop is gone, because the loop holds the only other handle on
+        // the queue it sends to.
+        let alt_edges = {
+            let shared = Arc::clone(&shared);
+            tokio::spawn(async move {
+                let mut edges = alt_edges_rx;
+                while let Some(active) = edges.recv().await {
+                    if let Err(problem) = routes::set_alt_speed_active(&shared, active).await {
+                        tracing::warn!(
+                            problem = ?problem,
+                            "the speed schedule could not change the limits"
+                        );
+                    }
+                }
+            })
+        };
 
         // What fbt-api is configured with: our bind address, our authenticator and the same folders this
         // server's own routes may name. `ApiConfig` is non-exhaustive, so its fields are set one by one
@@ -346,6 +704,12 @@ impl Server {
             shared,
             stop,
             saving,
+            alt_speed,
+            seeding,
+            alt_edges,
+            watcher,
+            rebinding,
+            blocklist: blocklist_task,
         })
     }
 
@@ -386,7 +750,7 @@ impl Server {
     /// Stops every Argon2 password check this server starts inside the check, and returns a count of how many
     /// have reached that stopping point since it was armed - a count a test waits on rather than polls, and
     /// releases with [`release_parked_verifies`](Self::release_parked_verifies). The count is arrivals ever,
-    /// not how many are held right now, and it is published in order and only ever rises (see [`VerifyTally`]),
+    /// not how many are held right now, and it is published in order and only ever rises (see `VerifyTally`),
     /// so a test can wait for a check to arrive and read the number back without it moving under it. Only a
     /// test does this, and it is how that test says the bound is real without timing somebody else's hashing:
     /// hold the checks that are holding every permit, hang up on their connections, and see whether anything
@@ -404,22 +768,145 @@ impl Server {
         self.shared.release_parked_verifies();
     }
 
+    /// Stops every change to `config.yaml` this server starts inside the save, and returns a count of how
+    /// many have reached that stopping point since it was armed - a count a test waits on rather than polls,
+    /// and releases with [`release_parked_config_saves`](Self::release_parked_config_saves). The count is
+    /// arrivals ever and only ever rises, like the verify hold's. Only a test does this, and it is how that
+    /// test hangs up on a change partway through and proves the change finishes without the request: the save
+    /// is held where a request is waiting on it, the request is dropped, and what happens next is the thing
+    /// under test. A save stays parked until released even after its request has gone, which is the point.
+    #[cfg(feature = "test-support")]
+    pub fn park_config_saves(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.shared.park_config_saves()
+    }
+
+    /// Lets every save stopped by [`park_config_saves`](Self::park_config_saves) finish, and stops stopping
+    /// the ones that come after. Only a test calls this; without `test-support` there is nothing to stop.
+    #[cfg(feature = "test-support")]
+    pub fn release_parked_config_saves(&self) {
+        self.shared.release_parked_config_saves();
+    }
+
+    /// A count of how many config changes have ended - answered or dropped - rising once for each. A test
+    /// hangs up on a change, waits here until the request is really gone, and only then opens the hold, so
+    /// what it measures next is the change finishing on its own rather than a race with the disconnect
+    /// arriving. Only a test reads this; without `test-support` no change is counted.
+    #[cfg(feature = "test-support")]
+    pub fn config_change_endings(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.shared.config_change_endings()
+    }
+
+    /// The network settings the engine is running under right now: the proxy and the switches it implies.
+    /// Only a test reads this, to see that a proxy saved over the API took hold, and the `Debug` of what it
+    /// returns hides the proxy password (fbt-lib prints it as `***`).
+    #[cfg(feature = "test-support")]
+    pub fn network_settings(&self) -> fbt::NetworkSettings {
+        self.shared.session().network_settings()
+    }
+
+    /// The engine's seeding limits right now, as a test reads them: the limits a save put the run
+    /// under, or the ones the run started with. Only a test reads this.
+    #[cfg(feature = "test-support")]
+    pub fn seed_limits(&self) -> fbt::SeedLimits {
+        self.shared.session().seed_limits()
+    }
+
+    /// Shuts the engine's session down while the server keeps answering, so every engine call after
+    /// this refuses with the session's own "shut down": the one engine refusal a test can cause on
+    /// loopback, used to drive a save's rollback. Only a test calls this.
+    #[cfg(feature = "test-support")]
+    pub async fn shut_engine_down(&self) {
+        self.shared.session().shutdown().await;
+    }
+
+    /// The engine's disk settings right now: the cache size, the allocation mode and the recheck
+    /// switch a save put the run under, or the ones it started with. Only a test reads this.
+    #[cfg(feature = "test-support")]
+    pub fn disk_settings(&self) -> fbt::DiskSettings {
+        self.shared.session().disk_settings()
+    }
+
+    /// The settings this run keeps as its base: what the proxy, connection and privacy saves derive
+    /// the engine's network from, and where a saved Advanced section's disk settings are kept. Only a
+    /// test reads this.
+    #[cfg(feature = "test-support")]
+    pub fn base_settings(&self) -> fbt::Settings {
+        self.shared.base_settings()
+    }
+
+    /// The engine's proxy health right now, in this product's words. Only a test reads this.
+    #[cfg(feature = "test-support")]
+    pub fn proxy_health(&self) -> fbtt_core::ProxyHealth {
+        fbtt_core::proxy::health(self.shared.session())
+    }
+
+    /// The addresses the engine's network stack has bound (its BitTorrent port, not the API's). Only a
+    /// test reads this, to take that port away and make the next network change fail to build.
+    #[cfg(feature = "test-support")]
+    pub fn engine_local_addrs(&self) -> Vec<SocketAddr> {
+        self.shared.session().local_addrs()
+    }
+
+    /// The engine's connection settings right now, as a test reads them: the limits and the encryption
+    /// a save put the run under, or the ones the run started with. Only a test reads this.
+    #[cfg(feature = "test-support")]
+    pub fn connection_settings(&self) -> fbt::ConnectionSettings {
+        self.shared.session().connection_settings()
+    }
+
+    /// The engine's IP filter right now, as a test reads it: what the blocklist last put in force. Only a
+    /// test reads this.
+    #[cfg(feature = "test-support")]
+    pub fn ip_filter(&self) -> fbt::IpFilter {
+        self.shared.session().ip_filter()
+    }
+
     /// Stops serving, saves, and releases the library. Returns once every connection is closed, the last
     /// save has been written or failed to be, and the lock has gone with it - so another
     /// featherbittorrent may start on this library as soon as this returns.
     ///
-    /// The API goes first, for the reason in this module's comment: no handler may still be answering a
-    /// request from a session that is about to be written out. The `Err` is the last save's own failure,
-    /// one line about it; nothing here can fix that, and the library on disk stays the one from before
-    /// this run.
+    /// The downloads automation is told first, so it is not asking this session to move files while that
+    /// session is being written out, and the API goes next, for the reason in this module's comment: no
+    /// handler may still be answering a request from a session that is about to be written out. The
+    /// schedule goes after the API, because the one thing it changes is what a request changes too: with the
+    /// listener closed, the write it is running (or the one it is about to start) is the last one this run
+    /// makes, and awaiting the task that runs it waits for that write to land before the engine is saved.
+    /// The `Err` is the last save's own failure, one line about it; nothing here can fix that, and the
+    /// library on disk stays the one from before this run.
     pub async fn shutdown(self) -> Result<(), String> {
         let Server {
             api,
-            shared: _,
+            shared,
             stop,
             saving,
+            alt_speed,
+            seeding,
+            alt_edges,
+            watcher,
+            rebinding,
+            blocklist,
         } = self;
+        shared.automation().shutdown();
         api.shutdown().await;
+        // The loop goes first, and aborting it takes the only other handle on its edge queue with it: the
+        // task draining that queue sees the queue close, finishes the write it had taken, and stops. A flip
+        // that arrived after this point is not applied to a session being written out, and the next start
+        // asks the clock what the window says anyway.
+        alt_speed.abort();
+        let _ = alt_speed.await;
+        // The seeding task is aborted beside the scheduler for the same reason: it acts on the
+        // same session, and a removal it is about to make must not land while the session is
+        // being saved and closed.
+        seeding.abort();
+        let _ = seeding.await;
+        // The watcher too: nothing rebinds a session being written out. The task applying its lists
+        // finishes the one it took, if any, and ends with the watcher's sender.
+        watcher.abort();
+        let _ = watcher.await;
+        let _ = rebinding.await;
+        blocklist.abort();
+        let _ = blocklist.await;
+        let _ = alt_edges.await;
         // The save task's cue to do the last one. A full queue means it has already been told, or the
         // task is gone; either way the send has nothing to wait for.
         let _ = stop.send(()).await;
