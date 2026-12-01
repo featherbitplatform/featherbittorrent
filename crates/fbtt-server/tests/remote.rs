@@ -1506,9 +1506,7 @@ async fn a_save_that_stands_with_an_error_reloads_the_view_quietly() {
             active_total: None,
         }),
     ))));
-    let problem = text(
-        notice_that(&mut client, |notice| matches!(notice, Notice::Error(_))).await,
-    );
+    let problem = text(notice_that(&mut client, |notice| matches!(notice, Notice::Error(_))).await);
     assert!(
         problem.contains("could not apply"),
         "the save's answer is the server's line: {problem}"

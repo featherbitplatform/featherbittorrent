@@ -599,7 +599,11 @@ async fn a_save_with_the_interface_away_answers_saved_only() {
     );
     assert_eq!(session.network_settings().bind, Some(vec![]));
     let view = privacy_view(&mut client, |view| view.pex).await;
-    assert_eq!(view.interface_up, Some(false), "the view says it is waiting");
+    assert_eq!(
+        view.interface_up,
+        Some(false),
+        "the view says it is waiting"
+    );
 
     shutdown(client, task).await;
 }
