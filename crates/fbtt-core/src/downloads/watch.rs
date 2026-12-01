@@ -74,7 +74,7 @@ fn nonblock_for(os: &str, arch: &str) -> i32 {
 
 /// [`nonblock_for`] for the platform this is running on.
 #[cfg(unix)]
-fn open_nonblock() -> i32 {
+pub(crate) fn open_nonblock() -> i32 {
     nonblock_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 

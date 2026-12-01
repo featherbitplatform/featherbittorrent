@@ -17,7 +17,9 @@
 //!   the only way the automation ever sees an added torrent as whole is by being busy while the engine
 //!   checked its data.
 //! * [`when_the_watch_folder_reads`] changes a candidate between the look that accepted it and the read of
-//!   its bytes, which in one pass are microseconds apart.
+//!   its bytes, which in one pass are microseconds apart. The blocklist's file read
+//!   (`crate::blocklist::read_file`) runs the same hook between its look and its open, keyed by the path
+//!   it opens.
 //!
 //! [`AutomationHandle::park_the_watch_folder`]: super::AutomationHandle::park_the_watch_folder
 
@@ -65,7 +67,8 @@ static REMOVAL_FOR: Mutex<Vec<InfoHashes>> = Mutex::new(Vec::new());
 static REMOVALS_LOST: Mutex<Vec<InfoHashes>> = Mutex::new(Vec::new());
 /// The changes the next reads of candidates are about to find, each armed for its own file. More than one
 /// waits at a time because the tests in one binary run at the same moment, and each arms the file it is
-/// watching; a single slot would let a test that armed last erase the one armed before it.
+/// watching; a single slot would let a test that armed last erase the one armed before it. The blocklist's
+/// file read runs the same hook, keyed by the path it opens.
 static AT_READ: Mutex<Vec<(PathBuf, AtRead)>> = Mutex::new(Vec::new());
 
 /// The two flags one automation's park runs on, held by both the worker and its handle: the request and
@@ -213,7 +216,8 @@ pub fn removal_was_lost(torrent: &InfoHashes) -> bool {
     armed(&REMOVALS_LOST).iter().any(|lost| lost == torrent)
 }
 
-/// Changes `path` the next time the watch folder is about to read it.
+/// Changes `path` the next time the watch folder is about to read it, or the next time the blocklist's
+/// file read (`crate::blocklist::read_file`) is about to open it.
 pub fn when_the_watch_folder_reads(path: PathBuf, what: AtRead) {
     armed(&AT_READ).push((path, what));
 }

@@ -411,17 +411,21 @@ pub(crate) async fn load(
     }
 }
 
-/// Reads a blocklist file: a regular file (not a folder, a device or a pipe), at most
-/// [`fetch::MAX_SOURCE_BYTES`]. With `roots` (a server's allowed folders) it must be inside one of them
-/// as written and again once every link in its path is followed, so a link inside the roots that leads
-/// out is refused. Stops with [`CANCELLED`] once `cancel` is set. Blocks: run it on the blocking pool.
+/// Reads a blocklist file: a regular file, at most [`fetch::MAX_SOURCE_BYTES`]. With `roots` (a
+/// server's allowed folders) it must be inside one of them as written and again once every link in its
+/// path is followed, so a link inside the roots that leads out is refused. The name is looked at, then
+/// opened without waiting, then the open file is asked what it is; under roots it must be the very file
+/// that was looked at. What this does not catch: a folder above the file replaced by a link between the
+/// resolve and the look (the look then follows it, so the identity matches), and a hard link inside the
+/// roots to a file outside them, which no path can tell apart. Stops with [`CANCELLED`] once `cancel` is
+/// set. Blocks: run it on the blocking pool.
 pub fn read_file(
     path: &Path,
     roots: Option<&[Root]>,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
     let outside = || OUTSIDE_ROOTS.to_owned();
-    let target = match roots {
+    let (target, confined) = match roots {
         Some(roots) => {
             if !inside_lexically(roots, path) {
                 return Err(outside());
@@ -432,20 +436,38 @@ pub fn read_file(
             if !inside_resolved(roots, &canonical) {
                 return Err(outside());
             }
-            canonical
+            (canonical, true)
         }
-        None => path.to_path_buf(),
+        None => (path.to_path_buf(), false),
     };
-    // Checked before opening, because opening a pipe for reading waits for a writer.
-    let metadata = std::fs::metadata(&target).map_err(|problem| cannot_read(&problem))?;
-    if !metadata.is_file() {
-        return Err("it is not a regular file".to_owned());
+    // The look. Under roots `target` is a resolved path, so a link at that name now was put there after
+    // it was resolved: the name is looked at as itself. Without roots the path is the person's own and
+    // may be a link to the list, so what it leads to is looked at.
+    let looked_at = if confined {
+        std::fs::symlink_metadata(&target)
+    } else {
+        std::fs::metadata(&target)
     }
-    let file = std::fs::File::open(&target).map_err(|problem| cannot_read(&problem))?;
-    // And again on what was opened, in case the path changed in between.
+    .map_err(|problem| cannot_read(&problem))?;
+    if !looked_at.is_file() {
+        return Err(NOT_REGULAR.to_owned());
+    }
+    #[cfg(feature = "test-support")]
+    crate::downloads::test_support::before_read(&target);
+    let file = open_without_waiting(&target, confined).map_err(|problem| cannot_read(&problem))?;
+    // What was opened, whatever the name says now: a pipe or a folder swapped in is refused here.
     let opened = file.metadata().map_err(|problem| cannot_read(&problem))?;
     if !opened.is_file() {
-        return Err("it is not a regular file".to_owned());
+        return Err(NOT_REGULAR.to_owned());
+    }
+    #[cfg(unix)]
+    if confined {
+        use std::os::unix::fs::MetadataExt as _;
+        // The same file has the same device and inode. A link swapped in after the look opens as the
+        // file it leads to, which is another one.
+        if opened.dev() != looked_at.dev() || opened.ino() != looked_at.ino() {
+            return Err(CHANGED.to_owned());
+        }
     }
     read_capped(file, fetch::MAX_SOURCE_BYTES, cancel).map_err(|problem| match problem {
         Capped::Over => format!(
@@ -457,9 +479,37 @@ pub fn read_file(
     })
 }
 
+/// Opens `target` for reading without ever waiting inside the open. On Unix the open carries
+/// `O_NONBLOCK`: a name that became a pipe after it was looked at opens at once (and is then refused as
+/// no regular file) instead of waiting for a writer; a regular file opens and reads as it does without
+/// the flag. On Windows a confined open asks for the name itself (`FILE_FLAG_OPEN_REPARSE_POINT`), so a
+/// link put there after the look is opened as a link and refused as no regular file. The same two
+/// flags the watch folder opens its candidates with.
+fn open_without_waiting(target: &Path, confined: bool) -> std::io::Result<std::fs::File> {
+    let mut open = std::fs::File::options();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = confined;
+        open.custom_flags(crate::downloads::open_nonblock());
+    }
+    #[cfg(windows)]
+    if confined {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        open.custom_flags(0x0020_0000);
+    }
+    open.open(target)
+}
+
 /// Why a file a load was asked for is refused on a server: one clause of the load's own sentence
 /// (`Can't load the blocklist: ...`), where the save's refusal has a sentence of its own.
 const OUTSIDE_ROOTS: &str = "the file is outside the server's allowed folders";
+
+/// What a load says of a path that is no regular file: a folder, a pipe, a device.
+const NOT_REGULAR: &str = "it is not a regular file";
+/// What a load says when the file that was opened is not the one that was looked at.
+const CHANGED: &str = "the file changed while it was being opened";
 
 fn cannot_read(problem: &std::io::Error) -> String {
     format!("the file cannot be read: {problem}")
@@ -682,5 +732,92 @@ mod tests {
             buf.fill(b'#');
             Ok(buf.len())
         }
+    }
+
+    /// A list that was the agreed regular file at the look and a FIFO by the time the open runs is
+    /// refused, not waited on.
+    ///
+    /// The read is asked from a thread of its own with a clock on the answer, because the bug this test
+    /// is for is a read that never comes back: an ordinary read-mode open of a FIFO with no writer
+    /// blocks until one appears, and the loader's one permit is held with it for the life of the
+    /// process.
+    #[cfg(all(unix, feature = "test-support"))]
+    #[test]
+    fn a_list_that_turned_into_a_pipe_is_refused_without_waiting() {
+        use crate::downloads::test_support::{self as hooks, AtRead};
+        use crate::scratch::ScratchDir;
+
+        let dir = ScratchDir::new("blocklist_fifo_at_open");
+        let path = dir.path().join("list.p2p");
+        std::fs::write(&path, b"10.0.0.1\n").expect("write the list");
+        hooks::when_the_watch_folder_reads(path.clone(), AtRead::SwapToFifo);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = read_file(&path, None, &going());
+            let _ = tx.send(answer);
+        });
+        let answer = rx.recv_timeout(Duration::from_secs(10)).expect(
+            "the read of a pipe answered inside 10 seconds instead of waiting inside the open for a \
+             writer who may never come",
+        );
+        assert_eq!(answer, Err("it is not a regular file".to_owned()));
+    }
+
+    /// A link put where the list was - after the look that accepted it, before the open of it - is
+    /// refused, and nothing is read from behind it. The name is inside the roots; what the link leads to
+    /// is not.
+    #[cfg(all(unix, feature = "test-support"))]
+    #[test]
+    fn a_link_swapped_in_under_the_roots_is_refused() {
+        use crate::downloads::test_support::{self as hooks, AtRead};
+        use crate::scratch::ScratchDir;
+
+        let dir = ScratchDir::new("blocklist_link_under_roots");
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).expect("the allowed folder");
+        std::fs::create_dir_all(&outside).expect("the folder beside it");
+        let list = root.join("list.p2p");
+        let secret = outside.join("secret.p2p");
+        std::fs::write(&list, b"10.0.0.1\n").expect("write the list");
+        std::fs::write(&secret, b"10.9.9.9\n").expect("write the file outside the roots");
+        let roots = Root::prepare(std::slice::from_ref(&root)).expect("the root");
+        let canonical = list.canonicalize().expect("it is there");
+        hooks::when_the_watch_folder_reads(
+            canonical,
+            AtRead::SwapToSymlink {
+                target: secret.clone(),
+            },
+        );
+
+        assert_eq!(
+            read_file(&list, Some(&roots), &going()),
+            Err("the file changed while it was being opened".to_owned())
+        );
+        assert!(
+            std::fs::symlink_metadata(&list)
+                .expect("the name is still there")
+                .file_type()
+                .is_symlink(),
+            "the swap happened, so the refusal is about it"
+        );
+    }
+
+    /// Without roots the path is the person's own, so a link of theirs to the list they mean is read as
+    /// what it leads to. This guards the other direction of the test above: a link is refused there
+    /// because it appeared after the look, not because links are refused.
+    #[cfg(all(unix, feature = "test-support"))]
+    #[test]
+    fn without_roots_a_link_to_a_list_is_read() {
+        use crate::scratch::ScratchDir;
+
+        let dir = ScratchDir::new("blocklist_link_without_roots");
+        let real = dir.path().join("real.p2p");
+        let link = dir.path().join("link.p2p");
+        std::fs::write(&real, b"10.0.0.1\n").expect("write the list");
+        std::os::unix::fs::symlink(&real, &link).expect("make the link");
+
+        assert_eq!(read_file(&link, None, &going()), Ok(b"10.0.0.1\n".to_vec()));
     }
 }

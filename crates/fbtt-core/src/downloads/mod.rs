@@ -35,6 +35,10 @@ mod program;
 pub mod test_support;
 mod watch;
 
+/// `O_NONBLOCK` for this platform, for every open of a name somebody else may have swapped for a pipe.
+#[cfg(unix)]
+pub(crate) use watch::open_nonblock;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
