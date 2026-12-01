@@ -692,6 +692,21 @@ it('save_privacy_puts_every_key', async () => {
   expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
 })
 
+it('save_advanced_puts_every_field', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  const change = {
+    cache_size_mib: 0,
+    recheck_on_completion: false,
+    preallocate: true,
+    extra: 'not sent',
+  } as unknown as Parameters<typeof client.saveAdvanced>[0]
+  await client.saveAdvanced(change)
+  expect([seen[0].method, seen[0].url]).toEqual(['PUT', '/api/v1/settings/advanced'])
+  // Every field, the zero and the false ones included: the route refuses a body that leaves one out.
+  expect(JSON.parse(String(seen[0].body))).toStrictEqual({ cache_size_mib: 0, recheck_on_completion: false, preallocate: true })
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+})
+
 it('update_blocklist_posts_and_interfaces_reads', async () => {
   const { seen, client } = clientFor(200, SETTINGS_ANSWER)
   await client.updateBlocklist()

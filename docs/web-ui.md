@@ -243,7 +243,7 @@ creates parent folders, and a name that already exists is refused. The server al
 The `Settings` button in the header opens the Settings page; `Back to torrents` stays at the top of it and
 returns to the list, and so does the browser's back button or a phone's back gesture.
 
-The page shows one section at a time. A list of sections is on the left, in groups: `Torrents` (Downloads, Speed, Proxy, Seeding, Connection, Privacy),
+The page shows one section at a time. A list of sections is on the left, in groups: `Torrents` (Downloads, Speed, Proxy, Seeding, Connection, Privacy, Advanced),
 `Access` (Devices, Keyboard shortcuts) and, in the desktop app only, `This app` (Window, Serve the web UI,
 Instances). Pick a section with a click, `Enter` or `Space` and its heading is focused; the arrow keys (`Home` and
 `End` go to the first and last) move through the list and open each section as they go, but keep the focus
@@ -391,6 +391,26 @@ can, and the form shows what was saved. The same holds when the server answers t
 engine did not take all of the change (its line starts with `Saved and bound`). A server older than the privacy settings says
 `This server is too old to change its settings here. Update it to change them.`, and one older than `Update now` says it in
 place of that button only.
+
+### Advanced
+
+`Disk cache MiB` is the engine's piece cache, up to this many MiB across all torrents: verified pieces wait in memory so
+they reach the disk in fewer, larger writes, and written pieces are kept there to serve peers. Memory use goes up to this
+size whenever the cache fills, while seeding as well as downloading, plus up to 4 pieces per downloading torrent. It is a
+whole number from 0 to 16384. 0 writes every piece as soon as it is verified and turns off the read cache too, which can
+slow downloads to what the disk's write latency allows, so keep it for testing or for a machine very short of memory. `Check files again when a download completes` reads a finished download's data again before it seeds;
+pieces that fail are downloaded again. `Reserve disk space for new torrents` gives each wanted file of a torrent added
+afterwards its full size on disk before the download starts, so a full disk shows then rather than in the middle of the
+download. The recheck and the reserved space each have a cost, which [docs/server.md](server.md) describes with their
+`config.yaml` keys. `Save` applies the section to the running engine without a restart and writes it to the server's
+`config.yaml`.
+
+A cache size that is not a plain whole number from 0 to 16384 is refused in the form, with nothing sent and the typed
+text kept: `The disk cache must be from 0 to 16384 MiB.` A refusal the server gives is shown under the form with the
+server's own words, and so is an engine that did not take the change (the server then puts the file back); either way
+what you typed is kept. A server older than the advanced settings says `This server is too old to change its settings
+here. Update it to change them.` The media player is not here: it belongs to the terminal client, which sets its own in
+its Advanced section.
 
 ### Devices
 

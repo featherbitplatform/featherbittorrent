@@ -96,6 +96,18 @@ export interface SeedingSettings {
   action: SeedAction
 }
 
+/**
+ * The advanced disk settings, as `GET /api/v1/settings` answers them under `advanced` (the server's
+ * `AdvancedView`): the engine's disk cache in MiB (0 writes straight through), whether a finished
+ * download's data is checked again before it seeds, and whether a new torrent's files get their full
+ * size on disk up front. `PUT /api/v1/settings/advanced` takes the same three fields, every one of them.
+ */
+export interface AdvancedSettings {
+  cache_size_mib: number
+  recheck_on_completion: boolean
+  preallocate: boolean
+}
+
 /** How peer connections are encrypted, lower case on the wire as in the config file. */
 export type Encryption = 'forced' | 'preferred' | 'disabled'
 
@@ -274,6 +286,8 @@ export interface ProductSettings {
   connection?: ConnectionSettings
   /** The discovery switches, the interface and the blocklist. A server older than this feature has no `privacy`. */
   privacy?: PrivacySettings
+  /** The disk cache and the two disk switches. A server older than this feature has no `advanced`. */
+  advanced?: AdvancedSettings
 }
 
 /** The kind of track a file carries, as the media probe says it. */
@@ -418,6 +432,7 @@ export interface Api {
   saveSeeding(seeding: SeedingSettings): Promise<ProductSettings>
   saveConnection(change: ConnectionChange): Promise<ProductSettings>
   savePrivacy(change: PrivacyChange): Promise<ProductSettings>
+  saveAdvanced(advanced: AdvancedSettings): Promise<ProductSettings>
   interfaces(): Promise<NetworkInterface[]>
   updateBlocklist(): Promise<ProductSettings>
   saveDownloads(downloads: DownloadsInput, options?: { onComplete?: OnCompleteChange }): Promise<ProductSettings>
@@ -680,6 +695,19 @@ export function createClient(
           max_connections: change.max_connections,
           max_connections_per_torrent: change.max_connections_per_torrent,
           encryption: change.encryption,
+        }),
+        'application/json',
+      ),
+    // Every field, picked one by one: the route refuses a body that leaves one out, and any key it
+    // does not know, so the whole section always goes out and nothing else does.
+    saveAdvanced: (advanced) =>
+      json(
+        `${SETTINGS}/advanced`,
+        'PUT',
+        JSON.stringify({
+          cache_size_mib: advanced.cache_size_mib,
+          recheck_on_completion: advanced.recheck_on_completion,
+          preallocate: advanced.preallocate,
         }),
         'application/json',
       ),
