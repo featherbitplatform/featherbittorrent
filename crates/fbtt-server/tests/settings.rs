@@ -4191,6 +4191,37 @@ async fn a_connection_save_keeps_the_privacy_pex() {
     served.stop().await;
 }
 
+/// A PEX switch written into the file by hand is left alone by the next connection save, like every
+/// other key of the privacy section: the save takes PEX from the engine it is changing, not from the
+/// file it is rewriting, so the hand edit still waits for the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_save_leaves_a_hand_edited_pex_alone() {
+    let served = Served::start("settings-connection-pex-hand-edit", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+    let running = served.server.connection_settings().pex_enabled;
+    served.save_config(&Config {
+        privacy: PrivacyConfig {
+            pex: !running,
+            ..PrivacyConfig::default()
+        },
+        ..with_alice(served.dir.path())
+    });
+    let (status, view, _port) = save_connection(&client, &served, &token, |port| {
+        connection_body(port, false, false, false, 100, 10, "preferred")
+    })
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(
+        served.server.connection_settings().pex_enabled,
+        running,
+        "the engine keeps the PEX it runs with"
+    );
+    assert_eq!(served.server.connection_settings().max_peers_global, 100);
+    assert_eq!(file_privacy(&served).pex, !running);
+    served.stop().await;
+}
+
 /// A config bound to [`IFACE`], served to [`USER`].
 fn bound_to_iface(dir: &Path) -> Config {
     Config {
@@ -4741,6 +4772,84 @@ async fn a_source_that_is_neither_path_nor_address_is_refused() {
         assert_eq!(message, "Write a file path or an http or https address.");
         assert!(!message.contains("secret"));
     }
+    assert!(!served.file().exists(), "nothing was written");
+    served.stop().await;
+}
+
+/// The privacy body cap is sized to the source the privacy section carries: the most characters the
+/// blocklist setting allows is saved even as non-ASCII characters, which take more bytes in a JSON body
+/// than the other settings bodies ever need.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocklist_source_at_the_length_limit_is_saved() {
+    let served = Served::start("settings-blocklist-long", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+    let source: String = "http://127.0.0.1/"
+        .chars()
+        .chain(std::iter::repeat('\u{754c}'))
+        .take(4096)
+        .collect();
+    assert_eq!(source.chars().count(), 4096);
+    assert!(source.len() > 8 * 1024, "the body is over the other cap");
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/privacy"),
+        &token,
+        blocklist_body(json!(source.clone())),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        file_privacy(&served).blocklist.as_deref(),
+        Some(source.as_str())
+    );
+    served.stop().await;
+}
+
+/// One character over the source's own limit is the setting's refusal, not the body cap's: a body the
+/// checks would accept and one the checks refuse answer the same way whatever the cap is set to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocklist_source_one_character_over_the_limit_is_400() {
+    let served = Served::start("settings-blocklist-over-long", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+    let source: String = "http://127.0.0.1/"
+        .chars()
+        .chain(std::iter::repeat('\u{754c}'))
+        .take(4097)
+        .collect();
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/privacy"),
+        &token,
+        blocklist_body(json!(source)),
+    )
+    .await;
+    let (status, code, message) = error_of(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(code, "invalid_setting");
+    assert_eq!(message, "Write a file path or an http or https address.");
+    assert!(!served.file().exists(), "nothing was written");
+    served.stop().await;
+}
+
+/// The privacy cap is a cap, not no cap: a body bigger than the largest body the checks could accept
+/// is still `413 body_too_large`, and nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_privacy_body_over_its_cap_is_413() {
+    let served = Served::start("settings-blocklist-body-cap", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/privacy"),
+        &token,
+        blocklist_body(json!("x".repeat(70_000))),
+    )
+    .await;
+    let (status, code, _message) = error_of(response).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(code, "body_too_large");
     assert!(!served.file().exists(), "nothing was written");
     served.stop().await;
 }

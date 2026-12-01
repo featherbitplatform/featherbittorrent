@@ -751,6 +751,21 @@ fn file_text(paths: &Paths) -> String {
     std::fs::read_to_string(paths.config_file()).expect("the config file")
 }
 
+/// Asserts the file was rewritten by a save and holds the proxy login without any password.
+fn assert_no_password_in_file(paths: &Paths, passwords: &[&str]) {
+    let written = file_text(paths);
+    assert!(!written.contains("password:"), "{written}");
+    for password in passwords {
+        assert!(!written.contains(password), "{written}");
+    }
+    let config = Config::load_for_edit_keychained(&paths.config_file())
+        .expect("the config reads")
+        .expect("it is there");
+    let proxy = config.proxy.expect("the proxy is still in the file");
+    assert_eq!(proxy.username.as_deref(), Some("bob"));
+    assert_eq!(proxy.password, None);
+}
+
 /// On the desktop app's engine with a keychain, a new proxy password goes to the keychain and never into
 /// `config.yaml`, and the view says it is saved there without carrying it.
 #[tokio::test(flavor = "multi_thread")]
@@ -1446,7 +1461,7 @@ async fn connection_save(served: &Served, max_connections: usize) -> (StatusCode
 #[tokio::test(flavor = "multi_thread")]
 async fn desktop_connection_save_keeps_the_keychain_proxy_password() {
     let store = MemoryStore::holding(Some(PROXY_PASSWORD));
-    let (served, _paths) = start_keychained(
+    let (served, paths) = start_keychained(
         "desktop-connection-keeps-password",
         proxy_at(ProxyType::Socks5, closed_port(), None),
         Some(store),
@@ -1463,6 +1478,14 @@ async fn desktop_connection_save_keeps_the_keychain_proxy_password() {
         before,
         "the engine keeps its proxy, password and all"
     );
+    assert_no_password_in_file(&paths, &[PROXY_PASSWORD]);
+    let saved = Config::load_for_edit_keychained(&paths.config_file())
+        .expect("the config reads")
+        .expect("it is there");
+    assert_eq!(
+        saved.connection.max_connections, 123,
+        "the save rewrote the file"
+    );
     served.stop().await;
 }
 
@@ -1470,7 +1493,7 @@ async fn desktop_connection_save_keeps_the_keychain_proxy_password() {
 #[tokio::test(flavor = "multi_thread")]
 async fn desktop_privacy_save_keeps_the_keychain_proxy_password() {
     let store = MemoryStore::holding(Some(PROXY_PASSWORD));
-    let (served, _paths) = start_keychained(
+    let (served, paths) = start_keychained(
         "desktop-privacy-keeps-password",
         proxy_at(ProxyType::Socks5, closed_port(), None),
         Some(store),
@@ -1492,6 +1515,14 @@ async fn desktop_privacy_save_keeps_the_keychain_proxy_password() {
         before,
         "the engine keeps its proxy, password and all"
     );
+    assert_no_password_in_file(&paths, &[PROXY_PASSWORD]);
+    let saved = Config::load_for_edit_keychained(&paths.config_file())
+        .expect("the config reads")
+        .expect("it is there");
+    assert!(
+        !saved.privacy.dht && !saved.privacy.pex,
+        "the save rewrote the file"
+    );
     served.stop().await;
 }
 
@@ -1502,7 +1533,7 @@ async fn desktop_connection_save_after_a_proxy_save_carries_the_new_password() {
     const NEW_PASSWORD: &str = "proxy-pass-new-hunter3";
     let store = MemoryStore::holding(Some(PROXY_PASSWORD));
     let port = closed_port();
-    let (served, _paths) = start_keychained(
+    let (served, paths) = start_keychained(
         "desktop-connection-after-proxy",
         proxy_at(ProxyType::Socks5, port, None),
         Some(store.clone()),
@@ -1524,5 +1555,6 @@ async fn desktop_connection_save_after_a_proxy_save_carries_the_new_password() {
     let proxy = served.server.network_settings().proxy;
     assert_eq!(proxy.password.as_deref(), Some(NEW_PASSWORD));
     assert_eq!(proxy.username.as_deref(), Some("bob"));
+    assert_no_password_in_file(&paths, &[PROXY_PASSWORD, NEW_PASSWORD]);
     served.stop().await;
 }
