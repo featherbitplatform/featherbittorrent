@@ -188,6 +188,14 @@ impl NoticeAnswer {
     }
 }
 
+/// The sections a server with the settings routes may still lack, newer than the routes themselves:
+/// a save of one answered with [`TOO_OLD`] marks only that section too old.
+const TOO_OLD_ROUTES: [TuiSection; 3] = [
+    TuiSection::Seeding,
+    TuiSection::Connection,
+    TuiSection::Privacy,
+];
+
 /// What a proxy save did with the password, without holding it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PasswordSent {
@@ -1556,11 +1564,13 @@ pub struct SettingsScreen {
     pub(crate) connection_loaded: bool,
     /// Whether the privacy values have arrived.
     pub(crate) privacy_loaded: bool,
-    /// A save of the connection section was answered with the too-old line: this server has the
-    /// settings routes but not that one, so the section says so and holds nothing unsaved.
-    pub(crate) connection_too_old: bool,
-    /// The same for the privacy section.
-    pub(crate) privacy_too_old: bool,
+    /// The sections whose save was answered with the too-old line: this server has the settings
+    /// routes but not that section's, so the section says so and holds nothing unsaved. Only
+    /// sections newer than the settings routes are ever listed (see [`TOO_OLD_ROUTES`]).
+    too_old_sections: Vec<TuiSection>,
+    /// `Update now` went out and its answer, if it has one, has not come back. Only a failure is
+    /// answered with a notice; a load that went through shows in the next snapshot's blocklist state.
+    update_sent: bool,
     /// Whether the downloads values have arrived.
     pub(crate) downloads_loaded: bool,
     /// Whether the speed values have arrived.
@@ -1605,8 +1615,8 @@ impl SettingsScreen {
             seeding_loaded: false,
             connection_loaded: false,
             privacy_loaded: false,
-            connection_too_old: false,
-            privacy_too_old: false,
+            too_old_sections: Vec::new(),
+            update_sent: false,
             downloads_loaded: false,
             speed_loaded: false,
             unsupported: false,
@@ -1739,6 +1749,10 @@ impl SettingsScreen {
             self.connection.incoming_off_for_proxy = fresh.incoming_off_for_proxy;
         }
         self.connection_loaded = true;
+        // A load that went through answers with no notice: the state it left is the answer.
+        if self.privacy_loaded && view.privacy.blocklist_state != self.privacy.state {
+            self.update_sent = false;
+        }
         let fresh = PrivacyForm::new(
             &view.privacy,
             view.proxy.kind.clone(),
@@ -1786,9 +1800,15 @@ impl SettingsScreen {
             TuiSection::Downloads => self.downloads.dirty(),
             TuiSection::Speed => self.speed.dirty(),
             TuiSection::Proxy => self.proxy.dirty(),
-            TuiSection::Seeding => self.seeding.dirty(),
-            TuiSection::Connection => !self.connection_too_old && self.connection.dirty(),
-            TuiSection::Privacy => !self.privacy_too_old && self.privacy.dirty(),
+            TuiSection::Seeding => {
+                !self.section_too_old(TuiSection::Seeding) && self.seeding.dirty()
+            }
+            TuiSection::Connection => {
+                !self.section_too_old(TuiSection::Connection) && self.connection.dirty()
+            }
+            TuiSection::Privacy => {
+                !self.section_too_old(TuiSection::Privacy) && self.privacy.dirty()
+            }
         }
     }
 
@@ -1803,26 +1823,41 @@ impl SettingsScreen {
             TuiSection::Downloads => self.downloads_loaded && !self.unsupported,
             TuiSection::Speed => self.speed_loaded,
             TuiSection::Proxy => self.proxy_loaded && !self.unsupported,
-            TuiSection::Seeding => self.seeding_loaded && !self.unsupported,
-            TuiSection::Connection => {
-                self.connection_loaded && !self.unsupported && !self.connection_too_old
-            }
-            TuiSection::Privacy => {
-                self.privacy_loaded && !self.unsupported && !self.privacy_too_old
-            }
+            TuiSection::Seeding => self.seeding_loaded && !self.too_old(),
+            TuiSection::Connection => self.connection_loaded && !self.too_old(),
+            TuiSection::Privacy => self.privacy_loaded && !self.too_old(),
         }
     }
 
     /// Whether the open section says the server is too old for it: every section but Speed on a
-    /// server with no settings routes, and Connection or Privacy on one that answered their save with
-    /// the too-old line.
+    /// server with no settings routes, and Seeding, Connection or Privacy on one that answered their
+    /// save with the too-old line.
     pub(crate) fn too_old(&self) -> bool {
         match self.section {
             TuiSection::Speed => false,
-            TuiSection::Connection => self.unsupported || self.connection_too_old,
-            TuiSection::Privacy => self.unsupported || self.privacy_too_old,
-            _ => self.unsupported,
+            section => self.unsupported || self.section_too_old(section),
         }
+    }
+
+    /// Whether `section`'s save was answered with the too-old line.
+    fn section_too_old(&self, section: TuiSection) -> bool {
+        self.too_old_sections.contains(&section)
+    }
+
+    /// `section`'s save was answered with the too-old line: the section says so in place of its
+    /// fields and holds nothing unsaved, and the keys go back to the list.
+    fn mark_too_old(&mut self, section: TuiSection) {
+        if !self.section_too_old(section) {
+            self.too_old_sections.push(section);
+        }
+        match section {
+            TuiSection::Seeding => self.seeding.discard(),
+            TuiSection::Connection => self.connection.discard(),
+            TuiSection::Privacy => self.privacy.discard(),
+            TuiSection::Downloads | TuiSection::Speed | TuiSection::Proxy => {}
+        }
+        self.editing = false;
+        self.focus = Focus::List;
     }
 
     /// Applies one press.
@@ -2003,9 +2038,7 @@ impl SettingsScreen {
                 ScreenAnswer::Stay
             }
             KeyCode::Esc => self.request(Pending::Leave),
-            KeyCode::Char(' ') if self.on_update_now() => {
-                ScreenAnswer::Send(Command::UpdateBlocklist)
-            }
+            KeyCode::Char(' ') if self.on_update_now() => self.update_now(),
             KeyCode::Char(' ') => {
                 self.toggle();
                 ScreenAnswer::Stay
@@ -2050,6 +2083,16 @@ impl SettingsScreen {
     /// Whether the cursor is on `Update now`.
     fn on_update_now(&self) -> bool {
         self.section == TuiSection::Privacy && self.privacy.current() == PrivacyRow::UpdateNow
+    }
+
+    /// `Update now`: loads the saved blocklist source again. It does not save the form, and while a
+    /// save is out it does nothing, so its answer can never be taken for the save's.
+    fn update_now(&mut self) -> ScreenAnswer {
+        if self.in_flight.is_some() {
+            return ScreenAnswer::Stay;
+        }
+        self.update_sent = true;
+        ScreenAnswer::Send(Command::UpdateBlocklist)
     }
 
     /// Space: flips the switch when the cursor is on it, or the proxy type or `Clear password`.
@@ -2149,7 +2192,7 @@ impl SettingsScreen {
             TuiSection::Privacy => match self.privacy.current() {
                 PrivacyRow::Save => return self.save(None),
                 // Loads the saved source again; it does not save the form.
-                PrivacyRow::UpdateNow => return ScreenAnswer::Send(Command::UpdateBlocklist),
+                PrivacyRow::UpdateNow => return self.update_now(),
                 PrivacyRow::Blocklist => self.editing = true,
                 _ => self.toggle(),
             },
@@ -2512,6 +2555,21 @@ impl SettingsScreen {
             self.abandoned.remove(0);
             return NoticeAnswer::stay();
         }
+        // `Update now` is never sent while a save is out, and answers come back in send order: while
+        // it waits, the first refusal is its, even when a save went out after it. It is shown on the
+        // line a refusal goes to and nothing else: no section is marked too old, no edit is lost, and
+        // the save keeps waiting for its own answer.
+        if self.update_sent {
+            match notice {
+                Notice::Error(text) | Notice::SignInRefused(text) => {
+                    self.update_sent = false;
+                    self.error = Some(text.clone());
+                    return NoticeAnswer::stay();
+                }
+                Notice::Info(_) => self.update_sent = false,
+                Notice::Play(_) => {}
+            }
+        }
         if self.in_flight.is_none() {
             if let Notice::Error(text) = notice
                 && !self.speed_loaded
@@ -2532,19 +2590,11 @@ impl SettingsScreen {
                 let flight = self.in_flight.take();
                 // A server with the settings routes but not this section's answers its save with the
                 // too-old line: the section says so in place of its fields, and holds nothing unsaved.
-                let section = flight.map(|flight| flight.section);
-                if text == TOO_OLD
-                    && matches!(section, Some(TuiSection::Connection | TuiSection::Privacy))
+                if let Some(section) = flight.map(|flight| flight.section)
+                    && text == TOO_OLD
+                    && TOO_OLD_ROUTES.contains(&section)
                 {
-                    if section == Some(TuiSection::Connection) {
-                        self.connection_too_old = true;
-                        self.connection.discard();
-                    } else {
-                        self.privacy_too_old = true;
-                        self.privacy.discard();
-                    }
-                    self.editing = false;
-                    self.focus = Focus::List;
+                    self.mark_too_old(section);
                     return NoticeAnswer::stay();
                 }
                 self.error = Some(text.clone());

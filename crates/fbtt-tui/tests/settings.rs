@@ -2760,3 +2760,146 @@ fn the_forced_off_reason_names_what_forced_it() {
         "{line}"
     );
 }
+
+#[test]
+fn update_now_does_nothing_while_a_save_is_out() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(!privacy_change(&actions).dht);
+    down(&mut model, &snap, 5);
+    assert!(
+        press(&mut model, &snap, KeyCode::Enter).is_empty(),
+        "Enter sent Update now while a save was out"
+    );
+    assert!(
+        press(&mut model, &snap, KeyCode::Char(' ')).is_empty(),
+        "Space sent Update now while a save was out"
+    );
+    // Once the save is answered, Update now goes out again.
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    let actions = press(&mut model, &snap, KeyCode::Enter);
+    assert_eq!(actions, vec![Action::Command(Command::UpdateBlocklist)]);
+}
+
+#[test]
+fn a_too_old_update_does_not_hide_the_section() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    // Two edits: the DHT switch and the blocklist source.
+    press(&mut model, &snap, KeyCode::Char(' '));
+    down(&mut model, &snap, 4);
+    let source = "https://lists.example/typed.gz";
+    replace_field(&mut model, &snap, source);
+    press(&mut model, &snap, KeyCode::Down);
+    let actions = press(&mut model, &snap, KeyCode::Enter);
+    assert_eq!(actions, vec![Action::Command(Command::UpdateBlocklist)]);
+    let _ = model.push_notice(Notice::Error(TOO_OLD.to_string()), Instant::now());
+    let text = Screen::new(&model, &snap, 140, 40).text();
+    assert!(
+        text.contains(TOO_OLD),
+        "the update's line is not shown:\n{text}"
+    );
+    assert!(
+        text.contains("Peer exchange") && text.contains("Update now"),
+        "the section was hidden:\n{text}"
+    );
+    assert!(is_dirty(&mut model, &snap), "the edits were discarded");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    let change = privacy_change(&actions);
+    assert!(!change.dht, "the DHT edit was lost");
+    assert_eq!(change.blocklist.as_deref(), Some(source));
+}
+
+#[test]
+fn a_failed_update_shows_its_error() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    down(&mut model, &snap, 5);
+    let actions = press(&mut model, &snap, KeyCode::Char(' '));
+    assert_eq!(actions, vec![Action::Command(Command::UpdateBlocklist)]);
+    let line = "Can't reach the server.";
+    let _ = model.push_notice(Notice::Error(line.to_string()), Instant::now());
+    let screen = Screen::new(&model, &snap, 140, 40);
+    let (x, y) = screen.find(line).expect("the update's error is not shown");
+    assert_eq!(screen.fg(x, y), RED);
+    assert!(screen.text().contains("Peer exchange"));
+}
+
+#[test]
+fn a_saved_answer_after_an_update_error_is_still_taken() {
+    // Update now goes out first, then a save: the first refusal is the update's, and the `Saved.`
+    // after it is the save's.
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    down(&mut model, &snap, 5);
+    let actions = press(&mut model, &snap, KeyCode::Enter);
+    assert_eq!(actions, vec![Action::Command(Command::UpdateBlocklist)]);
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(!privacy_change(&actions).dht);
+    let _ = model.push_notice(Notice::Error(TOO_OLD.to_string()), Instant::now());
+    let text = Screen::new(&model, &snap, 140, 40).text();
+    assert!(
+        text.contains(TOO_OLD) && text.contains("Peer exchange"),
+        "the update's refusal was taken for the save's:\n{text}"
+    );
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    press(&mut model, &snap, KeyCode::Esc);
+    assert!(
+        model.settings.is_none(),
+        "the save's Saved. was not taken: Esc asked about changes"
+    );
+}
+
+#[test]
+fn an_update_that_went_through_is_not_waited_on() {
+    // A load that works answers with no notice, only with a new blocklist state: a refusal after
+    // that is the save's.
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    down(&mut model, &snap, 5);
+    let actions = press(&mut model, &snap, KeyCode::Enter);
+    assert_eq!(actions, vec![Action::Command(Command::UpdateBlocklist)]);
+    let loaded = with_privacy(fbtt_core::PrivacyView {
+        blocklist_state: fbtt_core::BlocklistState {
+            ranges: 5,
+            skipped: 0,
+            updated_unix: Some(1_764_590_400),
+            problem: None,
+        },
+        ..privacy_view()
+    });
+    model.sync_selection(&loaded);
+    let actions = model.handle_key(ctrl_s(), &loaded);
+    assert!(!privacy_change(&actions).dht);
+    let _ = model.push_notice(
+        Notice::Error("The server refused it.".to_string()),
+        Instant::now(),
+    );
+    // The refusal answered the save, so another save goes out.
+    let actions = model.handle_key(ctrl_s(), &loaded);
+    assert!(
+        !privacy_change(&actions).dht,
+        "the save was still waiting: the refusal was taken for the update's"
+    );
+}
+
+#[test]
+fn seeding_is_not_dirty_after_a_too_old_save() {
+    let snap = loaded(false);
+    let mut model = open_seeding(&snap);
+    replace_field(&mut model, &snap, "3");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(seeding_change(&actions).ratio, Some(3.0));
+    let _ = model.push_notice(Notice::Error(TOO_OLD.to_string()), Instant::now());
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(text.contains(TOO_OLD), "{text}");
+    assert!(
+        !text.contains("Stop seeding at ratio"),
+        "the fields are still shown:\n{text}"
+    );
+    assert!(!is_dirty(&mut model, &snap), "a too-old Seeding is dirty");
+}
