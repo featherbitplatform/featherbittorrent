@@ -660,3 +660,44 @@ async fn a_malformed_client_config_is_never_overwritten_by_a_player_save() {
 
     assert!(client.send(Command::Shutdown));
 }
+
+/// A file holding only the player keeps holding only the player after a save, on any machine: a key
+/// left out reads as `Config::default()`'s value, so a save must not add `download_dir` (or anything
+/// else) because this library would root its default somewhere else. The library here is a scratch
+/// one, whose `<data_dir>/downloads` is never the host's Downloads folder or the relative `downloads`,
+/// so a comparison against the library-rooted default would add the key on every host.
+#[test]
+fn a_player_only_file_stays_player_only_whatever_the_machine() {
+    let lib = Library::new("advanced_player_only");
+    std::fs::create_dir_all(&lib.paths.config_dir).expect("the config folder");
+    let file = lib.paths.config_file();
+    std::fs::write(&file, "player:\n  program: mpv\n  args: []\n").expect("a player-only file");
+    let read = file_config(&lib.paths);
+    assert_eq!(
+        read.download_dir,
+        Config::default().download_dir,
+        "a key left out reads as the serde default"
+    );
+
+    let player = PlayerConfig {
+        program: "vlc".to_string(),
+        args: Vec::new(),
+    };
+    Config::edit_file(&lib.paths, None, |config| {
+        config.player = player.clone();
+        Ok(())
+    })
+    .expect("the save");
+    let text = std::fs::read_to_string(&file).expect("the file");
+    let keys: Vec<String> = serde_norway::from_str::<serde_norway::Mapping>(&text)
+        .expect("a YAML mapping")
+        .keys()
+        .map(|key| key.as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(
+        keys,
+        vec!["player".to_string()],
+        "still only the player: {text}"
+    );
+    assert_eq!(file_config(&lib.paths).player, player);
+}

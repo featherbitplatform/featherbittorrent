@@ -1218,8 +1218,8 @@ impl Config {
     /// same reason [`load_for_edit`](Self::load_for_edit) refuses one).
     ///
     /// Without one - a client connected to a server, which has no config of its own in hand - nothing
-    /// is guessed. A missing file is created with only the keys the change made differ from this
-    /// library's defaults, so a client that never had a config gets one holding only what it needs. A
+    /// is guessed. A missing file is created with only the keys the change made differ from what a key
+    /// left out reads as, so a client that never had a config gets one holding only what it needs. A
     /// file that reads as a config is changed and written back; one whose only problem is the player's
     /// setting too, since that setting is read at its default and a player save replaces it anyway. A
     /// file that cannot be parsed, that names a proxy this run may not act on, or that cannot be read
@@ -1253,8 +1253,9 @@ impl Config {
 
     /// [`edit_file`](Self::edit_file) with no config of a run's own to fall back on: the file is read
     /// without renaming anything, and only a file that reads as a config (or is not there) is written.
-    /// What is written is the keys the file already had plus the keys the change moved away from this
-    /// library's defaults, so a file that held only `player:` still holds only that after the next save.
+    /// What is written is the keys the file already had plus the keys the change moved away from what a
+    /// key left out reads as ([`Config::default`]), so a file that held only `player:` still holds only
+    /// that after the next save, on any machine.
     fn edit_file_alone<T>(
         paths: &Paths,
         change: impl FnOnce(&mut Config) -> Result<T, String>,
@@ -1264,7 +1265,8 @@ impl Config {
             Ok(Reading::Parsed(config)) => *config,
             // The player's setting is the one part not acted on, and it is read at its default.
             Ok(Reading::PlayerProblem(config, _)) => *config,
-            Ok(Reading::Absent) => Config::default_for(paths),
+            // What a file with no keys at all reads as: the serde default, `Config::default()`.
+            Ok(Reading::Absent) => Config::default(),
             Ok(Reading::ProxyProblem(problem)) => return Err(problem.message()),
             Ok(Reading::Unparsable { error, .. }) => return Err(problem_line(&file, &error)),
             Err(problem) => return Err(problem.to_string()),
@@ -1280,8 +1282,13 @@ impl Config {
             serde_norway::to_value(config.for_the_file())
                 .map_err(|error| format!("the config cannot be written as YAML: {error}"))
         };
+        // A key left out of the file reads as `Config::default()`'s value (every field is
+        // `#[serde(default)]`), so that, and not the library-rooted `default_for`, is what "unchanged"
+        // is measured against. The two differ in `download_dir` on a host with no Downloads folder
+        // (`downloads` against `<data_dir>/downloads`), which `resolve` roots to the same folder, so
+        // a key left out still means what it meant.
         let (Value::Mapping(mut wanted), Value::Mapping(default)) =
-            (as_yaml(&config)?, as_yaml(&Config::default_for(paths))?)
+            (as_yaml(&config)?, as_yaml(&Config::default())?)
         else {
             return Err("the config cannot be written as YAML".to_string());
         };
