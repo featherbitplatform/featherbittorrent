@@ -40,7 +40,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("a", "add"),
     ("d", "delete"),
     ("S", "settings"),
-    ("A", "Use alternative limits"),
+    ("A", "use alternative limits"),
     ("c", "connect"),
     ("K", "devices"),
     ("?", "help"),
