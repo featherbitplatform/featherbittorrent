@@ -111,12 +111,18 @@ fn entry(line: &str) -> Option<RangeInclusive<IpAddr>> {
 
 /// `range , level , name`: `Some(Some(range))` for a level of 127 or less, `Some(None)` for a DAT line
 /// whose level means "not blocked", `None` for a line that is not DAT (its first field is not a range or
-/// its second not a level), which may still be a P2P line whose name has a comma.
+/// its second not a level), which may still be a P2P line whose name has a comma. A level that starts
+/// with a digit but is no number this reads (too large, or with a fraction) is still a level, and is
+/// above 127: such a line is never read again as P2P, where its name could name an address.
 fn dat(line: &str) -> Option<Option<RangeInclusive<IpAddr>>> {
     let mut fields = line.split(',');
     let range = range(fields.next()?)?;
-    let level: u32 = fields.next()?.trim().parse().ok()?;
-    Some((level <= 127).then_some(range))
+    let level = fields.next()?.trim();
+    if !level.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let blocked = level.parse::<u32>().is_ok_and(|level| level <= 127);
+    Some(blocked.then_some(range))
 }
 
 /// `name:range`. For IPv4 the range follows the last colon, so a name may carry colons (and may be
@@ -266,10 +272,18 @@ mod tests {
               7.7.7.0 - 7.7.7.255 , 200 , Allowed too\n\
               6.6.6.0 - 6.6.6.255 , notalevel , Bad\n\
               5.5.5.0 - 5.5.5.255 , 0 , Org: with a colon\n\
-              4.4.4.0 - 4.4.4.255 , 200 , Allowed:3.3.3.3\n",
+              4.4.4.0 - 4.4.4.255 , 200 , Allowed:3.3.3.3\n\
+              2.2.2.0 - 2.2.2.255 , 4294967296 , Huge:3.3.3.9\n\
+              2.2.3.0 - 2.2.3.255 , 200.5 , Fraction:3.3.3.10\n",
         );
         assert_eq!(parsed.ranges, 3, "{parsed:?}");
-        assert_eq!(parsed.skipped, 4, "{parsed:?}");
+        assert_eq!(parsed.skipped, 6, "{parsed:?}");
+        assert!(
+            !blocks(&parsed, "3.3.3.9")
+                && !blocks(&parsed, "3.3.3.10")
+                && !blocks(&parsed, "2.2.2.2"),
+            "a level that is no number is above 127, and the line is never read as P2P"
+        );
         assert!(blocks(&parsed, "5.5.5.5"), "a DAT name with a colon");
         assert!(
             !blocks(&parsed, "4.4.4.4"),
