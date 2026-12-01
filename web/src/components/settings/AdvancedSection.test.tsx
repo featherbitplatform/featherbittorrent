@@ -139,6 +139,28 @@ describe('the form', () => {
     expect(saveAdvanced).toHaveBeenCalledTimes(1)
   })
 
+  it('an_edit_typed_while_saving_is_kept', async () => {
+    const made = make(ADVANCED)
+    let answer: (value: ProductSettings) => void = () => {}
+    made.saveAdvanced.mockImplementation(
+      () => new Promise<ProductSettings>((resolve) => void (answer = resolve)),
+    )
+    const entry = withRegistry(made.client)
+    await screen.findByLabelText('Disk cache MiB')
+    fireEvent.change(cacheField(), { target: { value: '64' } })
+    save()
+    await waitFor(() => expect(made.saveAdvanced).toHaveBeenCalledTimes(1))
+    // Typed while the save is out.
+    fireEvent.change(cacheField(), { target: { value: '128' } })
+    answer({ speed: SPEED, downloads: DOWNLOADS, advanced: { ...ADVANCED, cache_size_mib: 64 } })
+    await screen.findByText('Saved.')
+    expect(cacheField().value).toBe('128')
+    expect(entry().dirty).toBe(true)
+    // Typed back to what was saved, nothing is unsaved: the answer is the saved value.
+    fireEvent.change(cacheField(), { target: { value: '64' } })
+    expect(entry().dirty).toBe(false)
+  })
+
   it('the_section_is_clean_after_a_save', async () => {
     const made = make(ADVANCED)
     const entry = withRegistry(made.client)

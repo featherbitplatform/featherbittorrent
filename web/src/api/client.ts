@@ -698,8 +698,6 @@ export function createClient(
         }),
         'application/json',
       ),
-    // Every key, the two nulls included: the route refuses a body that leaves one out, and any key it
-    // does not know, so the whole section always goes out and nothing else does.
     // Every field, picked one by one: the route refuses a body that leaves one out, and any key it
     // does not know, so the whole section always goes out and nothing else does.
     saveAdvanced: (advanced) =>
@@ -713,6 +711,8 @@ export function createClient(
         }),
         'application/json',
       ),
+    // Every key, the two nulls included: the route refuses a body that leaves one out, and any key it
+    // does not know, so the whole section always goes out and nothing else does.
     savePrivacy: (change) =>
       json(
         `${SETTINGS}/privacy`,

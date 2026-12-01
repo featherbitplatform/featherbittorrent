@@ -59,6 +59,9 @@ export default function AdvancedSection({ client: given }: { client?: Api }) {
   const [busy, setBusy] = useState(false)
   // Set synchronously: a second Enter or click in the same tick must not send a second save.
   const savingRef = useRef(false)
+  // Bumped by every edit and every save: an answer to a save with an edit typed after it does not replace
+  // what was typed.
+  const generation = useRef(0)
 
   function show(next: AdvancedSettings): void {
     setValues(fromSettings(next))
@@ -102,14 +105,20 @@ export default function AdvancedSection({ client: given }: { client?: Api }) {
     setProblem(null)
     savingRef.current = true
     setBusy(true)
+    generation.current += 1
+    const mine = generation.current
     try {
       const answer = await client.saveAdvanced({
         cache_size_mib: cache.value,
         recheck_on_completion: values.recheck,
         preallocate: values.preallocate,
       })
-      // A server that answers with the section refilled is the one that kept it.
-      if (typeof answer?.advanced === 'object' && answer.advanced !== null) show(answer.advanced)
+      // A server that answers with the section refilled is the one that kept it. Edited since the save
+      // went out: the answer is what is saved now, and the form keeps what was typed, still unsaved.
+      if (typeof answer?.advanced === 'object' && answer.advanced !== null) {
+        if (generation.current === mine) show(answer.advanced)
+        else setBase(fromSettings(answer.advanced))
+      }
       setSaved(true)
       return true
     } catch (cause) {
@@ -138,6 +147,7 @@ export default function AdvancedSection({ client: given }: { client?: Api }) {
   }
 
   function change(next: Partial<Values>): void {
+    generation.current += 1
     setValues({ ...values!, ...next })
     setSaved(false)
   }
