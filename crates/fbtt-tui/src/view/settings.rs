@@ -16,9 +16,9 @@ use crate::format;
 use crate::modal::{Input, Masked, keys_hint};
 use crate::model::Model;
 use crate::settings::{
-    DAY_NAMES, DownloadsRow, Focus, HTTP_HELP, NEW_ADDRESS, PROXY_HELP, ProxyRow, SECTIONS,
-    SEEDING_HELP, SET_IN_CONFIG, SeedingRow, SettingsScreen, SpeedRow, TOO_OLD, TuiSection,
-    UDP_LINE, normal_row,
+    ConnectionRow, DAY_NAMES, DownloadsRow, Focus, HTTP_HELP, INCOMING_OFF_NOTE, INTERFACE_HELP,
+    NEW_ADDRESS, PROXY_HELP, PrivacyRow, ProxyRow, SECTIONS, SEEDING_HELP, SET_IN_CONFIG,
+    SeedingRow, SettingsScreen, SpeedRow, TOO_OLD, TuiSection, UDP_LINE, normal_row,
 };
 use crate::theme;
 
@@ -289,7 +289,8 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> (Vec<Line<'static>>, 
     // The line the cursor stands on, which is what the scroll is measured against.
     let mut cursor_line = 0;
     if !screen.section_ready() {
-        let text = if screen.unsupported && screen.section != TuiSection::Speed {
+        let too_old = screen.too_old();
+        let text = if too_old {
             TOO_OLD
         } else {
             "Loading settings."
@@ -299,7 +300,7 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> (Vec<Line<'static>>, 
                 format::safe(error),
                 Style::new().fg(theme::RED_500),
             ))
-        } else if screen.unsupported {
+        } else if too_old {
             Line::from(Span::styled(text, Style::new().fg(theme::AMBER_500)))
         } else {
             muted(text)
@@ -499,6 +500,10 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> (Vec<Line<'static>>, 
         }
         TuiSection::Proxy => proxy_lines(&mut lines, screen, width, room, &mut cursor_line),
         TuiSection::Seeding => seeding_lines(&mut lines, screen, width, room, &mut cursor_line),
+        TuiSection::Connection => {
+            connection_lines(&mut lines, screen, width, room, &mut cursor_line)
+        }
+        TuiSection::Privacy => privacy_lines(&mut lines, screen, width, room, &mut cursor_line),
     }
     (lines, cursor_line)
 }
@@ -748,4 +753,254 @@ fn proxy_lines(
         save.spans[1].style = Style::new().fg(theme::INK_400);
     }
     lines.push(save);
+}
+
+/// The connection section: the port, the forwarding switches, the two peer limits and encryption.
+fn connection_lines(
+    lines: &mut Vec<Line<'static>>,
+    screen: &SettingsScreen,
+    width: usize,
+    room: usize,
+    cursor_line: &mut usize,
+) {
+    let form = &screen.connection;
+    let fields = screen.focus == Focus::Fields;
+    let editing = screen.editing;
+    let at = form.current();
+    let on = |row: ConnectionRow| fields && at == row;
+    let mut mark = |lines: &Vec<Line<'static>>, row: ConnectionRow| {
+        if at == row {
+            *cursor_line = lines.len();
+        }
+    };
+
+    mark(lines, ConnectionRow::Port);
+    lines.push(field(
+        "Listening port",
+        &form.port,
+        on(ConnectionRow::Port),
+        editing,
+        form.invalid == Some(ConnectionRow::Port),
+        room,
+    ));
+    // The engine is on another port than the file holds: a drawn random port, most of the time.
+    if let Some(port) = form.port_in_use.filter(|port| *port != form.saved_port) {
+        lines.push(muted(&format!("  Port in use now: {port}")));
+    }
+    mark(lines, ConnectionRow::RandomPort);
+    lines.push(switch(
+        "Use a random port on each start",
+        form.random_port,
+        on(ConnectionRow::RandomPort),
+    ));
+    mark(lines, ConnectionRow::Upnp);
+    lines.push(switch(
+        "Forward the port with UPnP",
+        form.upnp,
+        on(ConnectionRow::Upnp),
+    ));
+    mark(lines, ConnectionRow::Natpmp);
+    lines.push(switch(
+        "Forward the port with NAT-PMP",
+        form.natpmp,
+        on(ConnectionRow::Natpmp),
+    ));
+    if form.incoming_off_for_proxy {
+        lines.extend(wrapped(INCOMING_OFF_NOTE, width, theme::AMBER_500));
+    }
+    lines.push(Line::default());
+    mark(lines, ConnectionRow::MaxConnections);
+    lines.push(field(
+        "Maximum connections",
+        &form.max,
+        on(ConnectionRow::MaxConnections),
+        editing,
+        form.invalid == Some(ConnectionRow::MaxConnections),
+        room,
+    ));
+    mark(lines, ConnectionRow::MaxPerTorrent);
+    lines.push(field(
+        "Maximum connections per torrent",
+        &form.per,
+        on(ConnectionRow::MaxPerTorrent),
+        editing,
+        form.invalid == Some(ConnectionRow::MaxPerTorrent),
+        room,
+    ));
+    mark(lines, ConnectionRow::Encryption);
+    let encryption = match form.encryption {
+        fbtt_core::Encryption::Preferred => "Preferred",
+        fbtt_core::Encryption::Forced => "Forced",
+        fbtt_core::Encryption::Disabled => "Disabled",
+    };
+    lines.push(choice_row(
+        "Encryption",
+        encryption,
+        on(ConnectionRow::Encryption),
+    ));
+    lines.push(Line::default());
+    mark(lines, ConnectionRow::Save);
+    lines.push(save_row(on(ConnectionRow::Save), screen.saving()));
+}
+
+/// A privacy switch: drawn off, with the reason beside it, while an override keeps it off.
+fn privacy_switch(
+    screen: &SettingsScreen,
+    text: &str,
+    row: PrivacyRow,
+    on: bool,
+    on_row: bool,
+) -> Line<'static> {
+    let form = &screen.privacy;
+    if !form.forced(row) {
+        return switch(text, on, on_row);
+    }
+    let mut line = switch(text, false, on_row);
+    line.spans.push(Span::styled(
+        format!("  {}", form.forced_reason(row)),
+        Style::new().fg(theme::INK_400),
+    ));
+    line
+}
+
+/// The privacy section: the discovery switches, the network interface and the blocklist.
+fn privacy_lines(
+    lines: &mut Vec<Line<'static>>,
+    screen: &SettingsScreen,
+    width: usize,
+    room: usize,
+    cursor_line: &mut usize,
+) {
+    let form = &screen.privacy;
+    let fields = screen.focus == Focus::Fields;
+    let editing = screen.editing;
+    let at = form.current();
+    let on = |row: PrivacyRow| fields && at == row;
+    let mut mark = |lines: &Vec<Line<'static>>, row: PrivacyRow| {
+        if at == row {
+            *cursor_line = lines.len();
+        }
+    };
+
+    mark(lines, PrivacyRow::Dht);
+    lines.push(privacy_switch(
+        screen,
+        "DHT",
+        PrivacyRow::Dht,
+        form.dht,
+        on(PrivacyRow::Dht),
+    ));
+    mark(lines, PrivacyRow::Pex);
+    lines.push(privacy_switch(
+        screen,
+        "Peer exchange",
+        PrivacyRow::Pex,
+        form.pex,
+        on(PrivacyRow::Pex),
+    ));
+    mark(lines, PrivacyRow::Lsd);
+    lines.push(privacy_switch(
+        screen,
+        "Local peer discovery",
+        PrivacyRow::Lsd,
+        form.lsd,
+        on(PrivacyRow::Lsd),
+    ));
+    lines.push(Line::default());
+    mark(lines, PrivacyRow::Interface);
+    let interface = match &form.interface {
+        None => "Any".to_string(),
+        Some(name) => format::safe(name),
+    };
+    lines.push(choice_row(
+        "Network interface",
+        &interface,
+        on(PrivacyRow::Interface),
+    ));
+    lines.extend(wrapped(INTERFACE_HELP, width, theme::INK_400));
+    if form.interface_up == Some(false)
+        && let Some(name) = &form.saved_interface
+    {
+        lines.extend(wrapped(
+            &fbtt_core::interfaces::waiting_for(name),
+            width,
+            theme::AMBER_500,
+        ));
+    }
+    lines.push(Line::default());
+    lines.push(heading("Blocklist"));
+    mark(lines, PrivacyRow::Blocklist);
+    lines.push(field(
+        "File or web address",
+        &form.blocklist,
+        on(PrivacyRow::Blocklist),
+        editing,
+        form.invalid == Some(PrivacyRow::Blocklist),
+        room,
+    ));
+    mark(lines, PrivacyRow::UpdateNow);
+    let style = if on(PrivacyRow::UpdateNow) {
+        Style::new().fg(theme::INK_950).bg(theme::INK_50)
+    } else {
+        Style::new().fg(theme::VIOLET_400)
+    };
+    lines.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled(" Update now ", style),
+    ]));
+    let state = &form.state;
+    if state.updated_unix.is_some() || state.ranges > 0 {
+        let mut text = format!(
+            "  {} ranges blocked   {} lines skipped",
+            state.ranges, state.skipped
+        );
+        if let Some(at) = state.updated_unix {
+            text.push_str("   ");
+            text.push_str(&utc_minute(at));
+        }
+        lines.push(muted(&text));
+    }
+    if let Some(text) = &state.problem {
+        lines.push(problem(text));
+    }
+    lines.push(Line::default());
+    mark(lines, PrivacyRow::Save);
+    lines.push(save_row(on(PrivacyRow::Save), screen.saving()));
+}
+
+/// Seconds since the Unix epoch as `YYYY-MM-DD HH:MM UTC`. The terminal client has no time zone
+/// database, so the time is said in UTC rather than guessed in a local zone.
+fn utc_minute(unix: u64) -> String {
+    let days = i64::try_from(unix / 86_400).unwrap_or(i64::MAX / 2);
+    let minute_of_day = (unix % 86_400) / 60;
+    // Howard Hinnant's days-to-civil: exact for every day after the epoch.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        minute_of_day / 60,
+        minute_of_day % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::utc_minute;
+
+    #[test]
+    fn utc_minute_names_the_day_and_minute() {
+        assert_eq!(utc_minute(0), "1970-01-01 00:00 UTC");
+        assert_eq!(utc_minute(951_782_400), "2000-02-29 00:00 UTC");
+        assert_eq!(utc_minute(1_764_590_400 + 59), "2025-12-01 12:00 UTC");
+        assert_eq!(utc_minute(4_102_444_799), "2099-12-31 23:59 UTC");
+        // The largest value a server could send does not panic.
+        let _ = utc_minute(u64::MAX);
+    }
 }

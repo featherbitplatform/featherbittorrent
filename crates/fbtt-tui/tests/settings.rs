@@ -2007,14 +2007,15 @@ fn an_untouched_connection_form_sends_what_was_loaded() {
 #[test]
 fn encryption_cycles_through_the_three_choices() {
     let snap = with_connection(connection_view());
-    let mut model = open_connection(&snap);
-    down(&mut model, &snap, 6);
     let mut seen = Vec::new();
-    for _ in 0..3 {
-        press(&mut model, &snap, KeyCode::Right);
+    for presses in 1..=3 {
+        let mut model = open_connection(&snap);
+        down(&mut model, &snap, 6);
+        for _ in 0..presses {
+            press(&mut model, &snap, KeyCode::Right);
+        }
         let actions = model.handle_key(ctrl_s(), &snap);
         seen.push(connection_change(&actions).encryption);
-        let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
     }
     assert_eq!(
         seen,
@@ -2046,7 +2047,10 @@ fn connection_form_refuses_a_bad_port() {
         let mut model = open_connection(&snap);
         replace_field(&mut model, &snap, bad);
         let actions = model.handle_key(ctrl_s(), &snap);
-        assert!(actions.is_empty(), "{bad:?}: a change went out: {actions:?}");
+        assert!(
+            actions.is_empty(),
+            "{bad:?}: a change went out: {actions:?}"
+        );
         let screen = Screen::new(&model, &snap, 120, 40);
         let text = screen.text();
         assert!(text.contains(BAD_PORT), "{bad:?}: {text}");
@@ -2080,7 +2084,10 @@ fn connection_form_refuses_bad_limits() {
         down(&mut model, &snap, 4);
         replace_field(&mut model, &snap, bad);
         let actions = model.handle_key(ctrl_s(), &snap);
-        assert!(actions.is_empty(), "{bad:?}: a change went out: {actions:?}");
+        assert!(
+            actions.is_empty(),
+            "{bad:?}: a change went out: {actions:?}"
+        );
         let screen = Screen::new(&model, &snap, 120, 40);
         let text = screen.text();
         assert!(text.contains(BAD_MAX), "{bad:?}: {text}");
@@ -2095,7 +2102,10 @@ fn connection_form_refuses_bad_limits() {
         down(&mut model, &snap, 5);
         replace_field(&mut model, &snap, bad);
         let actions = model.handle_key(ctrl_s(), &snap);
-        assert!(actions.is_empty(), "{bad:?}: a change went out: {actions:?}");
+        assert!(
+            actions.is_empty(),
+            "{bad:?}: a change went out: {actions:?}"
+        );
         let screen = Screen::new(&model, &snap, 120, 40);
         let text = screen.text();
         assert!(text.contains(BAD_PER), "{bad:?}: {text}");
@@ -2181,6 +2191,17 @@ fn connection_form_asks_before_leaving_with_changes() {
         screen.find("6881").is_some() && screen.find("7777").is_none(),
         "{text}"
     );
+
+    // Discarded on the way to another section, the screen stays up and the form holds the loaded
+    // values again when it comes back.
+    replace_field(&mut model, &snap, "7777");
+    press(&mut model, &snap, KeyCode::Tab);
+    press(&mut model, &snap, KeyCode::Up);
+    assert!(model.handle_key(letter('d'), &snap).is_empty());
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Tab);
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(connection_change(&actions).listen_port, 6881);
 }
 
 #[test]
@@ -2271,7 +2292,10 @@ fn a_too_old_answer_hides_only_that_section_and_leaves_nothing_unsaved() {
     let _ = model.handle_key(ctrl_s(), &snap);
     let _ = model.push_notice(Notice::Error(TOO_OLD.to_string()), Instant::now());
     let text = Screen::new(&model, &snap, 120, 40).text();
-    assert!(text.contains(TOO_OLD) && !text.contains("Peer exchange"), "{text}");
+    assert!(
+        text.contains(TOO_OLD) && !text.contains("Peer exchange"),
+        "{text}"
+    );
     assert!(!is_dirty(&mut model, &snap));
     reopen_at(&mut model, &snap, 4);
     let actions = model.handle_key(ctrl_s(), &snap);
@@ -2354,34 +2378,39 @@ fn a_privacy_change_carries_every_field() {
         }
     );
     // Clearing the blocklist field sends no source and keeps the rest.
-    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    let mut model = open_privacy(&snap);
     down(&mut model, &snap, 4);
     replace_field(&mut model, &snap, "");
     let actions = model.handle_key(ctrl_s(), &snap);
     let change = privacy_change(&actions);
     assert_eq!(change.blocklist, None);
     assert_eq!(change.interface, Some("eth0".to_string()));
-    assert!(change.dht && change.pex && change.lsd);
+    assert!(!change.dht && change.pex && change.lsd);
 }
 
 #[test]
 fn the_interface_row_offers_any_and_the_names() {
     let snap = with_privacy(privacy_view());
-    let mut model = open_privacy(&snap);
-    down(&mut model, &snap, 3);
     let mut seen = Vec::new();
-    for _ in 0..3 {
-        press(&mut model, &snap, KeyCode::Right);
+    for presses in 1..=3 {
+        let mut model = open_privacy(&snap);
+        down(&mut model, &snap, 3);
+        for _ in 0..presses {
+            press(&mut model, &snap, KeyCode::Right);
+        }
         let actions = model.handle_key(ctrl_s(), &snap);
         seen.push(privacy_change(&actions).interface);
-        let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
     }
     assert_eq!(
         seen,
         vec![Some("eth0".to_string()), Some("wg0".to_string()), None]
     );
+    let model = open_privacy(&snap);
     let text = Screen::new(&model, &snap, 120, 40).text();
-    assert!(text.contains("Network interface") && text.contains(" Any "), "{text}");
+    assert!(
+        text.contains("Network interface") && text.contains(" Any "),
+        "{text}"
+    );
 }
 
 #[test]
@@ -2398,15 +2427,16 @@ fn the_away_interface_stays_selected() {
     // Saved untouched, the binding stays.
     let actions = model.handle_key(ctrl_s(), &snap);
     assert_eq!(privacy_change(&actions).interface, Some("tun9".to_string()));
-    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
     // It is one of the choices: Any, eth0, then the away one again.
-    down(&mut model, &snap, 3);
     let mut seen = Vec::new();
-    for _ in 0..3 {
-        press(&mut model, &snap, KeyCode::Right);
+    for presses in 1..=3 {
+        let mut model = open_privacy(&snap);
+        down(&mut model, &snap, 3);
+        for _ in 0..presses {
+            press(&mut model, &snap, KeyCode::Right);
+        }
         let actions = model.handle_key(ctrl_s(), &snap);
         seen.push(privacy_change(&actions).interface);
-        let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
     }
     assert_eq!(
         seen,
@@ -2436,12 +2466,13 @@ fn a_forced_off_switch_cannot_be_toggled_and_says_why() {
     assert!(text.contains("Off while a proxy is set"), "{text}");
     // Space on it changes nothing: the stored value goes out as it was, and the form is clean.
     press(&mut model, &snap, KeyCode::Char(' '));
-    press(&mut model, &snap, KeyCode::Enter);
     assert!(!is_dirty(&mut model, &snap), "a forced switch was toggled");
+    // Not dirty, so Esc left: open it again on the same model.
+    reopen_at(&mut model, &snap, 5);
     let actions = model.handle_key(ctrl_s(), &snap);
     assert!(privacy_change(&actions).dht);
     // PEX beside it is not forced and still flips.
-    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    let mut model = open_privacy(&snap);
     press(&mut model, &snap, KeyCode::Down);
     press(&mut model, &snap, KeyCode::Char(' '));
     let actions = model.handle_key(ctrl_s(), &snap);
@@ -2534,7 +2565,11 @@ fn the_blocklist_counts_and_problem_are_drawn_safely() {
 
 #[test]
 fn a_bad_blocklist_source_is_refused() {
-    for bad in ["relative/list.p2p", "ftp://lists.example/x", "https://user:pw@lists.example/x"] {
+    for bad in [
+        "relative/list.p2p",
+        "ftp://lists.example/x",
+        "https://user:pw@lists.example/x",
+    ] {
         let snap = with_privacy(privacy_view());
         let mut model = open_privacy(&snap);
         down(&mut model, &snap, 4);
@@ -2564,6 +2599,21 @@ fn privacy_form_asks_before_leaving_with_changes() {
     reopen_at(&mut model, &snap, 5);
     let actions = model.handle_key(ctrl_s(), &snap);
     assert!(privacy_change(&actions).dht, "discard did not restore DHT");
+
+    // Discarded on the way to another section, without leaving the screen.
+    let mut model = open_privacy(&snap);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    press(&mut model, &snap, KeyCode::Tab);
+    press(&mut model, &snap, KeyCode::Up);
+    assert!(model.handle_key(letter('d'), &snap).is_empty());
+    assert!(model.settings.is_some());
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Tab);
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(
+        privacy_change(&actions).dht,
+        "discard did not restore DHT on the open screen"
+    );
 }
 
 #[test]
@@ -2579,4 +2629,56 @@ fn privacy_form_is_clean_after_a_save() {
         model.settings.is_none(),
         "Esc asked about changes after a save"
     );
+}
+
+#[test]
+fn an_open_form_follows_what_the_engine_says() {
+    // The saved values stay the same; only what the engine reports moves, as after Update now.
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    let newer = with_privacy(fbtt_core::PrivacyView {
+        interface_up: Some(false),
+        interface: None,
+        blocklist_state: fbtt_core::BlocklistState {
+            ranges: 77,
+            skipped: 0,
+            updated_unix: Some(0),
+            problem: None,
+        },
+        forced_off: fbtt_core::ForcedOff {
+            dht: true,
+            pex: false,
+            lsd: false,
+        },
+        ..privacy_view()
+    });
+    model.sync_selection(&newer);
+    let text = Screen::new(&model, &newer, 140, 40).text();
+    assert!(text.contains("77 ranges blocked"), "{text}");
+    assert!(text.contains("Off for this run"), "{text}");
+    // The same while something is typed.
+    press(&mut model, &newer, KeyCode::Down);
+    press(&mut model, &newer, KeyCode::Char(' '));
+    let newest = with_privacy(fbtt_core::PrivacyView {
+        blocklist_state: fbtt_core::BlocklistState {
+            ranges: 88,
+            ..Default::default()
+        },
+        ..privacy_view()
+    });
+    model.sync_selection(&newest);
+    let text = Screen::new(&model, &newest, 140, 40).text();
+    assert!(text.contains("88 ranges blocked"), "{text}");
+
+    let snap = with_connection(connection_view());
+    let mut model = open_connection(&snap);
+    let newer = with_connection(fbtt_core::ConnectionView {
+        port_in_use: Some(50001),
+        incoming_off_for_proxy: true,
+        ..connection_view()
+    });
+    model.sync_selection(&newer);
+    let text = Screen::new(&model, &newer, 160, 40).text();
+    assert!(text.contains("Port in use now: 50001"), "{text}");
+    assert!(text.contains("While a proxy is set"), "{text}");
 }
