@@ -3110,3 +3110,72 @@ fn the_blocklist_source_is_trimmed() {
     let actions = model.handle_key(ctrl_s(), &snap);
     assert_eq!(privacy_change(&actions).blocklist, None);
 }
+
+#[test]
+fn a_silent_update_stops_being_waited_on_after_the_timeout() {
+    // The update went through with no notice and left the blocklist state as it was.
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    down(&mut model, &snap, 5);
+    let actions = press(&mut model, &snap, KeyCode::Enter);
+    assert_eq!(actions, vec![Action::Command(Command::UpdateBlocklist)]);
+    let start = Instant::now();
+    model.tick(start);
+    model.tick(start + std::time::Duration::from_secs(10));
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(!privacy_change(&actions).dht);
+    let line = "The server refused it.";
+    let _ = model.push_notice(
+        Notice::Error(line.to_string()),
+        start + std::time::Duration::from_secs(11),
+    );
+    // A tick past the save's own timeout: had the save still been waiting, the line would go.
+    model.tick(start + std::time::Duration::from_secs(25));
+    let screen = Screen::new(&model, &snap, 140, 40);
+    let text = screen.text();
+    assert!(
+        text.contains(line) && !text.contains("No answer from the server."),
+        "the save's refusal is not shown:\n{text}"
+    );
+    // The save is no longer out, and the form still holds what was typed.
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(
+        !privacy_change(&actions).dht,
+        "the save was still waiting, or the edit was lost"
+    );
+}
+
+#[test]
+fn an_unrelated_info_does_not_end_the_wait_for_an_update() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    down(&mut model, &snap, 5);
+    let actions = press(&mut model, &snap, KeyCode::Enter);
+    assert_eq!(actions, vec![Action::Command(Command::UpdateBlocklist)]);
+    let _ = model.push_notice(
+        Notice::Info("Added Big.Buck.Bunny.".to_string()),
+        Instant::now(),
+    );
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(!privacy_change(&actions).dht);
+    let _ = model.push_notice(Notice::Error(TOO_OLD.to_string()), Instant::now());
+    let screen = Screen::new(&model, &snap, 140, 40);
+    let text = screen.text();
+    assert!(
+        text.contains(TOO_OLD) && text.contains("Peer exchange"),
+        "the update's refusal was taken for the save's:\n{text}"
+    );
+    let (_, y) = screen.find("DHT").expect("the DHT row");
+    assert!(
+        screen.lines()[y].contains("[ ]"),
+        "the DHT edit was discarded:\n{text}"
+    );
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    press(&mut model, &snap, KeyCode::Esc);
+    assert!(
+        model.settings.is_none(),
+        "the save's Saved. was not taken: Esc asked about changes"
+    );
+}

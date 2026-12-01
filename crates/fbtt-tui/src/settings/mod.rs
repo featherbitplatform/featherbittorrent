@@ -1570,9 +1570,13 @@ pub struct SettingsScreen {
     /// routes but not that section's, so the section says so and holds nothing unsaved. Only
     /// sections newer than the settings routes are ever listed (see [`TOO_OLD_ROUTES`]).
     too_old_sections: Vec<TuiSection>,
-    /// `Update now` went out and its answer, if it has one, has not come back. Only a failure is
-    /// answered with a notice; a load that went through shows in the next snapshot's blocklist state.
-    update_sent: bool,
+    /// `Update now` went out and its answer, if it has one, has not come back: `Some`, holding the
+    /// first clock reading after the send (`None` until the next tick or notice says what time it is),
+    /// the way [`InFlight::started`] does. Only a failure is answered with a notice; a load that went
+    /// through answers with none, and shows in the next snapshot's blocklist state when that state
+    /// moves. When it does not move, the wait ends after [`SAVE_TIMEOUT`], so a refusal after that is
+    /// never taken for the update's.
+    update_sent: Option<Option<Instant>>,
     /// Whether the downloads values have arrived.
     pub(crate) downloads_loaded: bool,
     /// Whether the speed values have arrived.
@@ -1618,7 +1622,7 @@ impl SettingsScreen {
             connection_loaded: false,
             privacy_loaded: false,
             too_old_sections: Vec::new(),
-            update_sent: false,
+            update_sent: None,
             downloads_loaded: false,
             speed_loaded: false,
             unsupported: false,
@@ -1753,7 +1757,7 @@ impl SettingsScreen {
         self.connection_loaded = true;
         // A load that went through answers with no notice: the state it left is the answer.
         if self.privacy_loaded && view.privacy.blocklist_state != self.privacy.state {
-            self.update_sent = false;
+            self.update_sent = None;
         }
         let fresh = PrivacyForm::new(
             &view.privacy,
@@ -2093,7 +2097,7 @@ impl SettingsScreen {
         if self.in_flight.is_some() {
             return ScreenAnswer::Stay;
         }
-        self.update_sent = true;
+        self.update_sent = Some(None);
         ScreenAnswer::Send(Command::UpdateBlocklist)
     }
 
@@ -2528,6 +2532,7 @@ impl SettingsScreen {
     /// says so and frees the Save row; the form stays as typed, still unsaved.
     pub(crate) fn tick(&mut self, now: Instant) {
         self.settle_abandoned(now);
+        self.settle_update(now);
         let Some(flight) = self.in_flight.as_mut() else {
             return;
         };
@@ -2535,6 +2540,18 @@ impl SettingsScreen {
         if now.saturating_duration_since(started) >= SAVE_TIMEOUT {
             self.abandon_save(false);
             self.error = Some(NO_ANSWER.to_string());
+        }
+    }
+
+    /// Starts the clock on an `Update now` that is waited on, and stops waiting once it has gone
+    /// [`SAVE_TIMEOUT`] without a refusal: an update that went through silently is not waited on for
+    /// ever.
+    fn settle_update(&mut self, now: Instant) {
+        if let Some(started) = self.update_sent.as_mut() {
+            let started = *started.get_or_insert(now);
+            if now.saturating_duration_since(started) >= SAVE_TIMEOUT {
+                self.update_sent = None;
+            }
         }
     }
 
@@ -2561,16 +2578,16 @@ impl SettingsScreen {
         // it waits, the first refusal is its, even when a save went out after it. It is shown on the
         // line a refusal goes to and nothing else: no section is marked too old, no edit is lost, and
         // the save keeps waiting for its own answer.
-        if self.update_sent {
-            match notice {
-                Notice::Error(text) | Notice::SignInRefused(text) => {
-                    self.update_sent = false;
-                    self.error = Some(text.clone());
-                    return NoticeAnswer::stay();
-                }
-                Notice::Info(_) => self.update_sent = false,
-                Notice::Play(_) => {}
-            }
+        //
+        // No line of information is ever the update's (neither backend sends one for it), so only a
+        // refusal, the blocklist state moving, or the timeout in `tick` ends the wait.
+        self.settle_update(now);
+        if self.update_sent.is_some()
+            && let Notice::Error(text) | Notice::SignInRefused(text) = notice
+        {
+            self.update_sent = None;
+            self.error = Some(text.clone());
+            return NoticeAnswer::stay();
         }
         if self.in_flight.is_none() {
             if let Notice::Error(text) = notice
