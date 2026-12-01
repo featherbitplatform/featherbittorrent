@@ -740,10 +740,15 @@ fn a_timed_out_save_then_a_retry_is_confirmed() {
         1,
         "the retry did not go out"
     );
-    // The retry is answered: that answer is the retry's, not a leftover of the timed-out send.
+    // Answers come in send order: the first is the timed-out send's late one, and the next is the
+    // retry's.
     let _ = model.push_notice(
         Notice::Info("Saved.".to_string()),
         start + std::time::Duration::from_secs(12),
+    );
+    let _ = model.push_notice(
+        Notice::Info("Saved.".to_string()),
+        start + std::time::Duration::from_secs(13),
     );
     assert!(
         !is_dirty(&mut model, &snap),
@@ -2854,32 +2859,6 @@ fn a_failed_update_shows_its_error() {
 }
 
 #[test]
-fn a_saved_answer_after_an_update_error_is_still_taken() {
-    // Update now goes out first, then a save: the first refusal is the update's, and the `Saved.`
-    // after it is the save's.
-    let snap = with_privacy(privacy_view());
-    let mut model = open_privacy(&snap);
-    press(&mut model, &snap, KeyCode::Char(' '));
-    down(&mut model, &snap, 5);
-    let actions = press(&mut model, &snap, KeyCode::Enter);
-    assert_eq!(actions, vec![Action::Command(Command::UpdateBlocklist)]);
-    let actions = model.handle_key(ctrl_s(), &snap);
-    assert!(!privacy_change(&actions).dht);
-    let _ = model.push_notice(Notice::Error(TOO_OLD.to_string()), Instant::now());
-    let text = Screen::new(&model, &snap, 140, 40).text();
-    assert!(
-        text.contains(TOO_OLD) && text.contains("Peer exchange"),
-        "the update's refusal was taken for the save's:\n{text}"
-    );
-    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
-    press(&mut model, &snap, KeyCode::Esc);
-    assert!(
-        model.settings.is_none(),
-        "the save's Saved. was not taken: Esc asked about changes"
-    );
-}
-
-#[test]
 fn an_update_that_went_through_is_not_waited_on() {
     // A load that works answers with no notice, only with a new blocklist state: a refusal after
     // that is the save's.
@@ -3159,8 +3138,6 @@ fn an_unrelated_info_does_not_end_the_wait_for_an_update() {
         Notice::Info("Added Big.Buck.Bunny.".to_string()),
         Instant::now(),
     );
-    let actions = model.handle_key(ctrl_s(), &snap);
-    assert!(!privacy_change(&actions).dht);
     let _ = model.push_notice(Notice::Error(TOO_OLD.to_string()), Instant::now());
     let screen = Screen::new(&model, &snap, 140, 40);
     let text = screen.text();
@@ -3173,6 +3150,8 @@ fn an_unrelated_info_does_not_end_the_wait_for_an_update() {
         screen.lines()[y].contains("[ ]"),
         "the DHT edit was discarded:\n{text}"
     );
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(!privacy_change(&actions).dht);
     let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
     press(&mut model, &snap, KeyCode::Esc);
     assert!(
@@ -4159,5 +4138,172 @@ fn wide_arguments_edited_across_line_breaks_draw() {
         for width in [30, 45] {
             draw_inside(&model, &snap, width, 10);
         }
+    }
+}
+
+// Answers that arrive for a section other than the open one, or after the screen stopped waiting.
+
+#[test]
+fn save_changes_does_not_ride_on_another_sections_save() {
+    let snap = loaded(false);
+    // Speed is saved as loaded, so it is not dirty while its save is out.
+    let mut model = open_speed(&snap);
+    assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
+    press(&mut model, &snap, KeyCode::Tab);
+    press(&mut model, &snap, KeyCode::Up);
+    press(&mut model, &snap, KeyCode::Tab);
+    let typed = dir("elsewhere").display().to_string();
+    replace_field(&mut model, &snap, &typed);
+    press(&mut model, &snap, KeyCode::Esc);
+    assert!(
+        model.handle_key(letter('s'), &snap).is_empty(),
+        "a save went out while another was out"
+    );
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(
+        text.contains("You have unsaved changes in Downloads."),
+        "the question went away with nothing saved:\n{text}"
+    );
+    // Speed's answer leaves the screen open with what was typed in Downloads.
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    assert!(model.settings.is_some(), "the edits in Downloads were lost");
+    // The question is still up, and now it saves Downloads.
+    let actions = model.handle_key(letter('s'), &snap);
+    match actions.as_slice() {
+        [
+            Action::Command(Command::Settings(SettingsCommand::Save(SettingsChange::Downloads(
+                change,
+            )))),
+        ] => assert_eq!(change.default_dir, PathBuf::from(&typed)),
+        other => panic!("expected the downloads save, got {other:?}"),
+    }
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    assert!(model.settings.is_none(), "did not leave once saved");
+}
+
+#[test]
+fn a_late_answer_after_the_timeout_is_not_taken_for_the_next_save() {
+    let snap = loaded(false);
+    let mut model = open_speed(&snap);
+    replace_field(&mut model, &snap, "64");
+    assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
+    let start = Instant::now();
+    model.tick(start);
+    model.tick(start + std::time::Duration::from_secs(11));
+    replace_field(&mut model, &snap, "65");
+    assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
+    // The timed-out send's answer arrives late, inside the remote request timeout.
+    let _ = model.push_notice(
+        Notice::Info("Saved.".to_string()),
+        start + std::time::Duration::from_secs(25),
+    );
+    assert!(
+        model.handle_key(ctrl_s(), &snap).is_empty(),
+        "the late answer was taken for the retry's"
+    );
+    // The retry's own refusal is shown.
+    let line = "the engine did not take it";
+    let _ = model.push_notice(
+        Notice::Error(line.to_string()),
+        start + std::time::Duration::from_secs(26),
+    );
+    let text = Screen::new(&model, &snap, 120, 30).text();
+    assert!(text.contains(line), "{text}");
+    assert!(is_dirty(&mut model, &snap));
+}
+
+#[test]
+fn a_refusal_while_a_save_and_an_update_are_out_is_the_saves() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    down(&mut model, &snap, 5);
+    let actions = press(&mut model, &snap, KeyCode::Enter);
+    assert_eq!(actions, vec![Action::Command(Command::UpdateBlocklist)]);
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(!privacy_change(&actions).dht);
+    let start = Instant::now();
+    model.tick(start);
+    let line = "The server refused it.";
+    let _ = model.push_notice(Notice::Error(line.to_string()), start);
+    // The save is no longer out: Save goes out again at once.
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(
+        !privacy_change(&actions).dht,
+        "the save was still waiting: its refusal was taken for the update's"
+    );
+    let _ = model.push_notice(Notice::Error(line.to_string()), start);
+    model.tick(start + std::time::Duration::from_secs(11));
+    let text = Screen::new(&model, &snap, 140, 40).text();
+    assert!(
+        text.contains(line) && !text.contains("No answer from the server."),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_too_old_answer_for_another_section_does_not_stop_the_typing() {
+    let snap = with_privacy(privacy_view());
+    // Connection is saved as loaded, so the cursor can leave it while the save is out.
+    let mut model = open_connection(&snap);
+    connection_change(&model.handle_key(ctrl_s(), &snap));
+    press(&mut model, &snap, KeyCode::Tab);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Tab);
+    down(&mut model, &snap, 4);
+    press(&mut model, &snap, KeyCode::Enter);
+    type_text(&mut model, &snap, "abc");
+    let _ = model.push_notice(Notice::Error(TOO_OLD.to_string()), Instant::now());
+    type_text(&mut model, &snap, "def");
+    press(&mut model, &snap, KeyCode::Enter);
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(
+        text.contains("abcdef"),
+        "the typing in Privacy was stopped:\n{text}"
+    );
+    assert!(!text.contains(TOO_OLD), "{text}");
+}
+
+#[test]
+fn a_refusal_is_shown_on_the_section_it_was_for() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_connection(&snap);
+    connection_change(&model.handle_key(ctrl_s(), &snap));
+    press(&mut model, &snap, KeyCode::Tab);
+    press(&mut model, &snap, KeyCode::Down);
+    let line = "the engine did not take it";
+    let _ = model.push_notice(Notice::Error(line.to_string()), Instant::now());
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(text.contains("Peer exchange"), "{text}");
+    assert!(
+        !text.contains(line),
+        "Connection's refusal is shown on Privacy:\n{text}"
+    );
+    press(&mut model, &snap, KeyCode::Up);
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(text.contains("Listening port"), "{text}");
+    assert!(text.contains(line), "Connection's refusal is lost:\n{text}");
+}
+
+#[test]
+fn a_too_old_seeding_sends_nothing() {
+    let snap = loaded(false);
+    let mut model = open_seeding(&snap);
+    replace_field(&mut model, &snap, "3");
+    seeding_change(&model.handle_key(ctrl_s(), &snap));
+    let _ = model.push_notice(Notice::Error(TOO_OLD.to_string()), Instant::now());
+    assert!(
+        model.handle_key(ctrl_s(), &snap).is_empty(),
+        "a too-old Seeding still saves"
+    );
+}
+
+#[test]
+fn every_key_description_starts_in_lower_case() {
+    for (key, action) in fbtt_tui::keys::KEYS {
+        assert!(
+            !action.starts_with(char::is_uppercase),
+            "{key}: {action:?} starts with a capital"
+        );
     }
 }
