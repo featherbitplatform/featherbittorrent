@@ -26,11 +26,11 @@ use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use fbtt_core::scratch::ScratchDir;
 use fbtt_core::{
-    AddSource, AltSpeedConfig, AuthConfig, Client, ClockTime, Command, Config, Connection,
-    ConnectionChange, Day, DeviceCommand, DeviceEntry, DirListing, Encryption, LibraryLock,
-    LinkState, LiveLimits, LoginMethod, Notice, Paths, PrivacyConfig, RemoteBackend, RemoteTarget,
-    RowState, Schedule, Secret, SeedAction, SeedingConfig, ServerConfig, SettingsChange,
-    SettingsCommand, SettingsState, TorrentId, UserEntry,
+    AddSource, AdvancedChange, AltSpeedConfig, AuthConfig, Client, ClockTime, Command, Config,
+    Connection, ConnectionChange, Day, DeviceCommand, DeviceEntry, DirListing, Encryption,
+    LibraryLock, LinkState, LiveLimits, LoginMethod, Notice, Paths, PrivacyConfig, RemoteBackend,
+    RemoteTarget, RowState, Schedule, Secret, SeedAction, SeedingConfig, ServerConfig,
+    SettingsChange, SettingsCommand, SettingsState, TorrentId, UserEntry,
 };
 use fbtt_server::Server;
 use fbtt_server::auth::password;
@@ -5352,4 +5352,94 @@ async fn a_bad_blocklist_source_is_refused_before_it_is_sent() {
     let line = text(notice_that(&mut client, |notice| matches!(notice, Notice::Error(_))).await);
     assert_eq!(line, "Write a file path or an http or https address.");
     shutdown(&mut client).await;
+}
+
+/// An Advanced section with a cache over the bound is refused before the request is built, in the
+/// words the server would use. The server here is the older one with no advanced route, so a request
+/// that went out would come back as "too old" instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_cache_is_refused_before_it_is_sent() {
+    let fake = Fake::plain();
+    let addr = serve(old_server_routes(&fake)).await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::None, None, None),
+        Secret::None,
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Advanced(AdvancedChange {
+            cache_size_mib: 16385,
+            recheck_on_completion: false,
+            preallocate: false,
+        }),
+    ))));
+    let line = text(notice_that(&mut client, |notice| matches!(notice, Notice::Error(_))).await);
+    assert_eq!(
+        line, "The disk cache must be from 0 to 16384 MiB.",
+        "the client's own check answered, and no request went out"
+    );
+
+    // A good one goes out, and the old server's 404 names that route only.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Advanced(AdvancedChange {
+            cache_size_mib: 8,
+            recheck_on_completion: false,
+            preallocate: false,
+        }),
+    ))));
+    let line = text(notice_that(&mut client, |notice| matches!(notice, Notice::Error(_))).await);
+    assert!(line.contains("too old"), "{line}");
+    let snap = client.snapshot();
+    assert!(
+        matches!(snap.settings, SettingsState::Loaded(_)),
+        "the 404 named the advanced route, not the settings this server has: {snap:?}"
+    );
+
+    shutdown(&mut client).await;
+}
+
+/// `Save(Advanced)` against a real server: the section goes out as `PUT /api/v1/settings/advanced`,
+/// the server writes it and puts its engine under it, and the view that comes back shows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_advanced_save_round_trip() {
+    let lib = Library::new("remote_advanced", vec![alice()], vec![]);
+    let (server, addr) = lib.serve().await;
+    let mut client = RemoteBackend::start(
+        target(addr, LoginMethod::Password, Some("alice"), None),
+        Secret::Password("hunter2".to_string().into()),
+        None,
+    );
+    wait_for(&mut client, |snapshot| {
+        matches!(snapshot.settings, SettingsState::Loaded(_)).then_some(())
+    })
+    .await;
+
+    let change = AdvancedChange {
+        cache_size_mib: 8,
+        recheck_on_completion: true,
+        preallocate: true,
+    };
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Advanced(change)
+    ))));
+    let line = text(notice_that(&mut client, |notice| matches!(notice, Notice::Info(_))).await);
+    assert_eq!(line, "Saved.");
+    let view = wait_for(&mut client, |snapshot| match &snapshot.settings {
+        SettingsState::Loaded(view) if view.advanced == change => Some(view.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(view.advanced, change);
+    assert_eq!(
+        server.disk_settings(),
+        fbt::DiskSettings::new(8 * 1024 * 1024, fbt::AllocationMode::Full, true)
+    );
+
+    shutdown(&mut client).await;
+    within(server.shutdown()).await.expect("the last save ran");
 }

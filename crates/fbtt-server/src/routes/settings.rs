@@ -55,11 +55,12 @@ use fbtt_core::interfaces::{
 };
 use fbtt_core::proxy::ProxyHealth;
 use fbtt_core::{
-    AltSpeedConfig, Binding, Config, ConnectionChange, ConnectionView, DownloadsChange,
-    DownloadsView, LiveLimits, OnCompleteView, PrivacyConfig, PrivacyView, ProxyChange,
-    ProxyProblem, ProxySetting, ProxyType, ProxyView, SeedingConfig, SettingsProblem, SettingsView,
-    engine_network, next_base, port_change, port_not_free, privacy_base, validate_alt_speed,
-    validate_connection, validate_downloads, validate_privacy, validate_seeding,
+    AdvancedChange, AdvancedView, AltSpeedConfig, Binding, Config, ConnectionChange,
+    ConnectionView, DownloadsChange, DownloadsView, LiveLimits, OnCompleteView, PrivacyConfig,
+    PrivacyView, ProxyChange, ProxyProblem, ProxySetting, ProxyType, ProxyView, SeedingConfig,
+    SettingsProblem, SettingsView, engine_network, next_base, port_change, port_not_free,
+    privacy_base, validate_advanced, validate_alt_speed, validate_connection, validate_downloads,
+    validate_privacy, validate_seeding,
 };
 use serde::Deserialize;
 
@@ -683,6 +684,7 @@ async fn view(
                 &list_now(shared.interfaces()).await,
             )
         },
+        advanced: AdvancedView::of(config),
     })
 }
 
@@ -1037,6 +1039,97 @@ pub(super) async fn put_connection(
                         )
                     };
                     Err(error)
+                }
+            },
+        )
+        .await
+        .map_err(|error| error.named(CONFIG_UNREADABLE))?;
+    Ok(Json(view(&shared, &config, &headers).await?))
+}
+
+/// The body `PUT /api/v1/settings/advanced` takes: every field named, and nothing else. A body that
+/// leaves one out or carries one this route does not know is a badly shaped request, not a section
+/// with a value guessed for it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AdvancedBody {
+    cache_size_mib: u64,
+    recheck_on_completion: bool,
+    preallocate: bool,
+}
+
+impl From<AdvancedBody> for AdvancedChange {
+    fn from(body: AdvancedBody) -> AdvancedChange {
+        AdvancedChange {
+            cache_size_mib: body.cache_size_mib,
+            recheck_on_completion: body.recheck_on_completion,
+            preallocate: body.preallocate,
+        }
+    }
+}
+
+/// `PUT /api/v1/settings/advanced`: the disk cache size and the two disk switches (the recheck on
+/// completion and pre-allocation), saved to `config.yaml` and applied to the running engine without a
+/// restart, answering the view the save left behind.
+///
+/// The cache is checked first (0 to 16384 MiB, `400 invalid_setting`), and a refusal writes nothing.
+/// The write is one rename for both places the section lives - the top-level `cache_size_mib` and the
+/// `advanced:` switches - so both land or neither. The engine then takes the three as one value; only
+/// once it has are they stored in the base, so a later proxy, connection or privacy save, which derive
+/// from the base, carry them. An engine that refuses puts the file and this run's view back to what
+/// they held, and answers `500 advanced_not_applied` with the engine's own line.
+pub(super) async fn put_advanced(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    given: Result<Json<AdvancedBody>, JsonRejection>,
+) -> Result<Json<SettingsView>, RouteError> {
+    let Json(body) = given?;
+    let change = AdvancedChange::from(body);
+    if let Err(problem) = validate_advanced(&change) {
+        return Err(problem_error(problem));
+    }
+    // The file's previous section, from the change step to the apply step's rollback.
+    let previous: Arc<Mutex<Option<AdvancedView>>> = Arc::default();
+    let previous_for_change = Arc::clone(&previous);
+    let applying = Arc::clone(&shared);
+    let config = shared
+        .write_config_running(
+            move |mut config| async move {
+                *locked(&previous_for_change) = Some(AdvancedView::of(&config));
+                change.apply_to(&mut config);
+                Ok(config)
+            },
+            move |config: &Config| {
+                let disk = config.disk_settings();
+                async move {
+                    let session = applying.session().clone();
+                    match session.set_disk_settings(disk).await {
+                        Ok(()) => {
+                            let mut base = applying.base_settings();
+                            base.set_disk(disk);
+                            applying.set_base_settings(base);
+                            Ok(())
+                        }
+                        Err(error) => {
+                            let line = clean(&error.to_string());
+                            tracing::warn!(error = %line, "the disk settings could not be applied to the engine");
+                            let previous = (*locked(&previous)).expect("the change step ran");
+                            let rollback = applying
+                                .rewrite_from_apply(move |config| previous.apply_to(config))
+                                .await;
+                            let line = match rollback {
+                                Ok(()) => line,
+                                Err(reason) => {
+                                    format!("{line} The file could not be put back: {reason}")
+                                }
+                            };
+                            Err(RouteError::new(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "advanced_not_applied",
+                                line,
+                            ))
+                        }
+                    }
                 }
             },
         )

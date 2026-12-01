@@ -63,6 +63,15 @@ async fn save_advanced(client: &mut Client, change: AdvancedChange) -> Notice {
     notice(client).await
 }
 
+/// Sends one player save on a connection and returns the notice that answers it.
+async fn save_on_connection(client: &mut Client, player: PlayerConfig) -> Notice {
+    assert!(
+        client.send(Command::SavePlayer(player)),
+        "the queue takes the save"
+    );
+    player_answer(client).await
+}
+
 /// Sends one player save and returns the notice that answers it.
 async fn save_player(client: &mut Client, player: PlayerConfig) -> Notice {
     assert!(
@@ -70,6 +79,17 @@ async fn save_player(client: &mut Client, player: PlayerConfig) -> Notice {
         "the queue takes the save"
     );
     notice(client).await
+}
+
+/// The answer to a player save on a connection: the next notice that is not the connection's own line
+/// about the stand-in server refusing it.
+async fn player_answer(client: &mut Client) -> Notice {
+    loop {
+        match notice(client).await {
+            Notice::Error(line) if line.contains("503") => continue,
+            other => return other,
+        }
+    }
 }
 
 /// The config file as a run reads it.
@@ -108,7 +128,10 @@ async fn disk_settings_reach_the_engine() {
         "the run starts on the disk settings its config names"
     );
 
-    assert_eq!(info_text(save_advanced(&mut client, changed()).await), "Saved.");
+    assert_eq!(
+        info_text(save_advanced(&mut client, changed()).await),
+        "Saved."
+    );
     assert_eq!(
         session.disk_settings(),
         changed_disk(),
@@ -116,7 +139,10 @@ async fn disk_settings_reach_the_engine() {
     );
 
     let file = file_config(&lib.paths);
-    assert_eq!(file.cache_size_mib, 8, "the cache size is the file's top-level key");
+    assert_eq!(
+        file.cache_size_mib, 8,
+        "the cache size is the file's top-level key"
+    );
     assert_eq!(
         file.advanced,
         AdvancedConfig {
@@ -155,15 +181,20 @@ async fn advanced_round_trips_and_is_absent_when_default() {
         "a default section is left out of the file: {text}"
     );
 
-    let mut chosen = Config::default();
-    chosen.cache_size_mib = 8;
-    chosen.advanced = AdvancedConfig {
-        recheck_on_completion: true,
-        preallocate: true,
+    let chosen = Config {
+        cache_size_mib: 8,
+        advanced: AdvancedConfig {
+            recheck_on_completion: true,
+            preallocate: true,
+        },
+        ..Config::default()
     };
     chosen.save(&file).expect("save the chosen section");
     let text = std::fs::read_to_string(&file).expect("read the file");
-    assert!(text.contains("advanced:"), "a chosen section is written: {text}");
+    assert!(
+        text.contains("advanced:"),
+        "a chosen section is written: {text}"
+    );
     let back = file_config(&lib.paths);
     assert_eq!(back.advanced, chosen.advanced, "the section round trips");
     assert_eq!(back.cache_size_mib, 8);
@@ -206,7 +237,11 @@ async fn a_cache_over_the_bound_is_refused_locally() {
         error_text(answer),
         "The disk cache must be from 0 to 16384 MiB."
     );
-    assert_eq!(session.disk_settings(), before, "nothing reached the engine");
+    assert_eq!(
+        session.disk_settings(),
+        before,
+        "nothing reached the engine"
+    );
     assert_eq!(
         std::fs::read_to_string(lib.paths.config_file()).expect("read the file"),
         file_before,
@@ -257,7 +292,10 @@ async fn an_engine_refusal_rolls_the_advanced_save_back() {
         "the view went back too: {:?}",
         view.advanced
     );
-    assert_eq!(view.advanced.recheck_on_completion, lib.config.advanced.recheck_on_completion);
+    assert_eq!(
+        view.advanced.recheck_on_completion,
+        lib.config.advanced.recheck_on_completion
+    );
     assert_eq!(view.advanced.preallocate, lib.config.advanced.preallocate);
 
     // The backend's last save fails on a session that is already gone; only the stop matters here.
@@ -271,7 +309,10 @@ async fn an_engine_refusal_rolls_the_advanced_save_back() {
 async fn a_later_save_keeps_the_disk_settings() {
     let lib = Library::new("advanced_later_save");
     let (mut client, task, session) = lib.start().await;
-    assert_eq!(info_text(save_advanced(&mut client, changed()).await), "Saved.");
+    assert_eq!(
+        info_text(save_advanced(&mut client, changed()).await),
+        "Saved."
+    );
 
     // The file's own port, so the save rebinds nothing.
     let connection = ConnectionChange {
@@ -310,11 +351,14 @@ async fn the_player_is_saved_locally_and_used_by_the_next_play() {
     let player = fake_player(&log);
 
     // Somebody else's edit of another section, made while this run is up: the save must keep it.
-    let mut edited = file_config(&lib.paths);
+    let mut edited = lib.config.clone();
     edited.limits.download_kib = 77;
     edited.save(&lib.paths.config_file()).expect("hand edit");
 
-    assert_eq!(info_text(save_player(&mut client, player.clone()).await), "Saved.");
+    assert_eq!(
+        info_text(save_player(&mut client, player.clone()).await),
+        "Saved."
+    );
     let file = file_config(&lib.paths);
     assert_eq!(file.player, player, "the file holds the saved player");
     assert_eq!(
@@ -414,7 +458,9 @@ fn recording_server() -> (SocketAddr, Asked) {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let Ok(reader) = stream.try_clone() else { continue };
+            let Ok(reader) = stream.try_clone() else {
+                continue;
+            };
             let mut reader = BufReader::new(reader);
             // One request per connection: the answer closes it.
             let mut line = String::new();
@@ -438,10 +484,11 @@ fn recording_server() -> (SocketAddr, Asked) {
             }
             let mut body = vec![0u8; length];
             let _ = reader.read_exact(&mut body);
-            record
-                .lock()
-                .expect("the record")
-                .push((method, path, String::from_utf8_lossy(&body).into_owned()));
+            record.lock().expect("the record").push((
+                method,
+                path,
+                String::from_utf8_lossy(&body).into_owned(),
+            ));
             let _ = stream.write_all(
                 b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
             );
@@ -478,7 +525,10 @@ async fn connected_to_a_server_the_player_is_still_saved_locally() {
 
     // No file yet: the save makes one with only what it needs.
     let first = fake_player(&lib.dir.path().join("first.log"));
-    assert_eq!(info_text(save_player(&mut client, first.clone()).await), "Saved.");
+    assert_eq!(
+        info_text(save_on_connection(&mut client, first.clone()).await),
+        "Saved."
+    );
     let text = std::fs::read_to_string(lib.paths.config_file()).expect("the save made a file");
     let keys: Vec<String> = serde_norway::from_str::<serde_norway::Mapping>(&text)
         .expect("a YAML mapping")
@@ -494,7 +544,10 @@ async fn connected_to_a_server_the_player_is_still_saved_locally() {
     edited.limits.upload_kib = 55;
     edited.save(&lib.paths.config_file()).expect("hand edit");
     let second = fake_player(&lib.dir.path().join("second.log"));
-    assert_eq!(info_text(save_player(&mut client, second.clone()).await), "Saved.");
+    assert_eq!(
+        info_text(save_on_connection(&mut client, second.clone()).await),
+        "Saved."
+    );
     let file = file_config(&lib.paths);
     assert_eq!(file.player, second);
     assert_eq!(file.limits.upload_kib, 55, "the other key survived");
@@ -506,14 +559,17 @@ async fn connected_to_a_server_the_player_is_still_saved_locally() {
         args: Vec::new(),
     };
     assert_eq!(
-        error_text(save_player(&mut client, bad.clone()).await),
+        error_text(save_on_connection(&mut client, bad.clone()).await),
         fbtt_core::config::player_problem(&bad).expect("a problem"),
     );
     assert_eq!(file_config(&lib.paths).player, second);
 
     let asked = asked.lock().expect("the record").clone();
     for (method, path, body) in &asked {
-        assert_eq!(method, "GET", "the server was only ever read from: {path} {body}");
+        assert_eq!(
+            method, "GET",
+            "the server was only ever read from: {path} {body}"
+        );
         assert!(
             !path.contains("player") && !body.contains(FAKE),
             "the server heard about the player: {path} {body}"

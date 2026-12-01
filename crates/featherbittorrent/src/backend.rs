@@ -19,8 +19,8 @@ use std::time::Instant;
 use fbtt_core::client::{ClientParts, Command, Commands};
 use fbtt_core::ui_state::{LastUsed, RemoteTarget, UiState};
 use fbtt_core::{
-    Config, ConfigLoad, LibraryLock, LocalBackend, LockError, Paths, RemoteBackend, Secret,
-    Snapshot,
+    ClientMachine, Config, ConfigLoad, LibraryLock, LocalBackend, LockError, Paths, RemoteBackend,
+    Secret, Snapshot,
 };
 use fbtt_tui::{ConnectTarget, Model};
 
@@ -61,7 +61,9 @@ impl Backend {
     }
 
     /// Connects to `target`, signed in with `secret`, with `gateway_key` sent under whatever header the target
-    /// names for a gateway standing in front of it.
+    /// names for a gateway standing in front of it. `machine` is this machine's library and the player this
+    /// TUI starts a file in: a player save on the connection writes that library's `config.yaml`, never the
+    /// server's.
     ///
     /// Nothing here waits or fails: [`RemoteBackend::start`] reports an unusable address, a credential that
     /// does not go with the method, or a header named without the key to send under it, through the client,
@@ -70,9 +72,10 @@ impl Backend {
         target: RemoteTarget,
         secret: Secret,
         gateway_key: Option<Zeroizing<String>>,
+        machine: ClientMachine,
     ) -> Backend {
         Backend::Remote {
-            parts: RemoteBackend::start(target, secret, gateway_key).split(),
+            parts: RemoteBackend::start_on(target, secret, gateway_key, machine).split(),
         }
     }
 

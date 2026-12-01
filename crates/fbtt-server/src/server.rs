@@ -811,6 +811,21 @@ impl Server {
         self.shared.session().seed_limits()
     }
 
+    /// The engine's disk settings right now: the cache size, the allocation mode and the recheck
+    /// switch a save put the run under, or the ones it started with. Only a test reads this.
+    #[cfg(feature = "test-support")]
+    pub fn disk_settings(&self) -> fbt::DiskSettings {
+        self.shared.session().disk_settings()
+    }
+
+    /// The settings this run keeps as its base: what the proxy, connection and privacy saves derive
+    /// the engine's network from, and where a saved Advanced section's disk settings are kept. Only a
+    /// test reads this.
+    #[cfg(feature = "test-support")]
+    pub fn base_settings(&self) -> fbt::Settings {
+        self.shared.base_settings()
+    }
+
     /// The engine's proxy health right now, in this product's words. Only a test reads this.
     #[cfg(feature = "test-support")]
     pub fn proxy_health(&self) -> fbtt_core::ProxyHealth {
