@@ -16,9 +16,10 @@ use crate::format;
 use crate::modal::{Input, Masked, keys_hint};
 use crate::model::Model;
 use crate::settings::{
-    ConnectionRow, DAY_NAMES, DownloadsRow, Focus, HTTP_HELP, INCOMING_OFF_NOTE, INTERFACE_HELP,
-    NEW_ADDRESS, PROXY_HELP, PrivacyRow, ProxyRow, SECTIONS, SEEDING_HELP, SET_IN_CONFIG,
-    SeedingRow, SettingsScreen, SpeedRow, TOO_OLD, TuiSection, UDP_LINE, normal_row,
+    AdvancedRow, ConnectionRow, DAY_NAMES, DownloadsRow, Focus, HTTP_HELP, INCOMING_OFF_NOTE,
+    INTERFACE_HELP, NEW_ADDRESS, PLAYER_HELP, PROXY_HELP, PrivacyRow, ProxyRow, SECTIONS,
+    SEEDING_HELP, SET_IN_CONFIG, SeedingRow, SettingsScreen, SpeedRow, TOO_OLD, TuiSection,
+    UDP_LINE, normal_row,
 };
 use crate::theme;
 
@@ -110,6 +111,10 @@ fn footer_line(screen: &SettingsScreen) -> Line<'static> {
     match (screen.focus, screen.editing) {
         (Focus::List, _) => {
             keys_hint(&[("Up/Down", "section"), ("Tab", "fields"), ("Esc", "back")])
+        }
+        // The arguments are one a line: Enter starts the next one, so Esc is the way out.
+        (Focus::Fields, true) if screen.editing_arguments() => {
+            keys_hint(&[("Enter", "new line"), ("Esc", "done"), ("Ctrl+S", "save")])
         }
         (Focus::Fields, true) => keys_hint(&[("Enter", "done"), ("Ctrl+S", "save")]),
         // A choice row goes through its choices with Left and Right; it has no text to edit.
@@ -203,9 +208,21 @@ fn field(
     } else {
         theme::INK_300
     };
-    let style = Style::new().fg(colour);
     let mut spans = label(text, on_row);
-    if on_row && editing {
+    spans.extend(value_spans(
+        input,
+        on_row && editing,
+        Style::new().fg(colour),
+        room,
+    ));
+    Line::from(spans)
+}
+
+/// A field's value: the text through `display_safe`, or, with `caret`, the text being edited with the
+/// caret drawn where the next character lands.
+fn value_spans(input: &Input, caret: bool, style: Style, room: usize) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    if caret {
         // The text being edited is drawn as it is, control characters aside: collapsing spaces here
         // would put the caret somewhere else than where the next character lands. A value longer
         // than the row scrolls so the caret stays in view.
@@ -262,7 +279,7 @@ fn field(
     } else {
         spans.push(Span::styled(format::safe(&input.text), style));
     }
-    Line::from(spans)
+    spans
 }
 
 fn switch(text: &str, on: bool, on_row: bool) -> Line<'static> {
@@ -520,6 +537,7 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> (Vec<Line<'static>>, 
             connection_lines(&mut lines, screen, width, room, &mut cursor_line)
         }
         TuiSection::Privacy => privacy_lines(&mut lines, screen, width, room, &mut cursor_line),
+        TuiSection::Advanced => advanced_lines(&mut lines, screen, width, room, &mut cursor_line),
     }
     (lines, cursor_line)
 }
@@ -857,6 +875,148 @@ fn connection_lines(
     lines.push(Line::default());
     mark(lines, ConnectionRow::Save);
     lines.push(save_row(on(ConnectionRow::Save), screen.saving()));
+}
+
+/// The Advanced section: the disk half (or the line that says why it is not there), then under
+/// `Player` the program and the arguments, each half with its own Save.
+fn advanced_lines(
+    lines: &mut Vec<Line<'static>>,
+    screen: &SettingsScreen,
+    width: usize,
+    room: usize,
+    cursor_line: &mut usize,
+) {
+    let fields = screen.focus == Focus::Fields;
+    let editing = screen.editing;
+    let at = screen.advanced_row();
+    let on = |row: AdvancedRow| fields && at == row;
+    let mut mark = |lines: &Vec<Line<'static>>, row: AdvancedRow| {
+        if at == row {
+            *cursor_line = lines.len();
+        }
+    };
+
+    if screen.disk_shown() {
+        let form = &screen.advanced;
+        mark(lines, AdvancedRow::Cache);
+        lines.push(field(
+            "Disk cache MiB",
+            &form.cache,
+            on(AdvancedRow::Cache),
+            editing,
+            form.invalid == Some(AdvancedRow::Cache),
+            room,
+        ));
+        mark(lines, AdvancedRow::Recheck);
+        lines.push(switch(
+            "Check files again when a download completes",
+            form.recheck,
+            on(AdvancedRow::Recheck),
+        ));
+        mark(lines, AdvancedRow::Preallocate);
+        lines.push(switch(
+            "Reserve disk space for new torrents",
+            form.preallocate,
+            on(AdvancedRow::Preallocate),
+        ));
+        lines.push(Line::default());
+        mark(lines, AdvancedRow::SaveDisk);
+        lines.push(save_row(
+            on(AdvancedRow::SaveDisk),
+            screen.saving() && !screen.saving_player(),
+        ));
+    } else if let Some(error) = &screen.load_error {
+        lines.push(Line::from(Span::styled(
+            format::safe(error),
+            Style::new().fg(theme::RED_500),
+        )));
+    } else if screen.too_old() {
+        // The disk half only: the player below is this machine's and works whatever the server is.
+        lines.extend(wrapped(TOO_OLD, width, theme::AMBER_500));
+    } else {
+        lines.push(muted("Loading settings."));
+    }
+
+    let form = &screen.player;
+    lines.push(Line::default());
+    lines.push(heading("Player"));
+    lines.extend(wrapped(PLAYER_HELP, width, theme::INK_400));
+    mark(lines, AdvancedRow::Program);
+    lines.push(field(
+        "Player program",
+        &form.program,
+        on(AdvancedRow::Program),
+        editing,
+        form.invalid == Some(AdvancedRow::Program),
+        room,
+    ));
+    let start = lines.len();
+    let (rows, caret_line) = argument_lines(
+        &form.args,
+        on(AdvancedRow::Arguments),
+        editing,
+        form.invalid == Some(AdvancedRow::Arguments),
+        room,
+    );
+    lines.extend(rows);
+    if at == AdvancedRow::Arguments {
+        *cursor_line = start + caret_line;
+    }
+    lines.push(Line::default());
+    if at == AdvancedRow::SavePlayer {
+        *cursor_line = lines.len();
+    }
+    lines.push(save_row(
+        on(AdvancedRow::SavePlayer),
+        screen.saving_player(),
+    ));
+}
+
+/// The arguments field: one argument a line, the first beside the label and the rest under it. Each
+/// line is drawn through `display_safe`, but the one with the caret while it is being edited, which is
+/// drawn as it is (control characters aside) so the caret is where the next character lands. Also
+/// answers which of the lines has the caret.
+fn argument_lines(
+    input: &Input,
+    on_row: bool,
+    editing: bool,
+    invalid: bool,
+    room: usize,
+) -> (Vec<Line<'static>>, usize) {
+    let style = Style::new().fg(if invalid {
+        theme::RED_500
+    } else {
+        theme::INK_300
+    });
+    let caret = on_row && editing;
+    // The caret as a line and a column of that line, both counted in characters.
+    let at = input.cursor.min(input.text.chars().count());
+    let before: String = input.text.chars().take(at).collect();
+    let caret_line = before.matches('\n').count();
+    let caret_column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |line| line.chars().count());
+    let mut lines = Vec::new();
+    for (index, text) in input.text.split('\n').enumerate() {
+        let mut spans = if index == 0 {
+            label("Player arguments", on_row)
+        } else {
+            label("", false)
+        };
+        let line = Input {
+            text: text.to_string(),
+            cursor: if index == caret_line { caret_column } else { 0 },
+        };
+        spans.extend(value_spans(
+            &line,
+            caret && index == caret_line,
+            style,
+            room,
+        ));
+        lines.push(Line::from(spans));
+    }
+    (lines, caret_line)
 }
 
 /// A privacy switch: drawn off, with the reason beside it, while an override keeps it off.

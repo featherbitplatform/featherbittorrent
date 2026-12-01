@@ -14,13 +14,15 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use fbtt_core::config::player_problem;
 use fbtt_core::proxy::ProxyHealth;
 use fbtt_core::{
-    AltSpeedConfig, BlocklistState, ClockTime, Command, ConnectionChange, ConnectionView, Day,
-    DownloadsChange, DownloadsView, Encryption, ForcedOff, LiveLimits, Notice, OnCompleteSet,
-    PasswordChange, PasswordStorage, PrivacyConfig, PrivacyView, ProxyChange, ProxyType, ProxyView,
-    Schedule, SeedAction, SeedingConfig, SettingsChange, SettingsCommand, SettingsProblem,
-    SettingsState, SettingsView, Snapshot, validate_alt_speed, validate_blocklist_source,
+    AdvancedChange, AdvancedView, AltSpeedConfig, BlocklistState, ClockTime, Command,
+    ConnectionChange, ConnectionView, Day, DownloadsChange, DownloadsView, Encryption, ForcedOff,
+    LiveLimits, Notice, OnCompleteSet, PasswordChange, PasswordStorage, PlayerConfig,
+    PrivacyConfig, PrivacyView, ProxyChange, ProxyType, ProxyView, Schedule, SeedAction,
+    SeedingConfig, SettingsChange, SettingsCommand, SettingsProblem, SettingsState, SettingsView,
+    Snapshot, validate_advanced, validate_alt_speed, validate_blocklist_source,
     validate_connection, validate_seeding,
 };
 
@@ -47,16 +49,19 @@ pub enum TuiSection {
     Connection,
     /// The discovery switches, the network interface and the blocklist.
     Privacy,
+    /// The disk cache and the two disk switches, and this machine's player.
+    Advanced,
 }
 
 /// Every section, top to bottom.
-pub(crate) const SECTIONS: [TuiSection; 6] = [
+pub(crate) const SECTIONS: [TuiSection; 7] = [
     TuiSection::Downloads,
     TuiSection::Speed,
     TuiSection::Proxy,
     TuiSection::Seeding,
     TuiSection::Connection,
     TuiSection::Privacy,
+    TuiSection::Advanced,
 ];
 
 /// What the proxy section says when the host is empty.
@@ -89,6 +94,9 @@ pub(crate) const OFF_FOR_PROXY: &str = "Off while a proxy is set";
 pub(crate) const OFF_FOR_INTERFACE: &str = "Off while a network interface is set";
 /// Beside a switch kept off by anything else (a `serve --offline` run), which names no proxy.
 pub(crate) const OFF_THIS_RUN: &str = "Off for this run";
+/// Under the `Player` sub-heading: the player is not the engine's but the terminal client's own, the
+/// plan's words for it.
+pub(crate) const PLAYER_HELP: &str = "The player belongs to the machine the TUI runs on.";
 
 impl TuiSection {
     /// The title the list and the section's heading show.
@@ -100,6 +108,7 @@ impl TuiSection {
             TuiSection::Seeding => "Seeding",
             TuiSection::Connection => "Connection",
             TuiSection::Privacy => "Privacy",
+            TuiSection::Advanced => "Advanced",
         }
     }
 }
@@ -152,6 +161,12 @@ enum SentValues {
     Connection(ConnectionBase),
     /// The privacy section's switches, interface and blocklist text.
     Privacy(PrivacyBase),
+    /// The Advanced section's disk half: the cache text and the two switches.
+    Advanced(AdvancedBase),
+    /// The player's program and arguments, as typed. A `Command::SavePlayer` is answered the way a
+    /// settings save is (`Saved.` or a refusal), so it goes out as a save of its own and only one
+    /// save is ever out: an answer always belongs to the values this names.
+    Player(PlayerBase),
 }
 
 /// What a notice did to the screen: whether the screen should close, and the command it owes
@@ -190,10 +205,11 @@ impl NoticeAnswer {
 
 /// The sections a server with the settings routes may still lack, newer than the routes themselves:
 /// a save of one answered with [`TOO_OLD`] marks only that section too old.
-const TOO_OLD_ROUTES: [TuiSection; 3] = [
+const TOO_OLD_ROUTES: [TuiSection; 4] = [
     TuiSection::Seeding,
     TuiSection::Connection,
     TuiSection::Privacy,
+    TuiSection::Advanced,
 ];
 
 /// What a proxy save did with the password, without holding it.
@@ -1543,6 +1559,210 @@ impl PrivacyForm {
     }
 }
 
+/// One row of the Advanced section a cursor can stand on: the disk half, then the player's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdvancedRow {
+    Cache,
+    Recheck,
+    Preallocate,
+    SaveDisk,
+    Program,
+    Arguments,
+    SavePlayer,
+}
+
+impl AdvancedRow {
+    /// Whether the row is the player's, whose Save is its own.
+    pub(crate) fn is_player(self) -> bool {
+        matches!(
+            self,
+            AdvancedRow::Program | AdvancedRow::Arguments | AdvancedRow::SavePlayer
+        )
+    }
+}
+
+const ADVANCED_ROWS: [AdvancedRow; 7] = [
+    AdvancedRow::Cache,
+    AdvancedRow::Recheck,
+    AdvancedRow::Preallocate,
+    AdvancedRow::SaveDisk,
+    AdvancedRow::Program,
+    AdvancedRow::Arguments,
+    AdvancedRow::SavePlayer,
+];
+
+/// Where the player's rows start in [`ADVANCED_ROWS`]: the first row while the disk half is not shown.
+const FIRST_PLAYER_ROW: usize = 4;
+
+/// The Advanced section's disk half as a form was filled with it and as a save carried it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdvancedBase {
+    cache: String,
+    recheck: bool,
+    preallocate: bool,
+}
+
+/// The Advanced section's disk half: the cache in MiB and the two switches, with one Save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdvancedForm {
+    pub(crate) cache: Input,
+    pub(crate) recheck: bool,
+    pub(crate) preallocate: bool,
+    base: AdvancedBase,
+    /// The row refused last, drawn red.
+    pub(crate) invalid: Option<AdvancedRow>,
+    /// The row the cursor is on, as an index into [`ADVANCED_ROWS`]; the player's rows included, since
+    /// the two halves are one section to move through.
+    pub(crate) row: usize,
+}
+
+impl AdvancedForm {
+    fn new(view: &AdvancedView) -> AdvancedForm {
+        let base = AdvancedBase {
+            cache: view.cache_size_mib.to_string(),
+            recheck: view.recheck_on_completion,
+            preallocate: view.preallocate,
+        };
+        AdvancedForm {
+            cache: Input::new(base.cache.clone()),
+            recheck: base.recheck,
+            preallocate: base.preallocate,
+            base,
+            invalid: None,
+            row: 0,
+        }
+    }
+
+    fn values(&self) -> AdvancedBase {
+        AdvancedBase {
+            cache: self.cache.text.clone(),
+            recheck: self.recheck,
+            preallocate: self.preallocate,
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.values() != self.base
+    }
+
+    fn discard(&mut self) {
+        let base = self.base.clone();
+        self.cache = Input::new(base.cache);
+        self.recheck = base.recheck;
+        self.preallocate = base.preallocate;
+        self.invalid = None;
+    }
+
+    /// The disk half as a change, or the refusal. The cache must be a plain number (the connection
+    /// form's rule); its range is the core's own check, so the line is the one the backend would answer
+    /// with.
+    fn change(&mut self) -> Result<AdvancedChange, &'static str> {
+        let refused = |form: &mut AdvancedForm| {
+            form.invalid = Some(AdvancedRow::Cache);
+            form.row = 0;
+            SettingsProblem::BadCacheSize.message()
+        };
+        let Some(cache_size_mib) = plain_number(&self.cache.text) else {
+            return Err(refused(self));
+        };
+        let change = AdvancedChange {
+            cache_size_mib,
+            recheck_on_completion: self.recheck,
+            preallocate: self.preallocate,
+        };
+        if let Err(problem) = validate_advanced(&change) {
+            if problem == SettingsProblem::BadCacheSize {
+                return Err(refused(self));
+            }
+            return Err(problem.message());
+        }
+        Ok(change)
+    }
+}
+
+/// The player as a form was filled with it and as a save carried it: the program and the arguments'
+/// text, one argument a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlayerBase {
+    program: String,
+    args: String,
+}
+
+/// The player this terminal client starts with `s`: its program and its arguments, one argument a line.
+/// It belongs to the machine the client runs on, also while it is connected to a server, so it is read
+/// from the snapshot (`Snapshot::player`) and saved with `Command::SavePlayer`, never through the
+/// server's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlayerForm {
+    pub(crate) program: Input,
+    /// The arguments, one a line: the text holds line breaks.
+    pub(crate) args: Input,
+    base: PlayerBase,
+    /// The row refused last, drawn red.
+    pub(crate) invalid: Option<AdvancedRow>,
+}
+
+/// The arguments the text holds: one a line, as typed. A line with nothing on it but spaces is dropped;
+/// nothing is split on spaces and nothing is read the way a shell would, so `--title=a b` is one
+/// argument and `$(x)` is those four characters.
+pub(crate) fn arguments_of(text: &str) -> Vec<String> {
+    text.split('\n')
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+impl PlayerForm {
+    fn new(player: &PlayerConfig) -> PlayerForm {
+        let base = PlayerBase {
+            program: player.program.clone(),
+            args: player.args.join("\n"),
+        };
+        PlayerForm {
+            program: Input::new(base.program.clone()),
+            args: Input::new(base.args.clone()),
+            base,
+            invalid: None,
+        }
+    }
+
+    fn values(&self) -> PlayerBase {
+        PlayerBase {
+            program: self.program.text.clone(),
+            args: self.args.text.clone(),
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.values() != self.base
+    }
+
+    fn discard(&mut self) {
+        let base = self.base.clone();
+        self.program = Input::new(base.program);
+        self.args = Input::new(base.args);
+        self.invalid = None;
+    }
+
+    /// The player to save, or the line the core's own check (`player_problem`) refuses it with. The
+    /// program is trimmed; the arguments are [`arguments_of`] the text.
+    fn change(&mut self) -> Result<PlayerConfig, String> {
+        let player = PlayerConfig {
+            program: self.program.text.trim().to_string(),
+            args: arguments_of(&self.args.text),
+        };
+        if let Some(problem) = player_problem(&player) {
+            self.invalid = Some(if player.program.is_empty() {
+                AdvancedRow::Program
+            } else {
+                AdvancedRow::Arguments
+            });
+            return Err(problem);
+        }
+        Ok(player)
+    }
+}
+
 /// The settings screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsScreen {
@@ -1556,6 +1776,8 @@ pub struct SettingsScreen {
     pub(crate) seeding: SeedingForm,
     pub(crate) connection: ConnectionForm,
     pub(crate) privacy: PrivacyForm,
+    pub(crate) advanced: AdvancedForm,
+    pub(crate) player: PlayerForm,
     /// How the proxy is doing, as the last snapshot said.
     pub(crate) health: ProxyHealth,
     /// Whether the proxy values have arrived.
@@ -1566,6 +1788,10 @@ pub struct SettingsScreen {
     pub(crate) connection_loaded: bool,
     /// Whether the privacy values have arrived.
     pub(crate) privacy_loaded: bool,
+    /// Whether the advanced disk values have arrived.
+    pub(crate) advanced_loaded: bool,
+    /// Whether a snapshot has said which player this machine has.
+    pub(crate) player_loaded: bool,
     /// The sections whose save was answered with the too-old line: this server has the settings
     /// routes but not that section's, so the section says so and holds nothing unsaved. Only
     /// sections newer than the settings routes are ever listed (see [`TOO_OLD_ROUTES`]).
@@ -1616,11 +1842,15 @@ impl SettingsScreen {
             seeding: SeedingForm::new(&SeedingConfig::default()),
             connection: ConnectionForm::new(&ConnectionView::default()),
             privacy: PrivacyForm::new(&PrivacyView::default(), ProxyType::None, ProxyHealth::Off),
+            advanced: AdvancedForm::new(&AdvancedView::default()),
+            player: PlayerForm::new(&PlayerConfig::default()),
             health: ProxyHealth::Off,
             proxy_loaded: false,
             seeding_loaded: false,
             connection_loaded: false,
             privacy_loaded: false,
+            advanced_loaded: false,
+            player_loaded: false,
             too_old_sections: Vec::new(),
             update_sent: None,
             downloads_loaded: false,
@@ -1668,6 +1898,12 @@ impl SettingsScreen {
             }
         }
         self.refresh(&snap.settings);
+        // The player is this machine's, so it comes with every snapshot, whatever the server has.
+        let fresh = PlayerForm::new(&snap.player);
+        if !self.player.dirty() && (!self.player_loaded || fresh.base != self.player.base) {
+            self.player = fresh;
+        }
+        self.player_loaded = true;
         self.health = snap.proxy.clone();
         self.privacy.proxy_health = snap.proxy.clone();
         if self.unsupported {
@@ -1773,6 +2009,14 @@ impl SettingsScreen {
             self.privacy.follow(&fresh);
         }
         self.privacy_loaded = true;
+        let fresh = AdvancedForm::new(&view.advanced);
+        if !self.advanced.dirty() && (!self.advanced_loaded || fresh.base != self.advanced.base) {
+            self.advanced = AdvancedForm {
+                row: self.advanced.row,
+                ..fresh
+            };
+        }
+        self.advanced_loaded = true;
         self.load_error = None;
     }
 
@@ -1815,7 +2059,55 @@ impl SettingsScreen {
             TuiSection::Privacy => {
                 !self.section_too_old(TuiSection::Privacy) && self.privacy.dirty()
             }
+            TuiSection::Advanced => self.advanced_dirty(),
         }
+    }
+
+    /// Whether the Advanced section holds anything unsaved: the disk half while it is shown, or the
+    /// player. One question on the way out covers both.
+    fn advanced_dirty(&self) -> bool {
+        self.advanced_disk_dirty() || self.player.dirty()
+    }
+
+    /// Whether the disk half is shown and holds something unsaved.
+    fn advanced_disk_dirty(&self) -> bool {
+        self.disk_shown() && self.advanced.dirty()
+    }
+
+    /// Whether the Advanced section's disk half has fields to show: its values arrived, and the server
+    /// has the settings routes and did not answer its save with the too-old line. The player's rows do
+    /// not depend on it.
+    pub(crate) fn disk_shown(&self) -> bool {
+        self.advanced_loaded && !self.unsupported && !self.section_too_old(TuiSection::Advanced)
+    }
+
+    /// The Advanced row the cursor is on. While the disk half is not shown, the player's rows are the
+    /// only ones.
+    pub(crate) fn advanced_row(&self) -> AdvancedRow {
+        let first = if self.disk_shown() {
+            0
+        } else {
+            FIRST_PLAYER_ROW
+        };
+        ADVANCED_ROWS[self.advanced.row.clamp(first, ADVANCED_ROWS.len() - 1)]
+    }
+
+    /// Whether the player's save is the one out.
+    pub(crate) fn saving_player(&self) -> bool {
+        matches!(
+            self.in_flight,
+            Some(InFlight {
+                sent: SentValues::Player(_),
+                ..
+            })
+        )
+    }
+
+    /// Whether the arguments field is being edited: Enter then starts a new line.
+    pub(crate) fn editing_arguments(&self) -> bool {
+        self.editing
+            && self.section == TuiSection::Advanced
+            && self.advanced_row() == AdvancedRow::Arguments
     }
 
     /// Whether the question about unsaved changes is on screen, and what it names.
@@ -1832,12 +2124,14 @@ impl SettingsScreen {
             TuiSection::Seeding => self.seeding_loaded && !self.too_old(),
             TuiSection::Connection => self.connection_loaded && !self.too_old(),
             TuiSection::Privacy => self.privacy_loaded && !self.too_old(),
+            // The player's rows are there whatever the server is: the disk half says for itself.
+            TuiSection::Advanced => self.player_loaded,
         }
     }
 
     /// Whether the open section says the server is too old for it: every section but Speed on a
-    /// server with no settings routes, and Seeding, Connection or Privacy on one that answered their
-    /// save with the too-old line.
+    /// server with no settings routes, and Seeding, Connection, Privacy or Advanced on one that
+    /// answered their save with the too-old line. For Advanced it is the disk half only.
     pub(crate) fn too_old(&self) -> bool {
         match self.section {
             TuiSection::Speed => false,
@@ -1860,6 +2154,8 @@ impl SettingsScreen {
             TuiSection::Seeding => self.seeding.discard(),
             TuiSection::Connection => self.connection.discard(),
             TuiSection::Privacy => self.privacy.discard(),
+            // The disk half only: the player is this machine's and keeps what is typed in it.
+            TuiSection::Advanced => self.advanced.discard(),
             TuiSection::Downloads | TuiSection::Speed | TuiSection::Proxy => {}
         }
         self.editing = false;
@@ -1953,6 +2249,10 @@ impl SettingsScreen {
             TuiSection::Seeding => self.seeding.discard(),
             TuiSection::Connection => self.connection.discard(),
             TuiSection::Privacy => self.privacy.discard(),
+            TuiSection::Advanced => {
+                self.advanced.discard();
+                self.player.discard();
+            }
         }
     }
 
@@ -2009,6 +2309,7 @@ impl SettingsScreen {
             TuiSection::Seeding => self.seeding.rows().len(),
             TuiSection::Connection => CONNECTION_ROWS.len(),
             TuiSection::Privacy => PRIVACY_ROWS.len(),
+            TuiSection::Advanced => ADVANCED_ROWS.len(),
         }
     }
 
@@ -2020,13 +2321,26 @@ impl SettingsScreen {
             TuiSection::Seeding => &mut self.seeding.row,
             TuiSection::Connection => &mut self.connection.row,
             TuiSection::Privacy => &mut self.privacy.row,
+            TuiSection::Advanced => &mut self.advanced.row,
+        }
+    }
+
+    /// The first row the cursor may stand on: the player's first while the Advanced disk half is not
+    /// shown, else the top.
+    fn first_row(&self) -> usize {
+        if self.section == TuiSection::Advanced && !self.disk_shown() {
+            FIRST_PLAYER_ROW
+        } else {
+            0
         }
     }
 
     fn move_row(&mut self, delta: i32) {
-        let last = self.row_count() - 1;
+        let first = self.first_row() as i64;
+        let last = self.row_count() as i64 - 1;
         let row = self.row_mut();
-        *row = (i64::try_from(*row).unwrap_or(0) + i64::from(delta)).clamp(0, last as i64) as usize;
+        let from = i64::try_from(*row).unwrap_or(0).clamp(first, last);
+        *row = (from + i64::from(delta)).clamp(first, last) as usize;
     }
 
     fn fields_key(&mut self, key: KeyEvent) -> ScreenAnswer {
@@ -2055,7 +2369,7 @@ impl SettingsScreen {
                     TuiSection::Seeding => self.seeding.cycle_action(),
                     TuiSection::Connection => self.connection.cycle_encryption(),
                     TuiSection::Privacy => self.privacy.cycle_interface(),
-                    TuiSection::Downloads | TuiSection::Speed => {}
+                    TuiSection::Downloads | TuiSection::Speed | TuiSection::Advanced => {}
                 }
                 self.error = None;
                 ScreenAnswer::Stay
@@ -2156,6 +2470,14 @@ impl SettingsScreen {
             }
             self.error = None;
         }
+        if self.section == TuiSection::Advanced {
+            match self.advanced_row() {
+                AdvancedRow::Recheck => self.advanced.recheck = !self.advanced.recheck,
+                AdvancedRow::Preallocate => self.advanced.preallocate = !self.advanced.preallocate,
+                _ => return,
+            }
+            self.error = None;
+        }
     }
 
     /// Chooses `Clear password`: the stored password is removed with the next save.
@@ -2202,11 +2524,27 @@ impl SettingsScreen {
                 PrivacyRow::Blocklist => self.editing = true,
                 _ => self.toggle(),
             },
+            TuiSection::Advanced => match self.advanced_row() {
+                AdvancedRow::SaveDisk | AdvancedRow::SavePlayer => return self.save(None),
+                AdvancedRow::Recheck | AdvancedRow::Preallocate => self.toggle(),
+                AdvancedRow::Cache | AdvancedRow::Program | AdvancedRow::Arguments => {
+                    self.editing = true
+                }
+            },
         }
         ScreenAnswer::Stay
     }
 
     fn editing_key(&mut self, key: KeyEvent) -> ScreenAnswer {
+        // The arguments are one a line: Enter starts the next one, and Esc is done.
+        if key.code == KeyCode::Enter && self.editing_arguments() {
+            self.player.args.insert('\n');
+            if self.player.invalid == Some(AdvancedRow::Arguments) {
+                self.player.invalid = None;
+            }
+            self.error = None;
+            return ScreenAnswer::Stay;
+        }
         match key.code {
             KeyCode::Enter | KeyCode::Esc => self.editing = false,
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
@@ -2282,6 +2620,22 @@ impl SettingsScreen {
                             && type_into(&mut self.privacy.blocklist, key);
                         if typed && self.privacy.invalid == Some(row) {
                             self.privacy.invalid = None;
+                        }
+                        typed
+                    }
+                    TuiSection::Advanced => {
+                        let row = self.advanced_row();
+                        let typed = match row {
+                            AdvancedRow::Cache => type_into(&mut self.advanced.cache, key),
+                            AdvancedRow::Program => type_into(&mut self.player.program, key),
+                            AdvancedRow::Arguments => type_into(&mut self.player.args, key),
+                            _ => false,
+                        };
+                        if typed && self.advanced.invalid == Some(row) {
+                            self.advanced.invalid = None;
+                        }
+                        if typed && self.player.invalid == Some(row) {
+                            self.player.invalid = None;
                         }
                         typed
                     }
@@ -2441,6 +2795,38 @@ impl SettingsScreen {
                     }
                 }
             }
+            TuiSection::Advanced => {
+                // Two saves, each of its own half: the cursor's half for a Save row or Ctrl+S. The
+                // question asked on the way out saves the section, so it starts with the disk half
+                // when that is unsaved and sends the player once the disk half is answered well.
+                let player = if then.is_some() {
+                    !self.advanced_disk_dirty()
+                } else {
+                    self.advanced_row().is_player()
+                };
+                if player {
+                    match self.player_save() {
+                        Some(save) => save,
+                        None => return ScreenAnswer::Stay,
+                    }
+                } else {
+                    if !self.disk_shown() {
+                        return ScreenAnswer::Stay;
+                    }
+                    match self.advanced.change() {
+                        Ok(change) => (
+                            Command::Settings(SettingsCommand::Save(SettingsChange::Advanced(
+                                change,
+                            ))),
+                            SentValues::Advanced(self.advanced.values()),
+                        ),
+                        Err(refusal) => {
+                            self.error = Some(refusal.to_string());
+                            return ScreenAnswer::Stay;
+                        }
+                    }
+                }
+            }
         };
         self.in_flight = Some(InFlight {
             section: self.section,
@@ -2449,6 +2835,23 @@ impl SettingsScreen {
             started: None,
         });
         ScreenAnswer::Send(command)
+    }
+
+    /// The player's save, or `None` with the refusal on the error line. It never reads the disk half.
+    fn player_save(&mut self) -> Option<(Command, SentValues)> {
+        if !self.player_loaded {
+            return None;
+        }
+        match self.player.change() {
+            Ok(player) => Some((
+                Command::SavePlayer(player),
+                SentValues::Player(self.player.values()),
+            )),
+            Err(refusal) => {
+                self.error = Some(refusal);
+                None
+            }
+        }
     }
 
     /// A save was answered well: what it carried is what the section has saved now, and the form stays
@@ -2460,6 +2863,7 @@ impl SettingsScreen {
         };
         let pending = flight.pending;
         let was_speed = matches!(flight.sent, SentValues::Speed(..));
+        let was_disk = matches!(flight.sent, SentValues::Advanced(_));
         match flight.sent {
             SentValues::Speed(values, _) => self.speed.base = values,
             SentValues::AltSpeed(values) => self.speed.alt_base = values,
@@ -2482,6 +2886,22 @@ impl SettingsScreen {
             SentValues::Seeding(base) => self.seeding.base = base,
             SentValues::Connection(base) => self.connection.base = base,
             SentValues::Privacy(base) => self.privacy.base = base,
+            SentValues::Advanced(base) => self.advanced.base = base,
+            SentValues::Player(base) => self.player.base = base,
+        }
+        // The question on the way out saved the disk half first: the player, if it is unsaved, goes
+        // out now, and the screen waits for its answer too.
+        if was_disk && pending.is_some() && self.player.dirty() {
+            let Some((command, sent)) = self.player_save() else {
+                return NoticeAnswer::stay();
+            };
+            self.in_flight = Some(InFlight {
+                section: TuiSection::Advanced,
+                sent,
+                pending,
+                started: None,
+            });
+            return NoticeAnswer::send(command);
         }
         // The normal half was answered well: the alternative half, if it is still dirty, goes out
         // now, and the screen does not close until it has been answered too.
@@ -2517,6 +2937,7 @@ impl SettingsScreen {
             TuiSection::Seeding => !self.seeding.dirty(),
             TuiSection::Connection => !self.connection.dirty(),
             TuiSection::Privacy => !self.privacy.dirty(),
+            TuiSection::Advanced => !self.advanced_dirty(),
         };
         match pending {
             Some(Pending::Leave) if clean => return NoticeAnswer::close(),
@@ -2597,6 +3018,7 @@ impl SettingsScreen {
                 && !self.seeding_loaded
                 && !self.connection_loaded
                 && !self.privacy_loaded
+                && !self.advanced_loaded
                 && !self.unsupported
             {
                 self.load_error = Some(text.clone());
@@ -2609,11 +3031,13 @@ impl SettingsScreen {
                 let flight = self.in_flight.take();
                 // A server with the settings routes but not this section's answers its save with the
                 // too-old line: the section says so in place of its fields, and holds nothing unsaved.
-                if let Some(section) = flight.map(|flight| flight.section)
+                // A player save never went to the server, so its refusal is only a refusal.
+                if let Some(flight) = flight
                     && text == TOO_OLD
-                    && TOO_OLD_ROUTES.contains(&section)
+                    && TOO_OLD_ROUTES.contains(&flight.section)
+                    && !matches!(flight.sent, SentValues::Player(_))
                 {
-                    self.mark_too_old(section);
+                    self.mark_too_old(flight.section);
                     return NoticeAnswer::stay();
                 }
                 self.error = Some(text.clone());

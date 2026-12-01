@@ -2,7 +2,7 @@
  * The Settings screen: a list of sections on the left and one section at a time on the right.
  *
  * `Back to torrents` stays fixed at the top. Groups: Torrents (Downloads, Speed, Proxy, Seeding, Connection,
- * Privacy), Access (Devices, Keyboard
+ * Privacy, Advanced), Access (Devices, Keyboard
  * shortcuts) and, inside the desktop app only, This app (Window, Serve the web UI, Instances, supplied
  * by {@link useDesktopSettings}); a section that is not built yet is not listed. Each section has its
  * own Save and tells the page when it holds changes (`useSectionDirty`): switching section, pressing
@@ -33,6 +33,7 @@ import ConnectionSection from '../components/settings/ConnectionSection'
 import PrivacySection from '../components/settings/PrivacySection'
 import ProxySection from '../components/settings/ProxySection'
 import SeedingSection from '../components/settings/SeedingSection'
+import AdvancedSection from '../components/settings/AdvancedSection'
 import SpeedSection from '../components/settings/SpeedSection'
 import UnsavedPrompt from '../components/settings/UnsavedPrompt'
 import { SectionDirtyContext } from '../components/settings/useSectionDirty'
@@ -182,6 +183,8 @@ export function Settings({ client: given, onExitGuard, onBack, section = null }:
         return <ConnectionSection client={client} />
       case 'privacy':
         return <PrivacySection client={client} />
+      case 'advanced':
+        return <AdvancedSection client={client} />
       case 'devices':
         return <Devices client={client} />
       case 'shortcuts':

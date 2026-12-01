@@ -3358,7 +3358,11 @@ fn advanced_form_refuses_a_bad_cache() {
         assert!(text.contains(BAD_CACHE), "{bad}: {text}");
         let shown: String = bad.chars().take(20).collect();
         let (x, y) = screen.find(&shown).expect("the field was not drawn");
-        assert_eq!(screen.fg(x, y), RED, "{bad}: the field is not marked:\n{text}");
+        assert_eq!(
+            screen.fg(x, y),
+            RED,
+            "{bad}: the field is not marked:\n{text}"
+        );
     }
     // Nothing at all is no number either.
     let snap = advanced_snap();
@@ -3432,7 +3436,11 @@ fn arguments_are_split_one_per_line() {
         // Drawn display-safe: a run of spaces is drawn as one.
         let drawn = arg.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            lines[first + offset][x..].starts_with(drawn.as_str()),
+            lines[first + offset]
+                .chars()
+                .skip(x)
+                .collect::<String>()
+                .starts_with(drawn.as_str()),
             "argument {offset} is not on its own line:\n{}",
             screen.text()
         );
@@ -3444,7 +3452,10 @@ fn arguments_are_split_one_per_line() {
 
 #[test]
 fn the_player_is_loaded_from_the_snapshot() {
-    let snap = with_advanced(advanced_view(), player("/opt/vlc/vlc", &["--one", "--two words"]));
+    let snap = with_advanced(
+        advanced_view(),
+        player("/opt/vlc/vlc", &["--one", "--two words"]),
+    );
     let model = open_player(&snap);
     let text = Screen::new(&model, &snap, 120, 40).text();
     assert!(text.contains("/opt/vlc/vlc"), "{text}");
@@ -3497,7 +3508,10 @@ fn the_two_saves_are_independent() {
     // The disk edit is still there and still unsaved.
     let text = Screen::new(&model, &snap, 120, 40).text();
     assert!(text.contains("128"), "{text}");
-    assert!(is_dirty(&mut model, &snap), "the disk edit was taken as saved");
+    assert!(
+        is_dirty(&mut model, &snap),
+        "the disk edit was taken as saved"
+    );
     // On a disk row, the save is the disk section's alone.
     for _ in 0..6 {
         press(&mut model, &snap, KeyCode::Up);
@@ -3517,10 +3531,16 @@ fn the_two_saves_are_independent() {
     }
     let actions = model.handle_key(ctrl_s(), &snap);
     assert_eq!(advanced_change(&actions).cache_size_mib, 128);
-    assert!(saved(&mut model).is_empty(), "the player went out with the disk save");
+    assert!(
+        saved(&mut model).is_empty(),
+        "the player went out with the disk save"
+    );
     let text = Screen::new(&model, &snap, 120, 40).text();
     assert!(text.contains("vlc"), "{text}");
-    assert!(is_dirty(&mut model, &snap), "the player edit was taken as saved");
+    assert!(
+        is_dirty(&mut model, &snap),
+        "the player edit was taken as saved"
+    );
 }
 
 #[test]
@@ -3582,6 +3602,21 @@ fn advanced_form_asks_before_leaving_with_changes() {
     assert!(screen.find("777").is_none(), "{}", screen.text());
     let actions = model.handle_key(ctrl_s(), &snap);
     assert_eq!(advanced_change(&actions).cache_size_mib, 32);
+
+    // Discarded on the way to another section, the screen stays up and the form holds the loaded
+    // values again when it comes back.
+    let mut model = open_advanced(&snap);
+    replace_field(&mut model, &snap, "777");
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    press(&mut model, &snap, KeyCode::Tab);
+    press(&mut model, &snap, KeyCode::Up);
+    assert!(model.handle_key(letter('d'), &snap).is_empty());
+    assert!(model.settings.is_some());
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Tab);
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(advanced_change(&actions), advanced_view());
 }
 
 #[test]
@@ -3627,7 +3662,10 @@ fn advanced_form_is_clean_after_a_save() {
     assert_eq!(advanced_change(&actions).cache_size_mib, 777);
     let _ = saved(&mut model);
     press(&mut model, &snap, KeyCode::Esc);
-    assert!(model.settings.is_none(), "Esc asked about changes after a save");
+    assert!(
+        model.settings.is_none(),
+        "Esc asked about changes after a save"
+    );
 }
 
 #[test]
@@ -3641,7 +3679,10 @@ fn player_form_is_clean_after_a_save() {
     assert_eq!(saved_player(&actions), player("vlc", &["--a", "--b"]));
     let _ = saved(&mut model);
     press(&mut model, &snap, KeyCode::Esc);
-    assert!(model.settings.is_none(), "Esc asked about changes after a save");
+    assert!(
+        model.settings.is_none(),
+        "Esc asked about changes after a save"
+    );
 }
 
 #[test]
@@ -3658,7 +3699,10 @@ fn the_leave_question_saves_both_forms_then_leaves() {
     assert_eq!(saved_player(&actions).program, "vlc");
     assert!(model.settings.is_some(), "left before the player was saved");
     let _ = saved(&mut model);
-    assert!(model.settings.is_none(), "did not leave once both were saved");
+    assert!(
+        model.settings.is_none(),
+        "did not leave once both were saved"
+    );
 }
 
 #[test]
@@ -3673,7 +3717,6 @@ fn advanced_shows_too_old_when_unsupported_and_the_player_still_works() {
     assert!(text.contains(TOO_OLD), "{text}");
     assert!(!text.contains("Disk cache MiB"), "{text}");
     assert!(text.contains("Player program"), "{text}");
-    assert!(!is_dirty(&mut model, &snap));
     press(&mut model, &snap, KeyCode::Tab);
     let text = Screen::new(&model, &snap, 120, 40).text();
     assert!(text.contains("> Player program"), "{text}");
@@ -3681,6 +3724,10 @@ fn advanced_shows_too_old_when_unsupported_and_the_player_still_works() {
     let actions = model.handle_key(ctrl_s(), &snap);
     assert_eq!(saved_player(&actions), player("vlc", &[]));
     let _ = saved(&mut model);
+    assert!(!is_dirty(&mut model, &snap));
+    // Untouched, it holds nothing unsaved either.
+    let mut model = open(&snap);
+    down(&mut model, &snap, 6);
     assert!(!is_dirty(&mut model, &snap));
 }
 
@@ -3716,10 +3763,20 @@ fn a_too_old_advanced_answer_keeps_the_player_rows() {
 fn the_player_is_drawn_through_display_safe() {
     let snap = with_advanced(
         advanced_view(),
-        player("evil\u{1b}[31mred", &["--a\u{7}b", "\u{202e}gnp.exe"]),
+        player(
+            "evil\u{1b}[31mred",
+            &["--a\u{7}b", "--wide    gap", "\u{202e}gnp.exe"],
+        ),
     );
     let model = open_player(&snap);
     let text = Screen::new(&model, &snap, 120, 40).text();
+    // Every line is drawn through `display_safe`, the second argument's line too.
+    assert!(
+        text.contains("evil [31mred") || text.contains("evil[31mred"),
+        "{text:?}"
+    );
+    assert!(text.contains("--wide gap"), "{text:?}");
+    assert!(!text.contains("--wide    gap"), "{text:?}");
     assert!(!text.contains('\u{1b}'), "{text:?}");
     assert!(!text.contains('\u{7}'), "{text:?}");
     assert!(!text.contains('\u{202e}'), "{text:?}");
@@ -3785,7 +3842,10 @@ fn the_footer_names_the_keys_of_the_advanced_rows() {
     // Editing the arguments: Enter starts a new line, Esc is done.
     press(&mut model, &snap, KeyCode::Enter);
     let line = footer(&model, &snap);
-    assert!(line.contains("Enter new line"), "editing the arguments: {line}");
+    assert!(
+        line.contains("Enter new line"),
+        "editing the arguments: {line}"
+    );
     assert!(line.contains("Esc done"), "editing the arguments: {line}");
     // A one-line field keeps Enter for done.
     press(&mut model, &snap, KeyCode::Esc);
