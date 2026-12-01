@@ -379,6 +379,13 @@ async fn the_player_is_saved_locally_and_used_by_the_next_play() {
         other => panic!("expected a play target, got {other:?}"),
     };
     let current = client.snapshot().player.clone();
+    // Never hand a player to `play` that is not the stand-in: a regression here must fail the test,
+    // not start a real mpv or VLC on the machine running it.
+    assert_eq!(
+        current, player,
+        "the snapshot carries the saved stand-in player"
+    );
+    assert_eq!(current.program, FAKE);
     within(player::play(
         &current,
         target,
