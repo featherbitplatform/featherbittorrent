@@ -140,6 +140,31 @@ describe('the form', () => {
     expect(screen.queryByText(/proxy/)).toBeNull()
   })
 
+  it('the_forced_off_reason_names_what_forced_it', async () => {
+    const HTTP: ProxySettings = { ...SOCKS, type: 'http', port: 8080 }
+    const rows: Array<{ privacy: Partial<PrivacySettings>; proxy: ProxySettings; key: string; reason: string }> = [
+      // Peer exchange: no proxy turns it off, whatever is set.
+      { privacy: { forced_off: { dht: false, pex: true, lsd: false } }, proxy: SOCKS, key: 'Peer exchange', reason: 'Off for this run' },
+      { privacy: { forced_off: { dht: false, pex: true, lsd: false } }, proxy: HTTP, key: 'Peer exchange', reason: 'Off for this run' },
+      { privacy: { forced_off: { dht: false, pex: true, lsd: false } }, proxy: NO_PROXY, key: 'Peer exchange', reason: 'Off for this run' },
+      // The DHT: an HTTP proxy, or a SOCKS5 one (the answer does not say whether it relays UDP).
+      { privacy: { forced_off: { dht: true, pex: false, lsd: false } }, proxy: HTTP, key: 'DHT', reason: 'Off while a proxy is set' },
+      { privacy: { forced_off: { dht: true, pex: false, lsd: false } }, proxy: SOCKS, key: 'DHT', reason: 'Off while a proxy is set' },
+      { privacy: { forced_off: { dht: true, pex: false, lsd: false } }, proxy: NO_PROXY, key: 'DHT', reason: 'Off for this run' },
+      // Local peer discovery: a proxy first, then a saved interface, else the run.
+      { privacy: { lsd: true, interface: 'wg0', interface_up: true, forced_off: { dht: false, pex: false, lsd: true } }, proxy: SOCKS, key: 'Local peer discovery', reason: 'Off while a proxy is set' },
+      { privacy: { lsd: true, interface: 'wg0', interface_up: true, forced_off: { dht: false, pex: false, lsd: true } }, proxy: NO_PROXY, key: 'Local peer discovery', reason: 'Off while a network interface is set' },
+      { privacy: { lsd: true, forced_off: { dht: false, pex: false, lsd: true } }, proxy: NO_PROXY, key: 'Local peer discovery', reason: 'Off for this run' },
+    ]
+    for (const row of rows) {
+      await open({ ...PRIVACY, ...row.privacy }, row.proxy)
+      const described = box(row.key).getAttribute('aria-describedby')
+      expect(box(row.key).disabled).toBe(true)
+      expect([row.key, document.getElementById(described ?? '')?.textContent]).toEqual([row.key, row.reason])
+      cleanup()
+    }
+  })
+
   it('local_discovery_off_for_an_interface_says_so', async () => {
     await open({ ...PRIVACY, lsd: true, interface: 'wg0', interface_up: true, forced_off: { dht: false, pex: false, lsd: true } })
     expect(screen.getByText('Off while a network interface is set')).toBeTruthy()

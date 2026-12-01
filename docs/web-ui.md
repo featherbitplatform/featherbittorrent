@@ -358,10 +358,12 @@ than the connection settings says `This server is too old to change its settings
 ### Privacy
 
 `DHT`, `Peer exchange` and `Local peer discovery` are the three ways the engine finds peers besides trackers. A switch that
-something else keeps off is shown off, cannot be changed, and says why beside it: `Off while a proxy is set`, `Off while a
-network interface is set` (local peer discovery does not run while traffic is bound to an interface) or `Off for this run`
-(the running engine has the switch off for another reason: a debug run started with `--offline` keeps it off until the server
-stops, and any other reason lasts until the section is saved again). What you saved comes back when the reason goes away, and
+something else keeps off is shown off, cannot be changed, and says why beside it. `Off while a proxy is set` is said only for
+a switch a proxy turns off: local peer discovery under any proxy, and the DHT under an HTTP proxy or a SOCKS5 proxy that does
+not relay UDP; a proxy never turns off peer exchange. `Off while a network interface is set` is said for local peer discovery
+with no proxy set, since it does not run while traffic is bound to an interface. Every other switch kept off says `Off for
+this run`: the running engine has it off for another reason, a debug run started with `--offline` until the server stops,
+any other reason until the section is saved again. What you saved comes back when the reason goes away, and
 saving the section keeps it.
 
 `Network interface` is `Any` or one of the interfaces the engine's machine has, for a VPN for example. The line under it says

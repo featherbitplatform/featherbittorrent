@@ -5,9 +5,10 @@
  * One Save sends the whole section to `PUT /api/v1/settings/privacy`, every key every time (`interface`
  * and `blocklist` as `null` for none): the route refuses a partial body. A switch an override keeps off
  * (`forced_off`) is shown off and cannot be changed, with the reason beside it; its stored value is what
- * a save sends back, so it returns when the override goes. `Off while a proxy is set` is said only when a
- * proxy is set; local peer discovery under an interface binding has its own words, and any other reason (an
- * offline run, or an engine state that lasts until the next save) is `Off for this run`.
+ * a save sends back, so it returns when the override goes. `Off while a proxy is set` is said only for a
+ * switch a proxy turns off: local peer discovery and the DHT, never peer exchange. Local peer discovery
+ * under an interface binding has its own words, and any other reason (an offline run, or an engine state
+ * that lasts until the next save) is `Off for this run`.
  *
  * `Network interface` offers `Any` and the names the engine's machine has. A saved name that is not in
  * that list (the interface is away) is still offered and stays selected, so a save never unbinds by
@@ -333,7 +334,11 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
     setSaved(false)
   }
 
+  // The core's proxy rule: any proxy keeps local peer discovery off, an HTTP proxy (or a SOCKS5 one that
+  // does not relay UDP) the DHT, and no proxy ever peer exchange. The settings answer does not say whether
+  // a SOCKS5 proxy relays UDP, so a DHT forced off under any proxy names the proxy.
   function reason(key: Switch): string {
+    if (key === 'pex') return OFF_FOR_RUN
     if (proxySet) return OFF_FOR_PROXY
     if (key === 'lsd' && server!.interface !== null) return OFF_FOR_INTERFACE
     return OFF_FOR_RUN
