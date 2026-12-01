@@ -2,9 +2,10 @@
 //!
 //! One entry per line, the formats mixed freely:
 //! - P2P (PeerGuardian): `name:1.2.3.4-1.2.3.255`, the range after the last colon for IPv4 (a name may
-//!   carry colons of its own), after the first colon that leaves a range for IPv6;
+//!   carry colons and commas of its own), after the first colon that leaves a range for IPv6;
 //! - DAT (eMule `ipfilter.dat`): `1.2.3.4 - 1.2.3.255 , 100 , name`, where a level above 127 means "not
-//!   blocked", so that line is skipped;
+//!   blocked", so that line is skipped. A line with a comma whose first two fields are not a range and a
+//!   level is not DAT, and is read as the other shapes (a P2P name may hold a comma);
 //! - a CIDR block (`1.2.3.0/24`, `2001:db8::/32`), a range (`a - b`) or a single address.
 //!
 //! IPv4 parts may carry leading zeros (`001.002.003.004`, as DAT files write them). `#` and `//` start a
@@ -19,6 +20,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const MAX_LINE_BYTES: usize = 1024;
 /// How many lines are read between two looks at the cancel flag.
 pub(crate) const LINES_PER_CANCEL_CHECK: usize = 4096;
+/// The most colons an IPv6 address has as text (`1:2:3:4:5:6:7::`), so the most a P2P line's IPv6
+/// start address puts between the colon that ends the name and the range's dash.
+const MAX_V6_COLONS: usize = 8;
 
 /// A parse stopped because its load was cancelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,8 +97,11 @@ pub(crate) fn parse_capped(
 
 /// The range one line blocks, or `None` when it is not an entry this reads.
 fn entry(line: &str) -> Option<RangeInclusive<IpAddr>> {
-    if line.contains(',') {
-        return dat(line);
+    if line.contains(',')
+        && let Some(dat) = dat(line)
+    {
+        // A DAT line, blocked or not: never read again as another shape.
+        return dat;
     }
     if let Some(range) = range(line) {
         return Some(range);
@@ -102,17 +109,25 @@ fn entry(line: &str) -> Option<RangeInclusive<IpAddr>> {
     p2p(line)
 }
 
-/// `range , level , name`: blocked only for a level of 127 or less.
-fn dat(line: &str) -> Option<RangeInclusive<IpAddr>> {
+/// `range , level , name`: `Some(Some(range))` for a level of 127 or less, `Some(None)` for a DAT line
+/// whose level means "not blocked", `None` for a line that is not DAT (its first field is not a range or
+/// its second not a level), which may still be a P2P line whose name has a comma.
+fn dat(line: &str) -> Option<Option<RangeInclusive<IpAddr>>> {
     let mut fields = line.split(',');
     let range = range(fields.next()?)?;
     let level: u32 = fields.next()?.trim().parse().ok()?;
-    (level <= 127).then_some(range)
+    Some((level <= 127).then_some(range))
 }
 
 /// `name:range`. For IPv4 the range follows the last colon, so a name may carry colons (and may be
 /// empty). An IPv6 range has colons of its own, so the first colon that leaves a range (`a-b`) behind
 /// it ends the name, which then must not be empty: without the dash, any tail of an address would do.
+///
+/// Linear in the line's length: the IPv4 reading is one split at the last colon, and the IPv6 one tries
+/// only the colons that can end a name. An address has no dash, so the range's dash is the line's last
+/// one, and the start address before it holds at most [`MAX_V6_COLONS`] colons: the colon ending the
+/// name is one of the last `MAX_V6_COLONS + 1` before that dash (any colon further left would leave a
+/// start address no parser reads). They are tried leftmost first, as a scan of every colon would.
 fn p2p(line: &str) -> Option<RangeInclusive<IpAddr>> {
     if let Some((_, tail)) = line.rsplit_once(':')
         && let Some(found) = range(tail)
@@ -120,11 +135,17 @@ fn p2p(line: &str) -> Option<RangeInclusive<IpAddr>> {
     {
         return Some(found);
     }
-    line.match_indices(':')
-        .filter(|(at, _)| !line[..*at].trim().is_empty())
-        .map(|(at, _)| &line[at + 1..])
-        .filter(|tail| tail.contains('-'))
-        .find_map(|tail| range(tail).filter(|found| found.start().is_ipv6()))
+    let (head, _) = line.rsplit_once('-')?;
+    let mut candidates: Vec<usize> = head
+        .rmatch_indices(':')
+        .take(MAX_V6_COLONS + 1)
+        .map(|(at, _)| at)
+        .collect();
+    candidates.reverse();
+    candidates
+        .into_iter()
+        .filter(|at| !line[..*at].trim().is_empty())
+        .find_map(|at| range(&line[at + 1..]).filter(|found| found.start().is_ipv6()))
 }
 
 /// `a - b`, `a/bits` or a single address, both ends of one family and the start not above the end.
@@ -218,10 +239,16 @@ mod tests {
               \n\
               Some Org:1.2.3.4-1.2.3.255\r\n\
               name:with:colons:10.0.0.1-10.0.0.9\n\
-              Spaced Name: 5.6.7.8 - 5.6.7.9\n",
+              Spaced Name: 5.6.7.8 - 5.6.7.9\n\
+              Some Org, Inc:1.2.5.4-1.2.5.255\n\
+              a,b:10.0.1.1-10.0.1.2\n",
         );
-        assert_eq!(parsed.ranges, 3, "{parsed:?}");
+        assert_eq!(parsed.ranges, 5, "{parsed:?}");
         assert_eq!(parsed.skipped, 0, "{parsed:?}");
+        assert!(blocks(&parsed, "1.2.5.4"), "a name with a comma");
+        assert!(blocks(&parsed, "1.2.5.255"));
+        assert!(blocks(&parsed, "10.0.1.2"), "a name with a comma");
+        assert!(!blocks(&parsed, "10.0.1.3"));
         assert!(blocks(&parsed, "1.2.3.4"));
         assert!(blocks(&parsed, "1.2.3.255"));
         assert!(!blocks(&parsed, "1.2.4.0"));
@@ -237,10 +264,21 @@ mod tests {
               9.9.9.0 - 9.9.9.255 , 127 , Edge\n\
               8.8.8.0 - 8.8.8.255 , 128 , Allowed\n\
               7.7.7.0 - 7.7.7.255 , 200 , Allowed too\n\
-              6.6.6.0 - 6.6.6.255 , notalevel , Bad\n",
+              6.6.6.0 - 6.6.6.255 , notalevel , Bad\n\
+              5.5.5.0 - 5.5.5.255 , 0 , Org: with a colon\n\
+              4.4.4.0 - 4.4.4.255 , 200 , Allowed:3.3.3.3\n",
         );
-        assert_eq!(parsed.ranges, 2, "{parsed:?}");
-        assert_eq!(parsed.skipped, 3, "{parsed:?}");
+        assert_eq!(parsed.ranges, 3, "{parsed:?}");
+        assert_eq!(parsed.skipped, 4, "{parsed:?}");
+        assert!(blocks(&parsed, "5.5.5.5"), "a DAT name with a colon");
+        assert!(
+            !blocks(&parsed, "4.4.4.4"),
+            "a level above 127 is not blocked"
+        );
+        assert!(
+            !blocks(&parsed, "3.3.3.3"),
+            "a DAT line is never read again as P2P"
+        );
         assert!(blocks(&parsed, "1.2.3.4"));
         assert!(blocks(&parsed, "9.9.9.9"));
         assert!(
@@ -275,9 +313,15 @@ mod tests {
               2001:db9::1 - 2001:db9::ff\n\
               v6 org:2001:dba::1-2001:dba::2\n\
               ::ffff:5.5.5.5\n\
-              2001:dbb::1\n",
+              2001:dbb::1\n\
+              eight:1:2:3:4:5:6:7::-1:2:3:4:5:6:7:ff\n",
         );
-        assert_eq!(parsed.ranges, 5, "{parsed:?}");
+        assert_eq!(parsed.ranges, 6, "{parsed:?}");
+        assert!(
+            blocks(&parsed, "1:2:3:4:5:6:7:80"),
+            "a start address with eight colons"
+        );
+        assert!(!blocks(&parsed, "2:3:4:5:6:7::"));
         assert_eq!(parsed.skipped, 0, "{parsed:?}");
         assert!(blocks(&parsed, "2001:db8:ffff::1"));
         assert!(!blocks(&parsed, "2001:dc0::1"));
@@ -305,9 +349,12 @@ mod tests {
         bytes.extend_from_slice(b"name:\n");
         bytes.extend_from_slice(b"-\n/\n,\n:::\n1.2.3\n1.2.3.4.5\n01234.1.1.1\n");
         bytes.extend_from_slice(b"4.3.2.1\n");
+        // 500 colons on one line: read in linear time, and not an entry.
+        bytes.extend_from_slice("x:".repeat(500).as_bytes());
+        bytes.extend_from_slice(b"-::1\n");
         let parsed = parse(&bytes);
         assert_eq!(parsed.ranges, 1, "{parsed:?}");
-        assert_eq!(parsed.skipped, 14, "{parsed:?}");
+        assert_eq!(parsed.skipped, 15, "{parsed:?}");
         assert!(blocks(&parsed, "4.3.2.1"));
         assert!(
             !blocks(&parsed, "1.2.3.100"),
