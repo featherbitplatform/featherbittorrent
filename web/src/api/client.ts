@@ -96,6 +96,86 @@ export interface SeedingSettings {
   action: SeedAction
 }
 
+/** How peer connections are encrypted, lower case on the wire as in the config file. */
+export type Encryption = 'forced' | 'preferred' | 'disabled'
+
+/**
+ * The connection settings, as `GET /api/v1/settings` answers them under `connection`. `listen_port` is
+ * the port the config file names; `port_in_use` is the port the engine listens on right now (a drawn
+ * one while `random_port` is on), `null` when nothing listens; `incoming_off_for_proxy` says the running
+ * proxy has turned incoming connections and port forwarding off.
+ */
+export interface ConnectionSettings {
+  listen_port: number
+  port_in_use: number | null
+  random_port: boolean
+  upnp: boolean
+  natpmp: boolean
+  max_connections: number
+  max_connections_per_torrent: number
+  encryption: Encryption
+  incoming_off_for_proxy: boolean
+}
+
+/** What `PUT /api/v1/settings/connection` takes: the port and the whole section, flat. */
+export interface ConnectionChange {
+  listen_port: number
+  random_port: boolean
+  upnp: boolean
+  natpmp: boolean
+  max_connections: number
+  max_connections_per_torrent: number
+  encryption: Encryption
+}
+
+/** Which discovery switches an override (the proxy, an interface binding, an offline run) keeps off. */
+export interface ForcedOff {
+  dht: boolean
+  pex: boolean
+  lsd: boolean
+}
+
+/** How the blocklist did when it was last loaded; `problem` is the server's line when the last load failed. */
+export interface BlocklistState {
+  ranges: number
+  skipped: number
+  updated_unix: number | null
+  problem: string | null
+}
+
+/**
+ * The privacy settings, as `GET /api/v1/settings` answers them under `privacy`: the section as the
+ * config file holds it, plus what the engine makes of it. `interface_up` is `null` with no interface
+ * set and `false` while no traffic flows through it; `interfaces` are the names the engine's machine
+ * has now.
+ */
+export interface PrivacySettings {
+  dht: boolean
+  pex: boolean
+  lsd: boolean
+  interface: string | null
+  blocklist: string | null
+  forced_off: ForcedOff
+  interface_up: boolean | null
+  interfaces: string[]
+  blocklist_state: BlocklistState
+}
+
+/** What `PUT /api/v1/settings/privacy` takes: every key, `interface` and `blocklist` `null` for none. */
+export interface PrivacyChange {
+  dht: boolean
+  pex: boolean
+  lsd: boolean
+  interface: string | null
+  blocklist: string | null
+}
+
+/** One network interface, as `GET /api/v1/settings/interfaces` lists it. */
+export interface NetworkInterface {
+  name: string
+  addresses: string[]
+}
+
 /** One paired device, as `GET /api/v1/auth/devices` lists it (this product's own route, not in the OpenAPI document). */
 export interface DeviceRow {
   name: string
@@ -190,6 +270,10 @@ export interface ProductSettings {
   alt_speed?: AltSpeedSettings
   /** The seeding limits and the action taken when one is reached. A server older than this feature has no `seeding`. */
   seeding?: SeedingSettings
+  /** The port, forwarding, peer limits and encryption. A server older than this feature has no `connection`. */
+  connection?: ConnectionSettings
+  /** The discovery switches, the interface and the blocklist. A server older than this feature has no `privacy`. */
+  privacy?: PrivacySettings
 }
 
 /** The kind of track a file carries, as the media probe says it. */
@@ -332,6 +416,10 @@ export interface Api {
   setAltSpeedActive(active: boolean): Promise<ProductSettings>
   saveProxy(change: ProxyChange): Promise<ProductSettings>
   saveSeeding(seeding: SeedingSettings): Promise<ProductSettings>
+  saveConnection(change: ConnectionChange): Promise<ProductSettings>
+  savePrivacy(change: PrivacyChange): Promise<ProductSettings>
+  interfaces(): Promise<NetworkInterface[]>
+  updateBlocklist(): Promise<ProductSettings>
   saveDownloads(downloads: DownloadsInput, options?: { onComplete?: OnCompleteChange }): Promise<ProductSettings>
   devices(): Promise<DeviceRow[]>
   addDevice(name: string, publicKey: string): Promise<DeviceRow>
@@ -579,6 +667,40 @@ export function createClient(
         }),
         'application/json',
       ),
+    // Flat and picked field by field, so nothing but the form's own fields goes out.
+    saveConnection: (change) =>
+      json(
+        `${SETTINGS}/connection`,
+        'PUT',
+        JSON.stringify({
+          listen_port: change.listen_port,
+          random_port: change.random_port,
+          upnp: change.upnp,
+          natpmp: change.natpmp,
+          max_connections: change.max_connections,
+          max_connections_per_torrent: change.max_connections_per_torrent,
+          encryption: change.encryption,
+        }),
+        'application/json',
+      ),
+    // Every key, the two nulls included: the route refuses a body that leaves one out, and any key it
+    // does not know, so the whole section always goes out and nothing else does.
+    savePrivacy: (change) =>
+      json(
+        `${SETTINGS}/privacy`,
+        'PUT',
+        JSON.stringify({
+          dht: change.dht,
+          pex: change.pex,
+          lsd: change.lsd,
+          interface: change.interface ?? null,
+          blocklist: change.blocklist ?? null,
+        }),
+        'application/json',
+      ),
+    interfaces: () => json(`${SETTINGS}/interfaces`, 'GET'),
+    // Update now: the server answers once the load is done, or after a few seconds with it still running.
+    updateBlocklist: () => json(`${SETTINGS}/blocklist/update`, 'POST'),
     // Picked field by field, so nothing but the form's own fields goes out.
     saveProxy: (change) =>
       json(
