@@ -421,6 +421,33 @@ describe('reading again', () => {
     expect(updateBlocklist).toHaveBeenCalledTimes(1)
     expect(settings).toHaveBeenCalledTimes(2)
   })
+
+  it('update_now_keeps_reading_when_the_answer_is_stale', async () => {
+    const { settings, updateBlocklist } = await open({ ...PRIVACY, blocklist: '/srv/l.p2p' }, NO_PROXY, SLOW)
+    // The server stopped waiting for the load: the answer still has the old state, a later read the new.
+    settings.mockResolvedValue(all({ ...PRIVACY, blocklist: '/srv/l.p2p', blocklist_state: LOADED }))
+    fireEvent.click(screen.getByRole('button', { name: 'Update now' }))
+    await waitFor(() => expect(updateBlocklist).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Update now' }) as HTMLButtonElement).disabled).toBe(false))
+    expect(screen.queryByText('42 ranges blocked')).toBeNull()
+    await tick()
+    expect(await screen.findByText('42 ranges blocked')).toBeTruthy()
+    expect(screen.getByText('1 lines skipped')).toBeTruthy()
+    await tick(5)
+    expect(settings).toHaveBeenCalledTimes(2)
+  })
+
+  it('a_double_update_sends_once', async () => {
+    const { updateBlocklist } = await open({ ...PRIVACY, blocklist: '/srv/l.p2p' }, NO_PROXY, SLOW)
+    updateBlocklist.mockImplementation(() => new Promise<ProductSettings>(() => {}))
+    const button = screen.getByRole('button', { name: 'Update now' })
+    // Two clicks in the same tick, before the button can show it is busy.
+    act(() => {
+      button.click()
+      button.click()
+    })
+    expect(updateBlocklist).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('an old server', () => {

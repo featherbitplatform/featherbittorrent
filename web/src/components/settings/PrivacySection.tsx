@@ -6,7 +6,8 @@
  * and `blocklist` as `null` for none): the route refuses a partial body. A switch an override keeps off
  * (`forced_off`) is shown off and cannot be changed, with the reason beside it; its stored value is what
  * a save sends back, so it returns when the override goes. `Off while a proxy is set` is said only when a
- * proxy is set; local peer discovery under an interface binding, and an offline run, have their own words.
+ * proxy is set; local peer discovery under an interface binding has its own words, and any other reason (an
+ * offline run, or an engine state that lasts until the next save) is `Off for this run`.
  *
  * `Network interface` offers `Any` and the names the engine's machine has. A saved name that is not in
  * that list (the interface is away) is still offered and stays selected, so a save never unbinds by
@@ -15,9 +16,10 @@
  * A save answers before the blocklist load it starts, so after a save that changed the source the section
  * reads the settings again every `poll.every` milliseconds until the blocklist state differs from the one
  * before the save, at most `poll.tries` times (by default 32 reads 2 seconds apart, past the server's
- * 60-second bound on a load), and never after the section closes or another save or update begins. A read
- * again only updates what the server says about the engine, never what is being typed.
- * `Update now` waits for its own answer (the server waits up to 10 seconds for the load).
+ * 60-second bound on a load), and never after the section closes or another save or update begins.
+ * `Update now` waits for its own answer, but the server waits at most 10 seconds for the load: when the
+ * answer still has the state from before the click, the section reads again the same way. A read again
+ * only updates what the server says about the engine, never what is being typed.
  *
  * `500 interface_not_applied` is not a failure: the server saved the section and sends nothing until the
  * engine can apply it, so the section shows the server's line and reads the settings again. The same holds
@@ -150,6 +152,7 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
   // Set synchronously: a second Enter or click in the same tick must not send a second save.
   const savingRef = useRef(false)
   const live = useRef(true)
+  const updatingRef = useRef(false)
   // Bumped by every save and update: a read-again loop of an older one stops.
   const generation = useRef(0)
   // Bumped by every edit: a read that started before it does not replace the form.
@@ -288,18 +291,27 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
   }
 
   async function updateNow(): Promise<void> {
-    if (updating) return
+    if (updatingRef.current || server === null) return
+    updatingRef.current = true
     generation.current += 1
+    const mine = generation.current
+    const before = server.blocklist_state
     setUpdating(true)
     setUpdateProblem(null)
     try {
       const answer = await client.updateBlocklist()
-      if (live.current) absorb(answer)
+      if (!live.current) return
+      const section = absorb(answer)
+      // The server stopped waiting before the load was done: read again until it is.
+      if (section !== null && sameState(section.blocklist_state, before) && generation.current === mine) {
+        readUntilSettled(before, mine, poll.tries)
+      }
     } catch (cause) {
       if (!live.current) return
       if (cause instanceof ApiError && cause.status === 404) setUpdateTooOld(true)
       else setUpdateProblem(errorMessage(cause))
     } finally {
+      updatingRef.current = false
       if (live.current) setUpdating(false)
     }
   }
@@ -417,7 +429,11 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
               </Button>
             </div>
           ))}
-        {updateProblem !== null && <p className="text-[13px] text-error">{displaySafe(updateProblem)}</p>}
+        {updateProblem !== null && (
+          <p role="alert" className="text-[13px] text-error">
+            {displaySafe(updateProblem)}
+          </p>
+        )}
       </fieldset>
       {problem !== null && (
         <p role="alert" className="text-[13px] text-error">
