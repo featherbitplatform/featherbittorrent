@@ -395,7 +395,7 @@ struct Backend {
     devices: Option<Vec<DeviceRow>>,
     /// What the settings routes last answered (see [`SettingsState`]), kept so every later snapshot carries it.
     settings: SettingsState,
-    /// Whether the read made on connecting has been tried, once, whatever it answered.
+    /// Whether the read made on connecting has been tried, once per connection, whatever it answered.
     settings_asked: bool,
     /// When the settings were last re-read for the alternative pair, so the view's switch is at
     /// most a [`SETTINGS_EVERY`](crate::remote::backend) old (see [`Backend::poll_alt_speed`]).
