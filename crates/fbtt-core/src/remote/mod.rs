@@ -48,7 +48,9 @@ use crate::client::{
     COMMAND_QUEUE, Client, Command, Connection, Detail, DetailTab, DeviceRow, DirListing,
     LinkState, LiveLimits, Notice, SettingsState, Snapshot, TorrentId, TorrentRow, Totals,
 };
+use crate::config::PlayerConfig;
 use crate::engine::map::clean;
+use crate::paths::Paths;
 use crate::proxy::ProxyHealth;
 use crate::ui_state::{LoginMethod, RemoteTarget};
 
@@ -126,6 +128,19 @@ pub(crate) enum Gate {
     Up,
 }
 
+/// The machine a remote client runs on: where its own `config.yaml` is, and the media player the TUI
+/// on it starts a file in.
+///
+/// A player belongs to this machine, not to the server: [`Command::SavePlayer`] writes this
+/// `config.yaml` and never reaches the server, and [`Snapshot::player`] carries the player.
+#[derive(Debug, Clone)]
+pub struct ClientMachine {
+    /// This machine's library paths: [`Paths::config_file`] is where a player save is written.
+    pub paths: Paths,
+    /// The player this run starts with: the one this machine's `config.yaml` names.
+    pub player: PlayerConfig,
+}
+
 /// Drives the client interface over a server's HTTP API.
 #[derive(Debug)]
 pub struct RemoteBackend;
@@ -142,11 +157,40 @@ impl RemoteBackend {
     /// Nothing here waits or fails: the address is dialed by the task this starts, so a server that is down
     /// says so on the client rather than to whoever called. A target and secret that do not go together - a
     /// password login with no user name, a gateway with no token endpoint - is reported the same way.
+    ///
+    /// A connection started here knows nothing about the machine it runs on, so it answers
+    /// [`Command::SavePlayer`] with a line saying there is nowhere to save it: a TUI starts its
+    /// connections with [`start_on`](Self::start_on).
     pub fn start(
         target: RemoteTarget,
         secret: Secret,
         gateway_key: Option<Zeroizing<String>>,
     ) -> Client {
+        Self::start_with(target, secret, gateway_key, None)
+    }
+
+    /// [`start`](Self::start) for a client on `machine`: its player is the one the snapshots carry, and
+    /// a player save is written into that machine's `config.yaml`.
+    pub fn start_on(
+        target: RemoteTarget,
+        secret: Secret,
+        gateway_key: Option<Zeroizing<String>>,
+        machine: ClientMachine,
+    ) -> Client {
+        Self::start_with(target, secret, gateway_key, Some(machine))
+    }
+
+    fn start_with(
+        target: RemoteTarget,
+        secret: Secret,
+        gateway_key: Option<Zeroizing<String>>,
+        machine: Option<ClientMachine>,
+    ) -> Client {
+        let player = machine
+            .as_ref()
+            .map(|machine| machine.player.clone())
+            .unwrap_or_default();
+        let paths = machine.map(|machine| machine.paths);
         let name = server_name(&target.url);
         let secure = target.url.starts_with("https://");
         let auth = method_name(target.login).to_string();
@@ -155,6 +199,7 @@ impl RemoteBackend {
             secure,
             auth.clone(),
             LinkState::Connecting,
+            player.clone(),
         ));
         let (client, channels) = Client::paired(Arc::clone(&initial));
 
@@ -173,6 +218,7 @@ impl RemoteBackend {
                     secure,
                     auth,
                     LinkState::Lost { retry_in_secs },
+                    player,
                 )));
                 let _ = channels.notices.try_send(Notice::Error(clean(&problem)));
                 tokio::spawn(idle(channels.commands, channels.snapshot, channels.notices));
@@ -214,6 +260,8 @@ impl RemoteBackend {
                     // one at a time by the loop, so a second `Stream` cannot race the
                     // bind, and there is no lock to take.
                     relay: None,
+                    paths,
+                    player,
                     torrents: Vec::new(),
                     totals: initial.totals,
                     limits: initial.limits,
@@ -240,7 +288,13 @@ impl RemoteBackend {
 }
 
 /// The snapshot a connection shows before it has asked the server anything.
-fn blank(name: String, secure: bool, auth: String, state: LinkState) -> Snapshot {
+fn blank(
+    name: String,
+    secure: bool,
+    auth: String,
+    state: LinkState,
+    player: PlayerConfig,
+) -> Snapshot {
     Snapshot {
         connection: Connection::Remote {
             name,
@@ -270,6 +324,7 @@ fn blank(name: String, secure: bool, auth: String, state: LinkState) -> Snapshot
         // and neither has one whose server predates the settings routes (see [`Snapshot::alt_speed`]).
         alt_speed: None,
         proxy: ProxyHealth::Off,
+        player,
     }
 }
 
@@ -366,6 +421,11 @@ struct Backend {
     /// cannot race the bind onto the loopback, and there is no await the lock would have
     /// to be dropped for.
     relay: Option<relay::Relay>,
+    /// This machine's library paths, where a player save writes `config.yaml`; `None` for a
+    /// connection started without them ([`RemoteBackend::start`]).
+    paths: Option<Paths>,
+    /// The player this TUI starts a file in, this machine's: what the snapshots carry.
+    player: PlayerConfig,
     /// What the last good round of reads said, reused whole when the link is down so the screen keeps
     /// showing something rather than nothing.
     torrents: Vec<TorrentRow>,

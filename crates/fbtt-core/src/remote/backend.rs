@@ -389,6 +389,8 @@ impl Backend {
                 | SettingsState::Unsupported => None,
             },
             proxy: self.proxy.clone(),
+            // This machine's player, never the server's: the one the next play starts.
+            player: self.player.clone(),
         });
         if next == self.published {
             return;
@@ -447,6 +449,7 @@ mod tests {
             false,
             "open".to_string(),
             LinkState::Connected,
+            crate::config::PlayerConfig::default(),
         ));
         let (snapshot_tx, mut snapshots) = watch::channel(Arc::clone(&initial));
         let (notices, _lines) = mpsc::channel(1);
@@ -469,6 +472,8 @@ mod tests {
             proxy_old: false,
             proxy_polled: None,
             relay: None,
+            paths: None,
+            player: crate::config::PlayerConfig::default(),
             torrents: Vec::new(),
             totals: Totals {
                 down_rate: 0,
@@ -600,6 +605,7 @@ mod tests {
             false,
             "open".to_string(),
             LinkState::Connected,
+            crate::config::PlayerConfig::default(),
         ));
         let (snapshot_tx, _snapshots) = watch::channel(Arc::clone(&initial));
         let (notices, _lines) = mpsc::channel(1);
@@ -622,6 +628,8 @@ mod tests {
             proxy_old: false,
             proxy_polled: None,
             relay: None,
+            paths: None,
+            player: crate::config::PlayerConfig::default(),
             torrents: Vec::new(),
             totals: Totals {
                 down_rate: 0,

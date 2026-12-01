@@ -30,7 +30,7 @@ use crate::client::{
     TorrentId, TorrentRow, Totals,
 };
 use crate::config::{
-    Config, ConfigError, ConfigLoad, Limits, PrivacyConfig, Schedule, SeedingConfig,
+    Config, Limits, PlayerConfig, PrivacyConfig, Schedule, SeedingConfig, player_problem,
 };
 use crate::downloads::{Automation, AutomationHandle};
 use crate::engine::{Engine, SAVE_EVERY, map, prefer_for_playback};
@@ -43,10 +43,11 @@ use crate::lock::LibraryLock;
 use crate::paths::Paths;
 use crate::proxy::{apply_now, not_applied, not_rolled_back};
 use crate::settings::{
-    AltSpeedView, ConnectionChange, ConnectionView, DownloadsChange, DownloadsView, OnCompleteView,
-    PasswordStorage, PrivacyView, ProxyChange, ProxyView, SeedingView, SettingsView, next_base,
-    port_change, port_not_free, privacy_base, validate_alt_speed, validate_connection,
-    validate_downloads, validate_privacy, validate_seeding,
+    AdvancedChange, AdvancedView, AltSpeedView, ConnectionChange, ConnectionView, DownloadsChange,
+    DownloadsView, OnCompleteView, PasswordStorage, PrivacyView, ProxyChange, ProxyView,
+    SeedingView, SettingsView, next_base, port_change, port_not_free, privacy_base,
+    validate_advanced, validate_alt_speed, validate_connection, validate_downloads,
+    validate_privacy, validate_seeding,
 };
 use crate::stream::local::{Choice, LocalEndpoint, choose_file, local_source};
 
@@ -308,6 +309,8 @@ where
         // knows its own library's state, whatever the schedule is doing underneath it.
         alt_speed: Some(config.alt_speed.active),
         proxy: crate::proxy::health(engine.session()).redacted(config.proxy.as_ref()),
+        // This machine's player, the one the run's config names.
+        player: config.player.clone(),
     });
     let (client, channels) = Client::paired(Arc::clone(&initial));
     // The screen may not be reading yet, so these wait in the queue, and past its room they are
@@ -757,6 +760,9 @@ impl Backend {
             // Read off the engine at every tick: this is a field read, never the network, and the
             // reason loses the proxy's address and login before it reaches a screen.
             proxy: crate::proxy::health(self.engine.session()).redacted(self.config.proxy.as_ref()),
+            // The player as this run last saved it, or as the run started with it: what the next
+            // play starts.
+            player: self.config.player.clone(),
         });
         if next == self.published {
             return;
@@ -802,6 +808,7 @@ impl Backend {
                 self.set_alt_speed(active).await;
             }
             Command::Settings(command) => self.settings(command).await,
+            Command::SavePlayer(player) => self.save_player(player).await,
             Command::UpdateBlocklist => {
                 // The view carries the result, so the next snapshots carry the view.
                 self.settings_loaded = true;
@@ -1003,6 +1010,91 @@ impl Backend {
                     self.notify(Notice::Info(SAVED.to_owned()));
                 }
             }
+            SettingsCommand::Save(SettingsChange::Advanced(change)) => {
+                self.settings_loaded = true;
+                if self.save_advanced(change).await {
+                    self.notify(Notice::Info(SAVED.to_owned()));
+                }
+            }
+        }
+    }
+
+    /// An Advanced section saved: checked, written, then applied to the running engine, in that order
+    /// and all inside this one task. The file holds the two places the section lives - the top-level
+    /// `cache_size_mib` and the `advanced:` switches - and the write is one rename, so both land or
+    /// neither.
+    ///
+    /// The engine takes the three as one value ([`fbt::Session::set_disk_settings`]): a smaller cache
+    /// writes the dirty pieces before it answers, pre-allocation counts for torrents added after it,
+    /// and the recheck is read when a download completes. Only then is the base stored, so a later
+    /// proxy, connection or privacy save, which derive from the base, carry these disk settings with
+    /// them. An engine that refuses puts the file and this run's view back to what they held, and the
+    /// answer is the engine's own line.
+    async fn save_advanced(&mut self, change: AdvancedChange) -> bool {
+        if let Err(problem) = validate_advanced(&change) {
+            self.notify(Notice::Error(problem.message().to_owned()));
+            return false;
+        }
+        let previous = match self
+            .write_config_with(move |config| {
+                let previous = AdvancedView::of(config);
+                change.apply_to(config);
+                Ok(previous)
+            })
+            .await
+        {
+            Ok(previous) => previous,
+            Err(problem) => {
+                self.notify(Notice::Error(problem));
+                return false;
+            }
+        };
+        let running = AdvancedView::of(&self.config);
+        change.apply_to(&mut self.config);
+        let disk = self.config.disk_settings();
+        match self.engine.session().set_disk_settings(disk).await {
+            Ok(()) => {
+                self.base_settings.set_disk(disk);
+                true
+            }
+            Err(error) => {
+                let line = map::clean(&error.to_string());
+                tracing::warn!(error = %line, "the disk settings could not be applied to the engine");
+                running.apply_to(&mut self.config);
+                let rollback = self
+                    .write_config_with(move |config| {
+                        previous.apply_to(config);
+                        Ok(())
+                    })
+                    .await;
+                self.notify(Notice::Error(match rollback {
+                    Ok(()) => line,
+                    Err(reason) => format!("{line} The file could not be put back: {reason}"),
+                }));
+                false
+            }
+        }
+    }
+
+    /// The media player this TUI starts a file in, saved: checked with the same rule a file is read
+    /// with, then written into this machine's `config.yaml` (only the `player:` key changes, through
+    /// the same edit every save makes), and the next snapshot carries it, so the next play starts it.
+    /// Nothing is started here: the program and its arguments are the person's own, on their own
+    /// machine.
+    async fn save_player(&mut self, player: PlayerConfig) {
+        if let Some(problem) = player_problem(&player) {
+            self.notify(Notice::Error(problem));
+            return;
+        }
+        let saved = player.clone();
+        if self
+            .save_config(move |config| {
+                config.player = saved;
+            })
+            .await
+        {
+            self.config.player = player;
+            self.notify(Notice::Info(SAVED.to_owned()));
         }
     }
 
@@ -1587,6 +1679,7 @@ impl Backend {
                     &self.interface_lists.borrow(),
                 )
             },
+            advanced: AdvancedView::of(&self.config),
         }
     }
 
@@ -1643,34 +1736,13 @@ impl Backend {
     ) -> Result<T, String> {
         let paths = self.paths.clone();
         let fallback = self.config.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            let file = paths.config_file();
-            let mut config = match Config::load(&paths) {
-                Ok(ConfigLoad::Loaded(config)) => config,
-                // A file we could not parse is already kept aside as `.bad`; the
-                // library's own defaults it came with are what to write on.
-                Ok(ConfigLoad::Bad { config, .. }) => config,
-                // The file was read and is left where it is: its settings, the player's at
-                // its default, are what to write on.
-                Ok(ConfigLoad::PlayerProblem { config, .. }) => config,
-                // A file this run cannot read because of its `proxy:` section is never written
-                // over: writing this run's own settings would drop the line and leave a config
-                // that connects directly on the next start, which is the same reason
-                // [`Config::load_for_edit`] refuses one. The line goes to the person instead, and
-                // their bytes stay where they can fix them.
-                Err(problem @ ConfigError::Proxy(_)) => {
-                    return Err(map::clean(&problem.to_string()));
-                }
-                // No file yet, or one that could not be opened at all: keep what this run
-                // started with, which is what the file would have said - its download
-                // folder included, already rooted in the library.
-                Ok(ConfigLoad::Missing) | Err(_) => fallback,
-            };
-            let value = change(&mut config)?;
-            config.save(&file).map_err(|error| error.to_string())?;
-            Ok(value)
-        })
-        .await;
+        // The one edit every save makes ([`Config::edit_file`]): the file as it is now, changed only
+        // where `change` changes it. No file yet, or one that could not be opened at all: what this run
+        // started with, which is what the file would have said - its download folder included, already
+        // rooted in the library.
+        let outcome =
+            tokio::task::spawn_blocking(move || Config::edit_file(&paths, Some(fallback), change))
+                .await;
         match outcome {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(problem)) => Err(map::clean(&problem)),

@@ -46,6 +46,7 @@ fn view(editable: bool) -> SettingsView {
         seeding: fbtt_core::SeedingConfig::default(),
         connection: fbtt_core::ConnectionView::default(),
         privacy: fbtt_core::PrivacyView::default(),
+        advanced: fbtt_core::AdvancedView::default(),
     }
 }
 

@@ -1795,6 +1795,12 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
             put(settings::put_privacy).layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
         )
         .route("/api/v1/settings/interfaces", get(settings::get_interfaces))
+        // The Advanced section: the disk cache size, the recheck on completion and pre-allocation, saved
+        // and applied to the running engine without a restart.
+        .route(
+            "/api/v1/settings/advanced",
+            put(settings::put_advanced).layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
+        )
         // Update now: the blocklist the privacy section names, loaded again. Answers the view once the
         // load is done, or after a few seconds with the load still running.
         .route(

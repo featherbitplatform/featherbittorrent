@@ -49,6 +49,8 @@ impl Backend {
             Command::Devices(command) => self.devices(command).await,
             Command::Settings(command) => self.settings(command).await,
             Command::UpdateBlocklist => self.update_blocklist().await,
+            // The player is this machine's, not the server's: written here, never sent.
+            Command::SavePlayer(player) => self.save_player(player).await,
             // Playing a file: a stream address from the server's token route, checked
             // before it reaches a player, through the relay for a gateway target.
             Command::Stream { id, file } => self.stream(&id, file).await,
@@ -275,6 +277,7 @@ impl Backend {
                     | SettingsChange::Seeding(_)
                     | SettingsChange::Connection(_)
                     | SettingsChange::Privacy(_)
+                    | SettingsChange::Advanced(_)
             )
         );
         // A seeding section that is not a section the app may write is refused before the request is
@@ -318,6 +321,14 @@ impl Backend {
             self.notify(Notice::Error(problem.message().to_owned()));
             return;
         }
+        // An Advanced section with a cache over the bound is refused here in the server's words, so the
+        // answer does not depend on the server having the route.
+        if let SettingsCommand::Save(SettingsChange::Advanced(change)) = &command
+            && let Err(problem) = crate::settings::validate_advanced(change)
+        {
+            self.notify(Notice::Error(problem.message().to_owned()));
+            return;
+        }
         let request = match command {
             SettingsCommand::Load => self.api.get("/api/v1/settings"),
             SettingsCommand::Save(SettingsChange::Speed(limits)) => {
@@ -356,6 +367,12 @@ impl Backend {
             // `404`, which the guard above keeps from marking the whole settings state unsupported.
             SettingsCommand::Save(SettingsChange::Privacy(change)) => {
                 self.api.put_json("/api/v1/settings/privacy", &change)
+            }
+            // The Advanced section, in the server's own shape: the cache size and the two switches.
+            // A server from before this route answers `404`, which the guard above keeps from marking
+            // the whole settings state unsupported.
+            SettingsCommand::Save(SettingsChange::Advanced(change)) => {
+                self.api.put_json("/api/v1/settings/advanced", &change)
             }
         };
         match self.api.json::<map::SettingsDto>(request).await {
@@ -422,6 +439,42 @@ impl Backend {
         self.settings = SettingsState::Loaded(view);
     }
 
+    /// The media player this TUI starts a file in, saved into this machine's own `config.yaml`: checked
+    /// with the rule a file is read with, written on the blocking pool through the same edit every
+    /// save makes, and carried by the next snapshot. Only `player:` changes: every key the file had is
+    /// kept, keys it did not have and that are at their default are not added (so a machine with no
+    /// file yet gets one holding only the player, and it stays that small), and a file that cannot be
+    /// read is left as it is with its problem as the answer. The server is never asked
+    /// anything: a player is the machine's that runs it, not the library's.
+    pub(crate) async fn save_player(&mut self, player: crate::config::PlayerConfig) {
+        if let Some(problem) = crate::config::player_problem(&player) {
+            self.notify(Notice::Error(problem));
+            return;
+        }
+        let Some(paths) = self.paths.clone() else {
+            self.notify(Notice::Error(NO_CONFIG_HERE.to_owned()));
+            return;
+        };
+        let saved = player.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            crate::Config::edit_file(&paths, None, move |config| {
+                config.player = saved;
+                Ok(())
+            })
+        })
+        .await;
+        match written {
+            Ok(Ok(())) => {
+                self.player = player;
+                self.notify(Notice::Info("Saved.".to_owned()));
+            }
+            Ok(Err(problem)) => self.notify(Notice::Error(clean(&problem))),
+            Err(joined) => self.notify(Notice::Error(clean(&format!(
+                "the config could not be written: {joined}"
+            )))),
+        }
+    }
+
     /// Update now: `POST /api/v1/settings/blocklist/update`, whose answer is the whole view with the
     /// load's result in `privacy.blocklist_state` (or the state before it, when the load outlasts the
     /// route's wait; the next settings read carries it then). A `404` names only this route: a server
@@ -465,3 +518,8 @@ impl Backend {
 /// words.
 const TOO_OLD: &str =
     "This server is too old to change its settings here. Update it to change them.";
+
+/// What a player save answers on a connection started without this machine's paths
+/// ([`crate::RemoteBackend::start`]): there is no `config.yaml` here to write it into.
+const NO_CONFIG_HERE: &str =
+    "This connection has no config file on this machine to save the player in.";

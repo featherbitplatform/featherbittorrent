@@ -168,3 +168,11 @@ required-features = ["test-support"]
 [[test]]
 name = "blocklist"
 required-features = ["test-support"]
+
+# The advanced settings end to end: the disk settings a save puts the running engine under, the
+# refusals that write nothing, and the player a TUI saves into its own machine's config, against
+# a local backend and a remote one whose stand-in server must never hear of it. It plays through
+# `fbtt-fake-player`, so it needs `test-support` too.
+[[test]]
+name = "advanced"
+required-features = ["test-support"]

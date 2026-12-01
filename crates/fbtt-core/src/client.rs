@@ -16,9 +16,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use zeroize::Zeroizing;
 
-use crate::config::{AltSpeedConfig, Limits, PrivacyConfig, SeedingConfig};
+use crate::config::{AltSpeedConfig, Limits, PlayerConfig, PrivacyConfig, SeedingConfig};
 use crate::proxy::ProxyHealth;
-use crate::settings::{ConnectionChange, DownloadsChange, ProxyChange, SettingsView};
+use crate::settings::{
+    AdvancedChange, ConnectionChange, DownloadsChange, ProxyChange, SettingsView,
+};
 
 /// Commands the backend queues before [`Client::send`] starts refusing them. It
 /// handles one at a time and each is short, so 64 is more than a person can type.
@@ -372,6 +374,9 @@ pub struct Snapshot {
     /// How the proxy is doing, in the product's own words: `Off` without a proxy. A remote backend reads
     /// it from the server every few seconds, a local one from its own engine, and a screen only draws it.
     pub proxy: ProxyHealth,
+    /// The media player this TUI starts a file in: its own machine's `player:` setting, as the run
+    /// started with it or as [`Command::SavePlayer`] last saved it, whichever backend is driving.
+    pub player: PlayerConfig,
 }
 
 /// What the screen asks of a backend's settings.
@@ -409,6 +414,9 @@ pub enum SettingsChange {
     /// The privacy settings: the DHT, PEX and local peer discovery switches, the network interface
     /// traffic is bound to and the blocklist's source, applied to the running engine at once.
     Privacy(PrivacyConfig),
+    /// The Advanced section: the disk cache size, the recheck on completion and pre-allocation,
+    /// applied to the running engine at once.
+    Advanced(AdvancedChange),
 }
 
 /// What a snapshot knows about the settings.
@@ -498,6 +506,13 @@ pub enum Command {
     /// Load the blocklist again from the source the privacy settings name (Update now). The result
     /// reaches the screen as the settings view's `privacy.blocklist_state`.
     UpdateBlocklist,
+    /// Save the media player this TUI starts a file in. The player belongs to the machine the TUI
+    /// runs on, so both backends write that machine's own `config.yaml` (only its `player:` key
+    /// changes) and a remote backend never sends it to its server. Checked with
+    /// [`player_problem`](crate::config::player_problem); the answer is a [`Notice::Info`] saying
+    /// `Saved.` or a [`Notice::Error`] with that problem's line, and the next play uses it
+    /// ([`Snapshot::player`]).
+    SavePlayer(PlayerConfig),
     /// Save everything and stop. Dropping every [`Client`] is the same as this.
     Shutdown,
 }

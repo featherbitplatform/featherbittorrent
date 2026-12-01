@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::client::LiveLimits;
 use crate::config::{
-    AltSpeedConfig, BAD_CLOCK_TIME, ConnectionConfig, DownloadsConfig, Encryption, NO_DAYS,
-    PrivacyConfig, SeedingConfig,
+    AdvancedConfig, AltSpeedConfig, BAD_CLOCK_TIME, Config, ConnectionConfig, DownloadsConfig,
+    Encryption, NO_DAYS, PrivacyConfig, SeedingConfig,
 };
 use crate::interfaces::{Binding, Interface};
 use crate::proxy::{ProxyProblem, ProxySetting, ProxyType};
@@ -44,6 +44,66 @@ pub type AltSpeedView = AltSpeedConfig;
 /// file holds and the shape `PUT /api/v1/settings/seeding` takes, so there is no third thing to
 /// keep in step.
 pub type SeedingView = SeedingConfig;
+
+/// The largest disk cache a save may ask for, in MiB: the plan's bound. The engine itself takes any
+/// size, so the bound is this check's to make.
+pub const MAX_CACHE_SIZE_MIB: u64 = 16384;
+
+/// The Advanced section as a surface sees it: the disk cache in MiB (the file's top-level
+/// `cache_size_mib`) and the section's two switches.
+///
+/// These are the values `config.yaml` holds, which are the values the engine runs on: a save puts the
+/// running engine under them. Pre-allocation counts for torrents added after it is set. Not
+/// `#[serde(default)]` as a type, so a body that takes this shape must name every field; the view
+/// that carries it ([`SettingsView::advanced`]) defaults it as a whole for a server from before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdvancedView {
+    /// The engine's disk cache, in MiB, from 0 (write-through) to [`MAX_CACHE_SIZE_MIB`].
+    pub cache_size_mib: u64,
+    /// Check a finished download's data again before it becomes a seed.
+    pub recheck_on_completion: bool,
+    /// Give a new torrent's files their full size on disk up front.
+    pub preallocate: bool,
+}
+
+/// The Advanced section as a person submitted it: the same three fields as the view.
+pub type AdvancedChange = AdvancedView;
+
+impl AdvancedView {
+    /// The section as `config` holds it.
+    pub fn of(config: &Config) -> AdvancedView {
+        AdvancedView {
+            cache_size_mib: config.cache_size_mib,
+            recheck_on_completion: config.advanced.recheck_on_completion,
+            preallocate: config.advanced.preallocate,
+        }
+    }
+
+    /// Writes this section into `config`: the top-level cache size and the `advanced:` switches.
+    pub fn apply_to(&self, config: &mut Config) {
+        config.cache_size_mib = self.cache_size_mib;
+        config.advanced = AdvancedConfig {
+            recheck_on_completion: self.recheck_on_completion,
+            preallocate: self.preallocate,
+        };
+    }
+}
+
+impl Default for AdvancedView {
+    /// The section a library has before anybody has asked for advanced settings.
+    fn default() -> Self {
+        AdvancedView::of(&Config::default())
+    }
+}
+
+/// Whether a submitted Advanced section may be written, or which line to answer it with: the cache is
+/// a number of MiB from 0 to [`MAX_CACHE_SIZE_MIB`]. The two switches need no rule.
+pub fn validate_advanced(change: &AdvancedChange) -> Result<(), SettingsProblem> {
+    if change.cache_size_mib > MAX_CACHE_SIZE_MIB {
+        return Err(SettingsProblem::BadCacheSize);
+    }
+    Ok(())
+}
 
 /// The connection settings as a surface sees them: the file's `listen_port` beside the engine's own
 /// answer, the port forwarding switches, the two peer limits and the encryption policy, and whether
@@ -333,6 +393,11 @@ pub struct SettingsView {
     /// reads as the defaults, and every surface hides the section from that answer.
     #[serde(default)]
     pub privacy: PrivacyView,
+    /// The Advanced section: the disk cache size and the two disk switches. A server from before this
+    /// section answers without it, which reads as the defaults, and every surface hides the section
+    /// from that answer.
+    #[serde(default)]
+    pub advanced: AdvancedView,
 }
 
 /// The downloads section of the view: the folders, the switch, the program, and the latest complaint
@@ -630,6 +695,8 @@ pub enum SettingsProblem {
     BadBlocklistSource,
     /// A blocklist file that is not inside the server's allowed folders.
     BlocklistOutsideRoots,
+    /// A disk cache that is not a number of MiB from 0 to [`MAX_CACHE_SIZE_MIB`].
+    BadCacheSize,
 }
 
 impl SettingsProblem {
@@ -667,6 +734,7 @@ impl SettingsProblem {
             SettingsProblem::BlocklistOutsideRoots => {
                 "Choose a file inside the server's allowed folders."
             }
+            SettingsProblem::BadCacheSize => "The disk cache must be from 0 to 16384 MiB.",
         }
     }
 }
@@ -956,11 +1024,12 @@ pub(crate) fn batch_file(program: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AltSpeedConfig, ConnectionChange, ConnectionView, DownloadsChange, DownloadsConfig,
-        DownloadsView, Encryption, ForcedOff, OnCompleteSet, OnCompleteView, PasswordChange,
-        PasswordStorage, PrivacyView, ProxyChange, ProxyView, SettingsProblem, SettingsView,
-        batch_file, next_base, port_change, port_not_free, privacy_base, validate_alt_speed,
-        validate_connection, validate_downloads, validate_privacy, validate_seeding,
+        AdvancedView, AltSpeedConfig, ConnectionChange, ConnectionView, DownloadsChange,
+        DownloadsConfig, DownloadsView, Encryption, ForcedOff, OnCompleteSet, OnCompleteView,
+        PasswordChange, PasswordStorage, PrivacyView, ProxyChange, ProxyView, SettingsProblem,
+        SettingsView, batch_file, next_base, port_change, port_not_free, privacy_base,
+        validate_alt_speed, validate_connection, validate_downloads, validate_privacy,
+        validate_seeding,
     };
     use crate::client::LiveLimits;
     use crate::config::PrivacyConfig;
@@ -1579,9 +1648,17 @@ mod tests {
                 interfaces: vec!["lo0".to_string(), "wg0".to_string()],
                 ..PrivacyView::default()
             },
+            advanced: AdvancedView {
+                cache_size_mib: 64,
+                recheck_on_completion: true,
+                preallocate: false,
+            },
         };
 
         let json = serde_json::to_value(&view).expect("a view is JSON");
+        assert_eq!(json["advanced"]["cache_size_mib"], 64, "{json}");
+        assert_eq!(json["advanced"]["recheck_on_completion"], true, "{json}");
+        assert_eq!(json["advanced"]["preallocate"], false, "{json}");
         assert_eq!(json["privacy"]["interface"], "wg0", "{json}");
         assert_eq!(json["privacy"]["interface_up"], false, "{json}");
         assert_eq!(json["privacy"]["forced_off"]["dht"], true, "{json}");

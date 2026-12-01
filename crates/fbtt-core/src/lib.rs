@@ -41,9 +41,9 @@ pub use client::{
     Snapshot, StreamUrl, TorrentId, TorrentRow, Totals, TrackerRow,
 };
 pub use config::{
-    AltSpeedConfig, AuthConfig, ClockTime, Config, ConfigError, ConfigLoad, ConnectionConfig,
-    CookieSecure, Day, DeviceEntry, DownloadsConfig, Encryption, LogoSetting, PlayerConfig,
-    PrivacyConfig, Schedule, SeedAction, SeedingConfig, ServerConfig, UserEntry,
+    AdvancedConfig, AltSpeedConfig, AuthConfig, ClockTime, Config, ConfigError, ConfigLoad,
+    ConnectionConfig, CookieSecure, Day, DeviceEntry, DownloadsConfig, Encryption, LogoSetting,
+    PlayerConfig, PrivacyConfig, Schedule, SeedAction, SeedingConfig, ServerConfig, UserEntry,
     web_ui_env_override,
 };
 pub use engine::Engine;
@@ -56,14 +56,14 @@ pub use paths::Paths;
 pub use proxy::{
     ProxyHealth, ProxyProblem, ProxySetting, ProxyType, apply_to_settings, network_for,
 };
-pub use remote::{RemoteBackend, Secret};
+pub use remote::{ClientMachine, RemoteBackend, Secret};
 pub use settings::{
-    AltSpeedView, BlocklistState, ConnectionChange, ConnectionView, DownloadsChange, DownloadsView,
-    ForcedOff, OnCompleteSet, OnCompleteView, PROXY_PASSWORD_IN_CONFIG, PasswordChange,
-    PasswordStorage, PrivacyView, ProxyChange, ProxyView, SeedingView, SettingsProblem,
-    SettingsView, next_base, port_change, port_not_free, privacy_base, validate_alt_speed,
-    validate_blocklist_source, validate_connection, validate_downloads, validate_privacy,
-    validate_seeding,
+    AdvancedChange, AdvancedView, AltSpeedView, BlocklistState, ConnectionChange, ConnectionView,
+    DownloadsChange, DownloadsView, ForcedOff, MAX_CACHE_SIZE_MIB, OnCompleteSet, OnCompleteView,
+    PROXY_PASSWORD_IN_CONFIG, PasswordChange, PasswordStorage, PrivacyView, ProxyChange, ProxyView,
+    SeedingView, SettingsProblem, SettingsView, next_base, port_change, port_not_free,
+    privacy_base, validate_advanced, validate_alt_speed, validate_blocklist_source,
+    validate_connection, validate_downloads, validate_privacy, validate_seeding,
 };
 pub use ui_state::{LastUsed, LoginMethod, RemoteTarget, UiState};
 

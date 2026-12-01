@@ -4774,3 +4774,226 @@ async fn a_hand_edited_file_outside_the_roots_is_not_loaded() {
     assert!(served.server.ip_filter().is_empty());
     served.stop().await;
 }
+
+/// The advanced section as the API takes it: every field, flat.
+fn advanced_body(cache_size_mib: u64, recheck_on_completion: bool, preallocate: bool) -> Value {
+    json!({
+        "cache_size_mib": cache_size_mib,
+        "recheck_on_completion": recheck_on_completion,
+        "preallocate": preallocate,
+    })
+}
+
+/// The disk settings `advanced_body(8, true, true)` asks the engine for.
+fn advanced_disk() -> fbt::DiskSettings {
+    fbt::DiskSettings::new(8 * 1024 * 1024, fbt::AllocationMode::Full, true)
+}
+
+/// `PUT /api/v1/settings/advanced` writes the cache size and the section, puts the running engine
+/// under them, answers the view, and a restart starts on them.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_advanced_saves_and_applies() {
+    let served = Served::start("settings-advanced-save", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+    let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+    assert_eq!(
+        view["advanced"]["cache_size_mib"],
+        Config::default().cache_size_mib,
+        "{view}"
+    );
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/advanced"),
+        &token,
+        advanced_body(8, true, true),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = body(response).await;
+    assert_eq!(view["advanced"]["cache_size_mib"], 8, "{view}");
+    assert_eq!(view["advanced"]["recheck_on_completion"], true, "{view}");
+    assert_eq!(view["advanced"]["preallocate"], true, "{view}");
+    assert_eq!(
+        served.server.disk_settings(),
+        advanced_disk(),
+        "the engine runs the saved disk settings"
+    );
+    assert_eq!(
+        served.server.base_settings().disk(),
+        advanced_disk(),
+        "the stored base carries them"
+    );
+
+    let file = Config::load_for_edit(&served.file())
+        .expect("the config reads back")
+        .expect("a file was written");
+    assert_eq!(file.cache_size_mib, 8);
+    assert!(file.advanced.recheck_on_completion && file.advanced.preallocate);
+
+    let served = served.restart().await;
+    assert_eq!(
+        served.server.disk_settings(),
+        advanced_disk(),
+        "a restart starts on the file's disk settings"
+    );
+    served.stop().await;
+}
+
+/// A cache over the bound is refused in the plan's words, with nothing written or applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cache_over_the_bound_is_refused() {
+    let served = Served::start("settings-advanced-bound", with_alice).await;
+    served.save_config(&with_alice(served.dir.path()));
+    let client = http();
+    let token = bearer(&served).await;
+    let before = bytes(&served.file());
+    let engine_before = served.server.disk_settings();
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/advanced"),
+        &token,
+        advanced_body(16385, true, true),
+    )
+    .await;
+    let (status, code, message) = error_of(response).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(code, "invalid_setting");
+    assert_eq!(message, "The disk cache must be from 0 to 16384 MiB.");
+    assert_eq!(bytes(&served.file()), before, "nothing was written");
+    assert_eq!(served.server.disk_settings(), engine_before, "or applied");
+
+    served.stop().await;
+}
+
+/// A body missing a field, or carrying one the route does not know, is a badly shaped request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partial_advanced_body_is_refused() {
+    let served = Served::start("settings-advanced-partial", with_alice).await;
+    served.save_config(&with_alice(served.dir.path()));
+    let client = http();
+    let token = bearer(&served).await;
+    let before = bytes(&served.file());
+
+    for body in [
+        json!({ "cache_size_mib": 8, "recheck_on_completion": true }),
+        json!({ "recheck_on_completion": true, "preallocate": true }),
+        json!({
+            "cache_size_mib": 8,
+            "recheck_on_completion": true,
+            "preallocate": true,
+            "sparse": false,
+        }),
+    ] {
+        let response = put_bearer(
+            &client,
+            &served.url("/api/v1/settings/advanced"),
+            &token,
+            body.clone(),
+        )
+        .await;
+        let (status, code, _) = error_of(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(code, "invalid_request", "{body}");
+    }
+    assert_eq!(bytes(&served.file()), before, "nothing was written");
+    assert_eq!(
+        served.server.disk_settings(),
+        Config::default().settings_before_proxy().disk()
+    );
+
+    served.stop().await;
+}
+
+/// A connection save after an advanced one leaves the disk settings where the advanced save put them:
+/// in the engine, in the stored base, in the file and in the view.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_save_keeps_the_disk_settings() {
+    let served = Served::start("settings-advanced-later", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/advanced"),
+        &token,
+        advanced_body(8, true, true),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // The start config's own port, so the save rebinds nothing.
+    let port = with_alice(served.dir.path()).listen_port;
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/connection"),
+        &token,
+        connection_body(port, false, false, false, 100, 10, "preferred"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = body(response).await;
+    assert_eq!(view["advanced"]["cache_size_mib"], 8, "{view}");
+    assert_eq!(view["advanced"]["preallocate"], true, "{view}");
+
+    assert_eq!(served.server.disk_settings(), advanced_disk());
+    assert_eq!(served.server.base_settings().disk(), advanced_disk());
+    let file = Config::load_for_edit(&served.file())
+        .expect("the config reads back")
+        .expect("a file was written");
+    assert_eq!(file.cache_size_mib, 8);
+    assert!(file.advanced.preallocate);
+
+    served.stop().await;
+}
+
+/// An engine that refuses the Advanced section puts everything back: the answer is
+/// `500 advanced_not_applied` with the engine's line, the file holds the bytes it had, and the
+/// settings the server reports are the old three values.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_engine_refusal_puts_the_advanced_settings_back() {
+    let served = Served::start("settings-advanced-refused", with_alice).await;
+    served.save_config(&with_alice(served.dir.path()));
+    let client = http();
+    let token = bearer(&served).await;
+    let before = bytes(&served.file());
+    let old = Config::default();
+
+    // A session that has shut down refuses every change: the one engine refusal a test can cause.
+    within(served.server.shut_engine_down()).await;
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/advanced"),
+        &token,
+        advanced_body(8, true, true),
+    )
+    .await;
+    let (status, code, message) = error_of(response).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{message}");
+    assert_eq!(code, "advanced_not_applied");
+    assert!(
+        message.contains("shut down"),
+        "the engine's own line: {message}"
+    );
+    assert_eq!(bytes(&served.file()), before, "the file went back");
+
+    let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+    assert_eq!(
+        view["advanced"]["cache_size_mib"], old.cache_size_mib,
+        "{view}"
+    );
+    assert_eq!(
+        view["advanced"]["recheck_on_completion"], old.advanced.recheck_on_completion,
+        "{view}"
+    );
+    assert_eq!(
+        view["advanced"]["preallocate"], old.advanced.preallocate,
+        "{view}"
+    );
+
+    // The last save fails on a session that is already gone; only the stop matters here.
+    let Served { dir, server, .. } = served;
+    let _ = within(server.shutdown()).await;
+    drop(dir);
+}

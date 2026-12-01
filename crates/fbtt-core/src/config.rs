@@ -652,6 +652,52 @@ impl PrivacyConfig {
     }
 }
 
+/// The two disk switches of the Advanced section: whether a finished download is checked again before
+/// it seeds, and whether a new torrent's files get their full size on disk up front.
+///
+/// Both start from the engine's own values, read rather than written out, so a config written before
+/// this section existed runs exactly as it did, and the whole section is left out of the file while it
+/// is the default. The cache size beside them in the Advanced section is not here: it has been the
+/// file's top-level `cache_size_mib` since the first release, and it stays there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdvancedConfig {
+    /// Check a finished download's data again before it becomes a seed. The check closes the
+    /// torrent's peers, as a recheck does.
+    pub recheck_on_completion: bool,
+    /// Give a new torrent's wanted files their full size on disk on its first check, so a full disk
+    /// fails there rather than mid-download. Counts for torrents added after it is set.
+    pub preallocate: bool,
+}
+
+impl Default for AdvancedConfig {
+    /// The engine's own switches: the section a config has before anybody has asked for advanced
+    /// settings, and the one a config written before this feature existed reads as.
+    fn default() -> Self {
+        let engine = fbt::Settings::default();
+        AdvancedConfig {
+            recheck_on_completion: engine.recheck_on_completion,
+            preallocate: engine.allocation == fbt::AllocationMode::Full,
+        }
+    }
+}
+
+impl AdvancedConfig {
+    /// Whether this is the whole default section, in which case a save leaves the `advanced:` key out.
+    fn is_default(&self) -> bool {
+        self == &AdvancedConfig::default()
+    }
+
+    /// The engine's allocation mode for the pre-allocation switch.
+    pub fn allocation(&self) -> fbt::AllocationMode {
+        if self.preallocate {
+            fbt::AllocationMode::Full
+        } else {
+            fbt::AllocationMode::Sparse
+        }
+    }
+}
+
 /// Where downloads go besides the download folder, and what finishes one.
 ///
 /// The four settings the settings screen's Downloads section shows. Each is left out of the file until
@@ -906,6 +952,12 @@ pub struct Config {
     /// its shape and its behaviour.
     #[serde(skip_serializing_if = "PrivacyConfig::is_default")]
     pub privacy: PrivacyConfig,
+    /// The two disk switches of the Advanced section: the recheck on completion and pre-allocation.
+    /// See [`AdvancedConfig`]; the cache size is `cache_size_mib`. Left out of the file entirely
+    /// while it is the default section, so a config written before this feature existed keeps its
+    /// shape and its behaviour.
+    #[serde(skip_serializing_if = "AdvancedConfig::is_default")]
+    pub advanced: AdvancedConfig,
     /// The proxy every connection goes through, when one is set. Absent, or `type: none`, means no
     /// proxy and today's direct behaviour. See [`ProxySetting`].
     ///
@@ -1018,6 +1070,8 @@ impl Config {
             connection: ConnectionConfig::default(),
             // No privacy settings either: the engine's own switches, any interface, no blocklist.
             privacy: PrivacyConfig::default(),
+            // No advanced switches either: the engine's own recheck and allocation.
+            advanced: AdvancedConfig::default(),
             // No proxy: every connection is made directly, exactly as before this setting existed.
             proxy: None,
             unknown_keys: BTreeMap::new(),
@@ -1150,6 +1204,110 @@ impl Config {
         }
     }
 
+    /// Changes one library's `config.yaml` in place: reads it, hands it to `change`, and writes it
+    /// back atomically ([`save`](Self::save)), so every key `change` does not touch - another section
+    /// somebody saved meanwhile, a key from a newer version - stays as the file had it. Blocking: a
+    /// caller on a task runs it on the blocking pool. `change` refusing writes nothing, and the `Err`
+    /// is the one line to show.
+    ///
+    /// With `fallback` - a run driving its own engine, which holds the config it started with - the
+    /// file is read as a run reads it ([`load`](Self::load)): one that cannot be parsed has been set
+    /// aside as `.bad` and the change is made on the library's defaults, and with no file, or one
+    /// that cannot be opened at all, the change is made on `fallback`, which is what the file would
+    /// have said. A file whose `proxy:` section this run may not act on is never written over (the
+    /// same reason [`load_for_edit`](Self::load_for_edit) refuses one).
+    ///
+    /// Without one - a client connected to a server, which has no config of its own in hand - nothing
+    /// is guessed. A missing file is created with only the keys the change made differ from what a key
+    /// left out reads as, so a client that never had a config gets one holding only what it needs. A
+    /// file that reads as a config is changed and written back; one whose only problem is the player's
+    /// setting too, since that setting is read at its default and a player save replaces it anyway. A
+    /// file that cannot be parsed, that names a proxy this run may not act on, or that cannot be read
+    /// at all is left exactly as it is - not renamed, not rewritten - and its problem is the answer:
+    /// writing defaults over a hand edit with a typo in it would replace the person's settings.
+    pub fn edit_file<T>(
+        paths: &Paths,
+        fallback: Option<Config>,
+        change: impl FnOnce(&mut Config) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let file = paths.config_file();
+        let Some(fallback) = fallback else {
+            return Self::edit_file_alone(paths, change);
+        };
+        let loaded = match Config::load(paths) {
+            Ok(ConfigLoad::Loaded(config)) => config,
+            // A file we could not parse is already kept aside as `.bad`; the library's own defaults it
+            // came with are what to write on.
+            Ok(ConfigLoad::Bad { config, .. }) => config,
+            // The file was read and is left where it is: its settings, the player's at its default, are
+            // what to write on.
+            Ok(ConfigLoad::PlayerProblem { config, .. }) => config,
+            Err(problem @ ConfigError::Proxy(_)) => return Err(problem.to_string()),
+            Ok(ConfigLoad::Missing) | Err(_) => fallback,
+        };
+        let mut config = loaded;
+        let value = change(&mut config)?;
+        config.save(&file).map_err(|error| error.to_string())?;
+        Ok(value)
+    }
+
+    /// [`edit_file`](Self::edit_file) with no config of a run's own to fall back on: the file is read
+    /// without renaming anything, and only a file that reads as a config (or is not there) is written.
+    /// What is written is the keys the file already had plus the keys the change moved away from what a
+    /// key left out reads as ([`Config::default`]), so a file that held only `player:` still holds only
+    /// that after the next save, on any machine.
+    fn edit_file_alone<T>(
+        paths: &Paths,
+        change: impl FnOnce(&mut Config) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let file = paths.config_file();
+        // One read: the config and the keys the file holds now come from the same bytes, so the two
+        // can never describe different contents.
+        let bytes = read_bytes(&file).map_err(|problem| problem.to_string())?;
+        let (reading, present) = match &bytes {
+            Some(bytes) => (
+                parse_bytes(bytes, PasswordPlace::ConfigFile),
+                top_level_keys(bytes),
+            ),
+            None => (Reading::Absent, Vec::new()),
+        };
+        let mut config = match reading {
+            Reading::Parsed(config) => *config,
+            // The player's setting is the one part not acted on, and it is read at its default.
+            Reading::PlayerProblem(config, _) => *config,
+            // What a file with no keys at all reads as: the serde default, `Config::default()`.
+            Reading::Absent => Config::default(),
+            Reading::ProxyProblem(problem) => return Err(problem.message()),
+            Reading::Unparsable { error, .. } => return Err(problem_line(&file, &error)),
+        };
+        let value = change(&mut config)?;
+        let as_yaml = |config: &Config| {
+            serde_norway::to_value(config.for_the_file())
+                .map_err(|error| format!("the config cannot be written as YAML: {error}"))
+        };
+        // A key left out of the file reads as `Config::default()`'s value (every field is
+        // `#[serde(default)]`), so that, and not the library-rooted `default_for`, is what "unchanged"
+        // is measured against. The two differ in `download_dir` on a host with no Downloads folder
+        // (`downloads` against `<data_dir>/downloads`), which `resolve` roots to the same folder, so
+        // a key left out still means what it meant.
+        let (Value::Mapping(mut wanted), Value::Mapping(default)) =
+            (as_yaml(&config)?, as_yaml(&Config::default())?)
+        else {
+            return Err("the config cannot be written as YAML".to_string());
+        };
+        wanted.retain(|key, value| present.contains(key) || default.get(key) != Some(value));
+        let text = serde_norway::to_string(&wanted)
+            .map_err(|error| format!("the config cannot be written as YAML: {error}"))?;
+        if let Some(parent) = file
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            create_private_dir(parent).map_err(|error| error.to_string())?;
+        }
+        replace_file(&file, text.as_bytes()).map_err(|error| error.to_string())?;
+        Ok(value)
+    }
+
     /// Writes the config to `path`, making its directory first if it is not
     /// there yet.
     ///
@@ -1271,6 +1429,17 @@ impl Config {
         self.settings_with_port(port)
     }
 
+    /// The engine's disk settings this config names: `cache_size_mib` in bytes (saturating rather
+    /// than wrapping), and the Advanced section's recheck and allocation. What a run starts the
+    /// engine on and what an advanced save puts the running engine under.
+    pub fn disk_settings(&self) -> fbt::DiskSettings {
+        fbt::DiskSettings::new(
+            self.cache_size_mib.saturating_mul(MIB),
+            self.advanced.allocation(),
+            self.advanced.recheck_on_completion,
+        )
+    }
+
     /// [`settings_before_proxy`](Self::settings_before_proxy) with the port given rather than drawn:
     /// what a test calls with a number it chose.
     fn settings_with_port(&self, port: u16) -> fbt::Settings {
@@ -1285,7 +1454,8 @@ impl Config {
         queue.active_seeds = self.limits.active_seeds;
         queue.active_limit = self.limits.active_total;
         settings.queue = queue;
-        settings.cache_size = self.cache_size_mib.saturating_mul(MIB);
+        // The cache size and the Advanced section's two switches, as one value the engine takes.
+        settings.set_disk(self.disk_settings());
         settings.enable_upnp = self.connection.upnp;
         settings.enable_natpmp = self.connection.natpmp;
         // The two discovery switches the privacy section owns. The interface binding is not here: it
@@ -1361,39 +1531,58 @@ enum PasswordPlace {
 /// place a config file is read; [`Config::load`] and [`Config::load_for_edit`] differ in what they do
 /// with an unreadable file, not in how they find out about it.
 fn read_and_parse(path: &Path, place: PasswordPlace) -> Result<Reading, ConfigError> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Reading::Absent),
-        Err(source) => {
-            return Err(ConfigError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    let config = match serde_norway::from_slice::<Config>(&bytes) {
+    Ok(match read_bytes(path)? {
+        Some(bytes) => parse_bytes(&bytes, place),
+        None => Reading::Absent,
+    })
+}
+
+/// The bytes of the file at `path`, `None` when nothing is there, and [`ConfigError::Io`] for a file
+/// that cannot be opened at all.
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// The top-level keys of a config file's bytes: what a client save keeps writing whatever its value.
+/// Empty for bytes that are not a mapping.
+fn top_level_keys(bytes: &[u8]) -> Vec<Value> {
+    serde_norway::from_slice::<serde_norway::Mapping>(bytes)
+        .map(|mapping| mapping.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// [`read_and_parse`] for bytes already read: never [`Reading::Absent`].
+fn parse_bytes(bytes: &[u8], place: PasswordPlace) -> Reading {
+    let config = match serde_norway::from_slice::<Config>(bytes) {
         Ok(config) => config,
         // A `proxy` key that is present with a null value - `proxy:`, `proxy: ~`, or a section whose
         // indentation was lost - would read as no proxy and leave the engine connecting directly.
         // [`proxy_section`] stops the parse there, and the file is refused as a host to enter.
         Err(error) if error.to_string().contains(NULL_PROXY_SECTION) => {
-            return Ok(Reading::ProxyProblem(ProxyProblem::NoHost));
+            return Reading::ProxyProblem(ProxyProblem::NoHost);
         }
         Err(error) => {
-            return Ok(Reading::Unparsable {
+            return Reading::Unparsable {
                 error,
                 // Whether the bytes name a proxy is read off the bytes themselves: the parse failed,
                 // so there is no parsed section to ask, and a file that names a proxy must be refused
                 // rather than set aside (see [`Config::load`]).
-                named_proxy: names_a_proxy(&bytes),
-            });
+                named_proxy: names_a_proxy(bytes),
+            };
         }
     };
     // A proxy key the config kept as an unknown key (another case) or that only a merge would bring
     // in would also leave the engine connecting directly; both are read off the same parse, so a
     // folder path that merely contains the word "proxy" is not a proxy setting.
-    if let Some(problem) = hidden_proxy_problem(&config, &bytes) {
-        return Ok(Reading::ProxyProblem(problem));
+    if let Some(problem) = hidden_proxy_problem(&config, bytes) {
+        return Reading::ProxyProblem(problem);
     }
     // A `proxy:` section this run may not use stops it here, before the player's setting is looked at:
     // everything a bypass could leak is a larger fact than a player line a person mistyped.
@@ -1403,17 +1592,17 @@ fn read_and_parse(path: &Path, place: PasswordPlace) -> Result<Reading, ConfigEr
             PasswordPlace::Keychain => proxy.validate_password_elsewhere(),
         }
     {
-        return Ok(Reading::ProxyProblem(problem));
+        return Reading::ProxyProblem(problem);
     }
     // The player's program and arguments end up on a process's argument line, so a file that overruns
     // them is not acted on: the config comes back with the player's setting at its default, and the
     // line saying why is the one the run shows. The file itself is read, and it stays where it is.
-    if let Some(problem) = player_problem(&config) {
+    if let Some(problem) = player_problem(&config.player) {
         let mut kept = config;
         kept.player = PlayerConfig::default();
-        return Ok(Reading::PlayerProblem(Box::new(kept), problem));
+        return Reading::PlayerProblem(Box::new(kept), problem);
     }
-    Ok(Reading::Parsed(Box::new(config)))
+    Reading::Parsed(Box::new(config))
 }
 
 /// Whether these bytes carry a top-level-looking `proxy:` key, read from the raw text because a file
@@ -1511,12 +1700,11 @@ fn merge_brings_a_proxy(bytes: &[u8], proxy_is_parsed: bool) -> bool {
             .is_some_and(|mapping| mapping.keys().filter_map(Value::as_str).any(is_proxy_key))
 }
 
-/// What is wrong with a config's player setting, or `None` when the program and its arguments
-/// may be put on a player's line: an empty program names nothing to start, and more than
-/// [`MAX_PLAYER_ARGS`] arguments, or one longer than [`MAX_PLAYER_ARG_BYTES`] bytes, would fill
-/// the argument line a playlist or a file is handed in.
-fn player_problem(config: &Config) -> Option<String> {
-    let player = &config.player;
+/// What is wrong with a player setting, or `None` when the program and its arguments may be put on
+/// a player's line: an empty program names nothing to start, and more than 32 arguments, or one
+/// longer than 1024 bytes, would fill the argument line a playlist or a file is handed in. The line
+/// is what a run shows for a file that overruns them, and what a player save is refused with.
+pub fn player_problem(player: &PlayerConfig) -> Option<String> {
     if player.program.is_empty() {
         return Some(
             "player.program is empty; it must be auto, mpv, vlc, or a program name or path"
@@ -1722,8 +1910,8 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AltSpeedConfig, AuthConfig, BAD_CLOCK_TIME, BAD_FILE_SUFFIX, ClockTime, Config,
-        ConfigError, ConfigLoad, ConnectionConfig, CookieSecure, DOWNLOADS_DIR_NAME, Day,
+        AdvancedConfig, AltSpeedConfig, AuthConfig, BAD_CLOCK_TIME, BAD_FILE_SUFFIX, ClockTime,
+        Config, ConfigError, ConfigLoad, ConnectionConfig, CookieSecure, DOWNLOADS_DIR_NAME, Day,
         DeviceEntry, DownloadsConfig, Encryption, Limits, LogoSetting, PlayerConfig, PrivacyConfig,
         Schedule, SeedAction, SeedingConfig, ServerConfig, UserEntry, all_days, dynamic_port,
         suffixed, user_download_dir, web_ui_env_override,
@@ -2959,6 +3147,7 @@ mod tests {
             seeding: SeedingConfig::default(),
             connection: ConnectionConfig::default(),
             privacy: PrivacyConfig::default(),
+            advanced: AdvancedConfig::default(),
             unknown_keys: Default::default(),
         };
         assert_eq!(
