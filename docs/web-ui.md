@@ -317,7 +317,9 @@ keychain the section adds `This system has no keychain, so the proxy password is
 A proxy that cannot be reached, or that refuses the login, is said at the top of the section (`Can't reach the proxy`, with the
 reason) and in a button in the header of the torrent list that opens this section. `This proxy does not relay UDP, so the DHT and
 UDP trackers are off` is shown when the proxy answers TCP only. When the server refuses a change, its reason is shown under the
-form and what you typed is kept. A server older than the proxy setting says `This server is too old to change its settings
+form and what you typed is kept. On an engine bound to a network interface that cannot take the new proxy yet, the save is
+kept: the section shows the server's line (`Saved, but ...`), the form shows what was saved, and nothing is sent until the
+engine can apply it. A server older than the proxy setting says `This server is too old to change its settings
 here. Update it to change them.`
 
 ### Seeding
@@ -357,15 +359,18 @@ than the connection settings says `This server is too old to change its settings
 
 `DHT`, `Peer exchange` and `Local peer discovery` are the three ways the engine finds peers besides trackers. A switch that
 something else keeps off is shown off, cannot be changed, and says why beside it: `Off while a proxy is set`, `Off while a
-network interface is set` (local peer discovery does not run while traffic is bound to an interface) or `Off for this run` (a
-debug run started with `--offline`). What you saved comes back when the reason goes away, and saving the section keeps it.
+network interface is set` (local peer discovery does not run while traffic is bound to an interface) or `Off for this run`
+(the running engine has the switch off for another reason: a debug run started with `--offline` keeps it off until the server
+stops, and any other reason lasts until the section is saved again). What you saved comes back when the reason goes away, and
+saving the section keeps it.
 
 `Network interface` is `Any` or one of the interfaces the engine's machine has, for a VPN for example. The line under it says
 `Traffic leaves only through this interface. Names are still looked up by the system.`: the engine sends only from that
 interface's addresses, the system's routing still decides where a packet goes, and host names are still resolved by the system's
 own resolver. While the interface is missing or down nothing is sent at all, never through another interface, and the section
-says `Waiting for <interface>: no traffic until it is back`. A saved interface that is away stays selected, so saving the section
-does not unbind it.
+says `Waiting for <interface>: no traffic until it is back`. A saved interface that is away stays selected: saving the other
+privacy settings keeps it, and no traffic flows until it is back. Choosing `Any` and saving unbinds. A name that is not the
+saved one and is not on the engine's machine is refused.
 
 `Blocklist` takes `File or web address`: an absolute file path on the server (inside the folders it allows) or an `http` or
 `https` address, or an empty field for none. Anything else is refused in the form with `Write a file path or an http or https
@@ -373,13 +378,17 @@ address.`, and a file outside the allowed folders by the server with `Choose a f
 Peers whose address is in the list are refused. The section shows `<N> ranges blocked` and `<N> lines skipped` for the list in
 force, and `Can't load the blocklist: <reason>` when the last load failed (the previous list then stays in force). The list is
 loaded when the section is saved with a new source, which happens after the save answers, so the section reads the settings
-again every 2 seconds until the counts change, for at most about a minute. `Update now` loads the saved source again and shows
-the counts when it is done. [docs/server.md](server.md) has the formats and limits a list may have.
+again every 2 seconds until the counts change, for at most about a minute. `Update now` loads the saved source again. The
+button answers once the load is done or after at most 10 seconds, so for a slow web address the counts can appear some seconds
+after it answers: the section keeps reading the settings the same way until they change. [docs/server.md](server.md) has the
+formats and limits a list may have.
 
 `Save` applies the section to the running engine without a restart and writes it to the server's `config.yaml`. When the
 engine cannot use a new interface yet, the save is kept, the section shows the server's line saying nothing is sent until it
-can, and the form shows what was saved. A server older than the privacy settings says `This server is too old to change its
-settings here. Update it to change them.`, and one older than `Update now` says it in place of that button only.
+can, and the form shows what was saved. The same holds when the server answers that the interface was bound and saved but the
+engine did not take all of the change (its line starts with `Saved and bound`). A server older than the privacy settings says
+`This server is too old to change its settings here. Update it to change them.`, and one older than `Update now` says it in
+place of that button only.
 
 ### Devices
 
