@@ -420,7 +420,7 @@ pub fn read_file(
     roots: Option<&[Root]>,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
-    let outside = || SettingsProblem::BlocklistOutsideRoots.message().to_owned();
+    let outside = || OUTSIDE_ROOTS.to_owned();
     let target = match roots {
         Some(roots) => {
             if !inside_lexically(roots, path) {
@@ -456,6 +456,10 @@ pub fn read_file(
         Capped::Io(problem) => cannot_read(&problem),
     })
 }
+
+/// Why a file a load was asked for is refused on a server: one clause of the load's own sentence
+/// (`Can't load the blocklist: ...`), where the save's refusal has a sentence of its own.
+const OUTSIDE_ROOTS: &str = "the file is outside the server's allowed folders";
 
 fn cannot_read(problem: &std::io::Error) -> String {
     format!("the file cannot be read: {problem}")

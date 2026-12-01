@@ -4768,7 +4768,7 @@ async fn a_hand_edited_file_outside_the_roots_is_not_loaded() {
     .await;
     assert_eq!(
         state["problem"],
-        "Can't load the blocklist: Choose a file inside the server's allowed folders."
+        "Can't load the blocklist: the file is outside the server's allowed folders"
     );
     assert!(served.server.ip_filter().is_empty());
     served.stop().await;
