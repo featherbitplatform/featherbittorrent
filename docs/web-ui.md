@@ -285,7 +285,9 @@ allows).
 The five speed settings are `Download limit KiB/s` and `Upload limit KiB/s`, then, under `Queue`, `Active
 downloads`, `Active seeds` and `Active total`. The rates are in KiB/s, and 0 or an empty field means
 unlimited. `Save` applies them to the running server and writes them to the server's `config.yaml`, so they
-are there again the next time it starts. A server older than this page answers without a settings route: the
+are there again the next time it starts. While the alternative limits are on, the two rates are written to
+`config.yaml` but the engine stays under the alternative pair until the limits are switched off; the queue
+counts apply at once either way. A server older than this page answers without a settings route: the
 section then says `This server is too old to change its settings here. Update it to change them.` and
 still saves the same five numbers through the engine's own routes.
 
@@ -296,7 +298,9 @@ switch on its own, and the window is `From` and `To` (times of day, `HH:MM`) and
 `Mon` to `Sun`. The times are the local time of the machine the engine runs on, and a window that ends
 before it starts belongs to the day it starts on; equal times cover the whole listed day. `Save` sends only
 what changed: the speed request when the normal half changed, the alternative request when the alternative
-half changed, the speed request first when both changed. The switch itself is not in the form: it is the
+half changed, the speed request first when both changed. A `From` or `To` that is not a time from 00:00 to 23:59 is refused
+in the form with `Write the time as HH:MM, from 00:00 to 23:59.`, and a schedule with no day checked with
+`Choose at least one day.`, with nothing sent. The switch itself is not in the form: it is the
 header's `Use alternative limits` button, which shows `Alternative limits on` while the alternative pair is
 in force, and it is re-read every 60 seconds and after a click. A server without the alternative limits has
 no `Alternative limits` and no `Schedule` block, and no toggle in the header; saving Speed works as before.
@@ -352,7 +356,10 @@ says `While a proxy is set, incoming connections and port forwarding are off.`, 
 not a plain whole number in its range is refused in the form with nothing sent: `The port must be a number from 1 to 65535.`,
 `Maximum connections must be from 2 to 10000.` or `Connections per torrent must be from 1 to the maximum connections.` A port
 the engine cannot listen on is refused by the server with `Can't listen on port <N>: <reason>`, and the engine keeps the port it
-had. A refusal the server gives is shown under the form with the server's own words and what you typed is kept. A server older
+had. A refusal the server gives is shown under the form with the server's own words and what you typed is kept. On an engine
+bound to a network interface that cannot take the new settings yet, the save is kept: the section shows the server's line
+(`Saved, but ...`), the form shows what was saved, and nothing is sent until the engine can apply it. The same holds when the
+server answers that the section was saved and bound but the engine did not take all of it (`Saved and bound, but ...`). A server older
 than the connection settings says `This server is too old to change its settings here. Update it to change them.`
 
 ### Privacy
