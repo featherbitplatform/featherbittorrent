@@ -4684,6 +4684,7 @@ async fn a_file_outside_the_roots_is_refused() {
     let outside = served.dir.path().join("elsewhere").join("block.p2p");
     fs::create_dir_all(outside.parent().expect("a folder")).expect("make the folder");
     fs::write(&outside, "10.5.0.1\n").expect("write the list");
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut refused = vec![outside.clone()];
     #[cfg(unix)]
     {
