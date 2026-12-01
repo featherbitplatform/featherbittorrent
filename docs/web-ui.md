@@ -398,7 +398,7 @@ place of that button only.
 they reach the disk in fewer, larger writes, and written pieces are kept there to serve peers. Memory use goes up to this
 size whenever the cache fills, while seeding as well as downloading, plus up to 4 pieces per downloading torrent. It is a
 whole number from 0 to 16384. 0 writes every piece as soon as it is verified and turns off the read cache too, which can
-slow downloads to the disk's own write speed, so keep it for testing or for a machine very short of memory. `Check files again when a download completes` reads a finished download's data again before it seeds;
+slow downloads to what the disk's write latency allows, so keep it for testing or for a machine very short of memory. `Check files again when a download completes` reads a finished download's data again before it seeds;
 pieces that fail are downloaded again. `Reserve disk space for new torrents` gives each wanted file of a torrent added
 afterwards its full size on disk before the download starts, so a full disk shows then rather than in the middle of the
 download. The recheck and the reserved space each have a cost, which [docs/server.md](server.md) describes with their

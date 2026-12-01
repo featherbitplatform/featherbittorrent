@@ -1708,8 +1708,7 @@ pub(crate) struct PlayerForm {
 }
 
 /// What the Advanced section says under the arguments when the loaded ones cannot be shown one a line.
-pub(crate) const ARGS_REWRITTEN: &str =
-    "Some arguments hold a line break or only spaces. If you edit them, they are saved one a line.";
+pub(crate) const ARGS_REWRITTEN: &str = "Some arguments contain a line break or are blank. Saving any change to the player puts each line in its own argument and drops blank ones.";
 
 /// The text of a field that holds line breaks, as characters, with the caret kept inside it.
 fn caret_chars(input: &Input) -> (Vec<char>, usize) {
@@ -1794,7 +1793,7 @@ impl PlayerForm {
     }
 
     /// Whether the loaded arguments cannot be shown one a line: one holds a line break, or nothing but
-    /// spaces. Saved untouched they go out as they are; edited, they are saved one a line.
+    /// spaces. Saved untouched they go out as they are; any change to the player saves them one a line.
     pub(crate) fn rewrites_arguments(&self) -> bool {
         self.loaded
             .args

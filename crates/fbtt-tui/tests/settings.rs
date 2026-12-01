@@ -3862,11 +3862,14 @@ fn the_footer_names_the_keys_of_the_advanced_rows() {
 // Fix round 1: the untouched player, the leave question's chain both ways, line moves in the arguments,
 // the saving state on both Save rows, and snapshots and Esc while either half is being edited.
 
-const ARGS_REWRITTEN: &str =
-    "Some arguments hold a line break or only spaces. If you edit them, they are saved one a line.";
+const ARGS_REWRITTEN: &str = "Some arguments contain a line break or are blank. Saving any change to the player puts each line in its own argument and drops blank ones.";
 
+/// The screen as one line of words, without the frame, so a sentence wrapped over two rows still reads.
 fn flat(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    text.split_whitespace()
+        .filter(|word| *word != "│")
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[test]
