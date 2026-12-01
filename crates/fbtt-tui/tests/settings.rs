@@ -2916,6 +2916,36 @@ fn a_too_old_update_does_not_hide_the_section() {
 }
 
 #[test]
+fn a_too_old_marked_update_does_not_hide_the_section() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    // Two edits: the DHT switch and the blocklist source.
+    press(&mut model, &snap, KeyCode::Char(' '));
+    down(&mut model, &snap, 4);
+    let source = "https://lists.example/typed.gz";
+    replace_field(&mut model, &snap, source);
+    press(&mut model, &snap, KeyCode::Down);
+    let actions = press(&mut model, &snap, KeyCode::Enter);
+    assert_eq!(actions, vec![Action::Command(Command::UpdateBlocklist)]);
+    let line = fbtt_core::blocklist::update_failed(TOO_OLD);
+    let _ = model.push_notice(Notice::Error(line.clone()), Instant::now());
+    let text = Screen::new(&model, &snap, 140, 40).text();
+    assert!(
+        text.contains(&line),
+        "the update's line is not shown:\n{text}"
+    );
+    assert!(
+        text.contains("Peer exchange") && text.contains("Update now"),
+        "the section was hidden:\n{text}"
+    );
+    assert!(is_dirty(&mut model, &snap), "the edits were discarded");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    let change = privacy_change(&actions);
+    assert!(!change.dht, "the DHT edit was lost");
+    assert_eq!(change.blocklist.as_deref(), Some(source));
+}
+
+#[test]
 fn a_failed_update_shows_its_error() {
     let snap = with_privacy(privacy_view());
     let mut model = open_privacy(&snap);
