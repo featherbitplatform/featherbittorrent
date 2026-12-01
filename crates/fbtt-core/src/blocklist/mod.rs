@@ -362,6 +362,22 @@ pub fn problem_line(reason: &str) -> String {
     )
 }
 
+/// How the line a failed `Update now` is answered with starts.
+const UPDATE_FAILED: &str = "The blocklist could not be updated: ";
+
+/// The line a failed `Update now` is answered with on a remote connection: `reason` is already
+/// display-safe, and the whole line is made so again, so the prefix cannot push it past the limit.
+/// It starts the same way every time, so a screen that is also waiting on a save can tell this
+/// refusal from the save's ([`is_update_failure`]).
+pub fn update_failed(reason: &str) -> String {
+    fbt::display_safe(&format!("{UPDATE_FAILED}{reason}"), fbt::MAX_DISPLAY_CHARS)
+}
+
+/// Whether `line` is [`update_failed`]'s.
+pub fn is_update_failure(line: &str) -> bool {
+    line.starts_with(UPDATE_FAILED)
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -547,6 +563,28 @@ pub fn decode_and_parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Parsed, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_failure_is_told_by_how_it_starts() {
+        assert_eq!(update_failed("x"), "The blocklist could not be updated: x");
+        assert!(is_update_failure(&update_failed("x")));
+        assert!(!is_update_failure(&problem_line("x")));
+        assert!(!is_update_failure("Saved."));
+    }
+
+    #[test]
+    fn a_long_update_failure_stays_within_the_display_limit() {
+        let line = update_failed(&"x".repeat(fbt::MAX_DISPLAY_CHARS));
+        assert!(
+            line.chars().count() <= fbt::MAX_DISPLAY_CHARS,
+            "the line is {} characters",
+            line.chars().count()
+        );
+        assert!(
+            line.starts_with("The blocklist could not be updated: "),
+            "{line}"
+        );
+    }
 
     #[test]
     fn a_source_is_an_absolute_path_or_a_web_address() {

@@ -372,21 +372,30 @@ pub fn after_failure(
     }
 }
 
+/// How [`saved_not_applied`]'s line starts.
+const SAVED_NOT_APPLIED: &str = "Saved, but the engine could not apply it yet";
+/// How [`saved_partly`]'s line starts.
+const SAVED_PARTLY: &str = "Saved and bound, but the engine did not take all of it";
+
 /// The line a save answers when it stands although the engine could not apply its network
 /// ([`FailedSave::Stands`] after [`FailedStep::Network`]): saved, and nothing is sent until the engine can
 /// apply it. `reason` is the engine's own, display-safe.
 pub fn saved_not_applied(reason: &str) -> String {
-    format!(
-        "Saved, but the engine could not apply it yet, so it sends nothing until it can. \
-         The engine's reason: {reason}"
-    )
+    format!("{SAVED_NOT_APPLIED}, so it sends nothing until it can. The engine's reason: {reason}")
 }
 
 /// The line a save answers when it stands although a step after the network failed
 /// ([`FailedSave::Stands`] after [`FailedStep::AfterNetwork`]): saved and bound, and what the engine did
 /// not take. `reason` is the engine's own, display-safe.
 pub fn saved_partly(reason: &str) -> String {
-    format!("Saved and bound, but the engine did not take all of it: {reason}")
+    format!("{SAVED_PARTLY}: {reason}")
+}
+
+/// Whether `line` is one a save answers when it stands although the engine did not take all of it
+/// ([`saved_not_applied`], [`saved_partly`]): the file and this run hold what was sent, so a screen
+/// shows the line and counts the section as saved.
+pub fn save_stands(line: &str) -> bool {
+    line.starts_with(SAVED_NOT_APPLIED) || line.starts_with(SAVED_PARTLY)
 }
 
 /// The port the base listens on: the first listen address's, 0 (the system picks) when it has none.
@@ -550,6 +559,23 @@ mod tests {
                 .iter()
                 .all(|addr| addr.ip().is_loopback())
         );
+    }
+
+    #[test]
+    fn a_save_that_stands_is_told_from_a_refusal() {
+        assert_eq!(
+            saved_not_applied("x"),
+            "Saved, but the engine could not apply it yet, so it sends nothing until it can. The engine's reason: x"
+        );
+        assert_eq!(
+            saved_partly("x"),
+            "Saved and bound, but the engine did not take all of it: x"
+        );
+        assert!(save_stands(&saved_not_applied("x")));
+        assert!(save_stands(&saved_partly("x")));
+        assert!(!save_stands("Saved."));
+        assert!(!save_stands(&crate::proxy::not_applied("x")));
+        assert!(!save_stands(""));
     }
 
     #[test]

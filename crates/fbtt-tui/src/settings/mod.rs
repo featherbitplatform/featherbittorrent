@@ -233,14 +233,18 @@ struct InFlight {
     started: Option<Instant>,
 }
 
-/// How long a save may go unanswered before the screen gives up waiting for it.
-const SAVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a save may go unanswered before the screen gives up waiting for it. A remote call gives
+/// up after 30 seconds, so this covers one full request with room to spare: an ordinary slow answer
+/// is not reported as missing. A save that waits behind other calls or a new sign-in can still take
+/// longer, and then the screen says [`NO_ANSWER`] although the save may yet go through.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(35);
 /// What the screen says when that happens.
 const NO_ANSWER: &str = "No answer from the server.";
-/// How long after its send a save that timed out may still be answered: a remote call gives up after
-/// 30 seconds, and this leaves room to spare. Until then its late answer is not taken for a newer
-/// save's.
-const LATE_ANSWER: Duration = Duration::from_secs(40);
+/// How long an answer to a save that was given up on is still taken for that save and not for a
+/// newer one.
+const LATE_ANSWER: Duration = Duration::from_secs(75);
+/// How long `Update now` is waited on for a refusal. The server answers that route within 10 seconds.
+const UPDATE_WAIT: Duration = Duration::from_secs(10);
 
 /// The one notice a good save is answered with.
 const SAVED: &str = "Saved.";
@@ -1714,6 +1718,10 @@ pub(crate) struct PlayerForm {
 /// What the Advanced section says under the arguments when the loaded ones cannot be shown one a line.
 pub(crate) const ARGS_REWRITTEN: &str = "Some arguments contain a line break or are blank. Saving any change to the player puts each line in its own argument and drops blank ones.";
 
+/// What the Advanced section says under the arguments when the loaded program has spaces around it.
+pub(crate) const PROGRAM_TRIMMED: &str =
+    "The program has spaces around it. Saving any change to the player removes them.";
+
 /// The text of a field that holds line breaks, as characters, with the caret kept inside it.
 fn caret_chars(input: &Input) -> (Vec<char>, usize) {
     let chars: Vec<char> = input.text.chars().collect();
@@ -1805,6 +1813,12 @@ impl PlayerForm {
             .any(|arg| arg.contains('\n') || arg.trim().is_empty())
     }
 
+    /// Whether the loaded program has spaces around it. Saved untouched it goes out as it is; any
+    /// change to the player saves it trimmed.
+    pub(crate) fn trims_program(&self) -> bool {
+        self.loaded.program != self.loaded.program.trim()
+    }
+
     fn values(&self) -> PlayerBase {
         PlayerBase {
             program: self.program.text.clone(),
@@ -1875,6 +1889,10 @@ pub struct SettingsScreen {
     pub(crate) advanced_loaded: bool,
     /// Whether a snapshot has said which player this machine has.
     pub(crate) player_loaded: bool,
+    /// The player a save was answered well with, until a snapshot carries it. `Saved.` arrives before
+    /// that snapshot, and until it does the snapshot's player is the old one and must not refill the
+    /// form. Both backends keep exactly the player they were sent, so the snapshot does come to equal it.
+    player_saved: Option<PlayerConfig>,
     /// The sections whose save was answered with the too-old line: this server has the settings
     /// routes but not that section's, so the section says so and holds nothing unsaved. Only
     /// sections newer than the settings routes are ever listed (see [`TOO_OLD_ROUTES`]).
@@ -1883,7 +1901,7 @@ pub struct SettingsScreen {
     /// first clock reading after the send (`None` until the next tick or notice says what time it is),
     /// the way [`InFlight::started`] does. Only a failure is answered with a notice; a load that went
     /// through answers with none, and shows in the next snapshot's blocklist state when that state
-    /// moves. When it does not move, the wait ends after [`SAVE_TIMEOUT`], so a refusal after that is
+    /// moves. When it does not move, the wait ends after [`UPDATE_WAIT`], so a refusal after that is
     /// never taken for the update's.
     update_sent: Option<Option<Instant>>,
     /// Whether the downloads values have arrived.
@@ -1937,6 +1955,7 @@ impl SettingsScreen {
             privacy_loaded: false,
             advanced_loaded: false,
             player_loaded: false,
+            player_saved: None,
             too_old_sections: Vec::new(),
             update_sent: None,
             downloads_loaded: false,
@@ -1986,8 +2005,17 @@ impl SettingsScreen {
         }
         self.refresh(&snap.settings);
         // The player is this machine's, so it comes with every snapshot, whatever the server has.
+        // A save that was just answered is ahead of the snapshot until the snapshot carries it.
+        if self
+            .player_saved
+            .as_ref()
+            .is_some_and(|saved| *saved == snap.player)
+        {
+            self.player_saved = None;
+        }
         let fresh = PlayerForm::new(&snap.player);
-        if !self.player.dirty()
+        if self.player_saved.is_none()
+            && !self.player.dirty()
             && (!self.player_loaded
                 || fresh.base != self.player.base
                 || fresh.loaded != self.player.loaded)
@@ -2332,7 +2360,15 @@ impl SettingsScreen {
     }
 
     fn discard(&mut self) {
-        self.abandon_save(false);
+        // Only the open section's own save is given up on: its answer is about a form that was just put
+        // back. A save of another section stays out, and its answer still goes to that section.
+        if self
+            .in_flight
+            .as_ref()
+            .is_some_and(|flight| flight.section == self.section)
+        {
+            self.abandon_save(false);
+        }
         self.error = None;
         self.editing = false;
         match self.section {
@@ -2999,34 +3035,7 @@ impl SettingsScreen {
         let was_speed = matches!(flight.sent, SentValues::Speed(..));
         let was_disk = matches!(flight.sent, SentValues::Advanced(_));
         let was_player = matches!(flight.sent, SentValues::Player(..));
-        match flight.sent {
-            SentValues::Speed(values, _) => self.speed.base = values,
-            SentValues::AltSpeed(values) => self.speed.alt_base = values,
-            SentValues::Downloads(texts, paused) => self.downloads.base = (texts, paused),
-            SentValues::Proxy(base, password) => {
-                self.proxy.base = base;
-                match password {
-                    PasswordSent::Keep => {}
-                    PasswordSent::Set => {
-                        self.proxy.stored = true;
-                        self.proxy.password.clear();
-                    }
-                    PasswordSent::Clear => {
-                        self.proxy.stored = false;
-                        self.proxy.clear = false;
-                        self.proxy.password.clear();
-                    }
-                }
-            }
-            SentValues::Seeding(base) => self.seeding.base = base,
-            SentValues::Connection(base) => self.connection.base = base,
-            SentValues::Privacy(base) => self.privacy.base = base,
-            SentValues::Advanced(base) => self.advanced.base = base,
-            SentValues::Player(base, player) => {
-                self.player.base = base;
-                self.player.loaded = player;
-            }
-        }
+        self.adopt(flight.sent);
         // The question on the way out saves both halves, one after the other, whichever went first:
         // the other, if it is unsaved, goes out now, and the screen waits for its answer too. A refusal,
         // in the form or from the backend, or a timeout ends the chain with the line shown.
@@ -3099,6 +3108,40 @@ impl SettingsScreen {
         NoticeAnswer::stay()
     }
 
+    /// What a save carried is what its section has saved now: the form stays dirty only if it was
+    /// edited since.
+    fn adopt(&mut self, sent: SentValues) {
+        match sent {
+            SentValues::Speed(values, _) => self.speed.base = values,
+            SentValues::AltSpeed(values) => self.speed.alt_base = values,
+            SentValues::Downloads(texts, paused) => self.downloads.base = (texts, paused),
+            SentValues::Proxy(base, password) => {
+                self.proxy.base = base;
+                match password {
+                    PasswordSent::Keep => {}
+                    PasswordSent::Set => {
+                        self.proxy.stored = true;
+                        self.proxy.password.clear();
+                    }
+                    PasswordSent::Clear => {
+                        self.proxy.stored = false;
+                        self.proxy.clear = false;
+                        self.proxy.password.clear();
+                    }
+                }
+            }
+            SentValues::Seeding(base) => self.seeding.base = base,
+            SentValues::Connection(base) => self.connection.base = base,
+            SentValues::Privacy(base) => self.privacy.base = base,
+            SentValues::Advanced(base) => self.advanced.base = base,
+            SentValues::Player(base, player) => {
+                self.player_saved = Some(player.clone());
+                self.player.base = base;
+                self.player.loaded = player;
+            }
+        }
+    }
+
     /// Counts the time a save has been waiting. After [`SAVE_TIMEOUT`] without an answer the screen
     /// says so and frees the Save row; the form stays as typed, still unsaved.
     pub(crate) fn tick(&mut self, now: Instant) {
@@ -3116,12 +3159,12 @@ impl SettingsScreen {
     }
 
     /// Starts the clock on an `Update now` that is waited on, and stops waiting once it has gone
-    /// [`SAVE_TIMEOUT`] without a refusal: an update that went through silently is not waited on for
+    /// [`UPDATE_WAIT`] without a refusal: an update that went through silently is not waited on for
     /// ever.
     fn settle_update(&mut self, now: Instant) {
         if let Some(started) = self.update_sent.as_mut() {
             let started = *started.get_or_insert(now);
-            if now.saturating_duration_since(started) >= SAVE_TIMEOUT {
+            if now.saturating_duration_since(started) >= UPDATE_WAIT {
                 self.update_sent = None;
             }
         }
@@ -3138,6 +3181,15 @@ impl SettingsScreen {
     /// a line about another torrent is not about this form. A refused Load is shown where the loading
     /// line was.
     pub(crate) fn on_notice(&mut self, notice: &Notice, now: Instant) -> NoticeAnswer {
+        // A failed `Update now` says so itself. It is never a save's answer, whether a save is out, was
+        // given up on, or neither: it goes to Privacy's line and nothing else moves.
+        if let Notice::Error(text) = notice
+            && fbtt_core::blocklist::is_update_failure(text)
+        {
+            self.update_sent = None;
+            self.refuse(TuiSection::Privacy, text.clone());
+            return NoticeAnswer::stay();
+        }
         // An answer to a send that was given up on is not about the one that is out now.
         let answer = matches!(notice, Notice::Error(_) | Notice::SignInRefused(_))
             || matches!(notice, Notice::Info(text) if text == SAVED);
@@ -3196,18 +3248,35 @@ impl SettingsScreen {
                     self.mark_too_old(flight.section);
                     return NoticeAnswer::stay();
                 }
-                let section = flight.map_or(self.section, |flight| flight.section);
-                self.refuse(section, text.clone());
+                let Some(flight) = flight else {
+                    self.refuse(self.section, text.clone());
+                    return NoticeAnswer::stay();
+                };
+                // A save that stands: the file and the run hold what was sent, and the line says what the
+                // engine did not take. The section is saved; the line is shown, and whatever was waiting on
+                // this save (leaving, another section) is dropped so the line is read first.
+                if matches!(notice, Notice::Error(_)) && fbtt_core::interfaces::save_stands(text) {
+                    self.adopt(flight.sent);
+                }
+                self.refuse(flight.section, text.clone());
                 NoticeAnswer::stay()
             }
             Notice::Info(_) | Notice::Play(_) => NoticeAnswer::stay(),
         }
     }
 
-    /// The unsaved-changes question's text, when it is being asked.
+    /// The unsaved-changes question's text, when it is being asked. While a save of another section is
+    /// out, `Save changes` sends nothing (see [`Self::save`]), and the line says so.
     pub(crate) fn question(&self) -> Option<String> {
-        self.confirm
-            .map(|_| format!("You have unsaved changes in {}.", self.section.title()))
+        self.confirm?;
+        let open = self.section.title();
+        match &self.in_flight {
+            Some(flight) if flight.section != self.section => Some(format!(
+                "You have unsaved changes in {open}. The save in {} is still waiting for its answer.",
+                flight.section.title()
+            )),
+            _ => Some(format!("You have unsaved changes in {open}.")),
+        }
     }
 }
 

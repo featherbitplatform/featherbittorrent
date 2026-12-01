@@ -661,12 +661,12 @@ fn a_save_with_no_answer_times_out_and_can_be_retried() {
     model.handle_key(ctrl_s(), &snap);
     let start = Instant::now();
     model.tick(start);
-    model.tick(start + std::time::Duration::from_secs(9));
+    model.tick(start + std::time::Duration::from_secs(34));
     assert!(
         model.handle_key(ctrl_s(), &snap).is_empty(),
         "timed out too early"
     );
-    model.tick(start + std::time::Duration::from_secs(11));
+    model.tick(start + std::time::Duration::from_secs(36));
     let text = Screen::new(&model, &snap, 120, 30).text();
     assert!(text.contains("No answer from the server."), "{text}");
     assert!(
@@ -677,6 +677,27 @@ fn a_save_with_no_answer_times_out_and_can_be_retried() {
         model.handle_key(ctrl_s(), &snap).len(),
         1,
         "Save stayed dead after the timeout"
+    );
+}
+
+#[test]
+fn a_save_answered_within_the_request_timeout_is_taken() {
+    let snap = loaded(false);
+    let mut model = open_speed(&snap);
+    replace_field(&mut model, &snap, "64");
+    assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
+    let start = Instant::now();
+    model.tick(start);
+    model.tick(start + std::time::Duration::from_secs(29));
+    let text = Screen::new(&model, &snap, 120, 30).text();
+    assert!(!text.contains("No answer from the server."), "{text}");
+    let _ = model.push_notice(
+        Notice::Info("Saved.".to_string()),
+        start + std::time::Duration::from_secs(30),
+    );
+    assert!(
+        !is_dirty(&mut model, &snap),
+        "a save answered at 30 seconds was left unsaved"
     );
 }
 
@@ -734,7 +755,7 @@ fn a_timed_out_save_then_a_retry_is_confirmed() {
     model.handle_key(ctrl_s(), &snap);
     let start = Instant::now();
     model.tick(start);
-    model.tick(start + std::time::Duration::from_secs(11));
+    model.tick(start + std::time::Duration::from_secs(36));
     assert_eq!(
         model.handle_key(ctrl_s(), &snap).len(),
         1,
@@ -744,11 +765,11 @@ fn a_timed_out_save_then_a_retry_is_confirmed() {
     // retry's.
     let _ = model.push_notice(
         Notice::Info("Saved.".to_string()),
-        start + std::time::Duration::from_secs(12),
+        start + std::time::Duration::from_secs(37),
     );
     let _ = model.push_notice(
         Notice::Info("Saved.".to_string()),
-        start + std::time::Duration::from_secs(13),
+        start + std::time::Duration::from_secs(38),
     );
     assert!(
         !is_dirty(&mut model, &snap),
@@ -763,7 +784,7 @@ fn a_discarded_save_answer_after_its_deadline_is_not_swallowed() {
     discard_with_a_save_out(&mut model, &snap);
     let start = Instant::now();
     model.tick(start);
-    model.tick(start + std::time::Duration::from_secs(11));
+    model.tick(start + std::time::Duration::from_secs(36));
     // A new save, answered well after the discarded one could still be answered.
     press(&mut model, &snap, KeyCode::Down);
     press(&mut model, &snap, KeyCode::Tab);
@@ -771,7 +792,7 @@ fn a_discarded_save_answer_after_its_deadline_is_not_swallowed() {
     assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
     let _ = model.push_notice(
         Notice::Info("Saved.".to_string()),
-        start + std::time::Duration::from_secs(12),
+        start + std::time::Duration::from_secs(37),
     );
     assert!(
         !is_dirty(&mut model, &snap),
@@ -2241,6 +2262,57 @@ fn a_refused_connection_save_keeps_what_was_typed() {
 }
 
 #[test]
+fn a_connection_save_that_stands_unapplied_is_saved() {
+    let snap = with_connection(connection_view());
+    let mut model = open_connection(&snap);
+    replace_field(&mut model, &snap, "7777");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(connection_change(&actions).listen_port, 7777);
+    let line = fbtt_core::interfaces::saved_not_applied("no address");
+    let _ = model.push_notice(Notice::Error(line), Instant::now());
+    let text = Screen::new(&model, &snap, 200, 40).text();
+    assert!(
+        text.contains("Saved, but the engine could not apply it yet"),
+        "{text}"
+    );
+    assert!(
+        !is_dirty(&mut model, &snap),
+        "a save that stands was left unsaved"
+    );
+}
+
+#[test]
+fn a_privacy_save_that_stands_keeps_the_screen_open_with_its_line() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    press(&mut model, &snap, KeyCode::Esc);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("You have unsaved changes in Privacy."),
+        "{text}"
+    );
+    let actions = model.handle_key(letter('s'), &snap);
+    assert!(!privacy_change(&actions).dht);
+    let _ = model.push_notice(
+        Notice::Error(fbtt_core::interfaces::saved_partly("pex")),
+        Instant::now(),
+    );
+    assert!(model.settings.is_some(), "the screen closed over the line");
+    let text = Screen::new(&model, &snap, 200, 40).text();
+    assert!(
+        text.contains("Saved and bound, but the engine did not take all of it: pex"),
+        "{text}"
+    );
+    assert!(!text.contains("You have unsaved changes"), "{text}");
+    press(&mut model, &snap, KeyCode::Esc);
+    assert!(
+        model.settings.is_none(),
+        "Esc asked about changes after a save that stands"
+    );
+}
+
+#[test]
 fn the_port_in_use_line_and_the_proxy_note_are_drawn() {
     let note = "While a proxy is set, incoming connections and port forwarding are off.";
     let snap = with_connection(connection_view());
@@ -2844,6 +2916,36 @@ fn a_too_old_update_does_not_hide_the_section() {
 }
 
 #[test]
+fn a_too_old_marked_update_does_not_hide_the_section() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    // Two edits: the DHT switch and the blocklist source.
+    press(&mut model, &snap, KeyCode::Char(' '));
+    down(&mut model, &snap, 4);
+    let source = "https://lists.example/typed.gz";
+    replace_field(&mut model, &snap, source);
+    press(&mut model, &snap, KeyCode::Down);
+    let actions = press(&mut model, &snap, KeyCode::Enter);
+    assert_eq!(actions, vec![Action::Command(Command::UpdateBlocklist)]);
+    let line = fbtt_core::blocklist::update_failed(TOO_OLD);
+    let _ = model.push_notice(Notice::Error(line.clone()), Instant::now());
+    let text = Screen::new(&model, &snap, 140, 40).text();
+    assert!(
+        text.contains(&line),
+        "the update's line is not shown:\n{text}"
+    );
+    assert!(
+        text.contains("Peer exchange") && text.contains("Update now"),
+        "the section was hidden:\n{text}"
+    );
+    assert!(is_dirty(&mut model, &snap), "the edits were discarded");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    let change = privacy_change(&actions);
+    assert!(!change.dht, "the DHT edit was lost");
+    assert_eq!(change.blocklist.as_deref(), Some(source));
+}
+
+#[test]
 fn a_failed_update_shows_its_error() {
     let snap = with_privacy(privacy_view());
     let mut model = open_privacy(&snap);
@@ -3111,7 +3213,8 @@ fn a_silent_update_stops_being_waited_on_after_the_timeout() {
         start + std::time::Duration::from_secs(11),
     );
     // A tick past the save's own timeout: had the save still been waiting, the line would go.
-    model.tick(start + std::time::Duration::from_secs(25));
+    model.tick(start + std::time::Duration::from_secs(12));
+    model.tick(start + std::time::Duration::from_secs(50));
     let screen = Screen::new(&model, &snap, 140, 40);
     let text = screen.text();
     assert!(
@@ -3665,6 +3768,50 @@ fn player_form_is_clean_after_a_save() {
 }
 
 #[test]
+fn a_key_after_a_player_save_does_not_put_the_old_player_back() {
+    let snap = advanced_snap();
+    let mut model = open_player(&snap);
+    replace_field(&mut model, &snap, "vlc");
+    assert_eq!(
+        saved_player(&model.handle_key(ctrl_s(), &snap)).program,
+        "vlc"
+    );
+    let _ = saved(&mut model);
+    // A key arrives before the snapshot that carries the save: it must not put the old player back.
+    press(&mut model, &snap, KeyCode::Enter);
+    type_text(&mut model, &snap, "x");
+    press(&mut model, &snap, KeyCode::Enter);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(text.contains("vlcx"), "{text}");
+    assert!(!text.contains("mpvx"), "{text}");
+    assert_eq!(
+        saved_player(&model.handle_key(ctrl_s(), &snap)).program,
+        "vlcx"
+    );
+}
+
+#[test]
+fn the_player_follows_the_snapshot_again_once_it_carries_the_save() {
+    let snap = advanced_snap();
+    let mut model = open_player(&snap);
+    replace_field(&mut model, &snap, "vlc");
+    assert_eq!(
+        saved_player(&model.handle_key(ctrl_s(), &snap)).program,
+        "vlc"
+    );
+    let _ = saved(&mut model);
+    let caught_up = with_advanced(advanced_view(), player("vlc", &["--fs"]));
+    press(&mut model, &caught_up, KeyCode::Down);
+    let later = with_advanced(advanced_view(), player("mplayer", &["--fs"]));
+    press(&mut model, &later, KeyCode::Up);
+    let text = Screen::new(&model, &later, 120, 40).text();
+    assert!(
+        text.contains("mplayer"),
+        "a player changed elsewhere was not shown after the save was caught up with:\n{text}"
+    );
+}
+
+#[test]
 fn the_leave_question_saves_both_forms_then_leaves() {
     let snap = advanced_snap();
     let mut model = open_advanced(&snap);
@@ -3843,6 +3990,9 @@ fn the_footer_names_the_keys_of_the_advanced_rows() {
 
 const ARGS_REWRITTEN: &str = "Some arguments contain a line break or are blank. Saving any change to the player puts each line in its own argument and drops blank ones.";
 
+const PROGRAM_TRIMMED: &str =
+    "The program has spaces around it. Saving any change to the player removes them.";
+
 /// The screen as one line of words, without the frame, so a sentence wrapped over two rows still reads.
 fn flat(text: &str) -> String {
     text.split_whitespace()
@@ -3858,6 +4008,7 @@ fn an_untouched_player_form_sends_exactly_what_was_loaded() {
     let mut model = open_player(&snap);
     let text = Screen::new(&model, &snap, 120, 40).text();
     assert!(flat(&text).contains(ARGS_REWRITTEN), "{text}");
+    assert!(flat(&text).contains(PROGRAM_TRIMMED), "{text}");
     let actions = model.handle_key(ctrl_s(), &snap);
     assert_eq!(
         saved_player(&actions),
@@ -3879,6 +4030,34 @@ fn an_untouched_player_form_sends_exactly_what_was_loaded() {
     let model = open_player(&snap);
     let text = Screen::new(&model, &snap, 120, 40).text();
     assert!(!flat(&text).contains(ARGS_REWRITTEN), "{text}");
+}
+
+#[test]
+fn a_program_with_spaces_around_it_says_it_will_be_trimmed() {
+    let loaded = player(" mpv ", &["--fs"]);
+    let snap = with_advanced(advanced_view(), loaded.clone());
+    let mut model = open_player(&snap);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(flat(&text).contains(PROGRAM_TRIMMED), "{text}");
+    assert!(!flat(&text).contains(ARGS_REWRITTEN), "{text}");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(
+        saved_player(&actions),
+        loaded,
+        "an untouched save trimmed the program"
+    );
+    let _ = saved(&mut model);
+    // Any change to the player saves the program trimmed.
+    press(&mut model, &snap, KeyCode::Down);
+    replace_lines(&mut model, &snap, "--fs\n--mute");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(saved_player(&actions), player("mpv", &["--fs", "--mute"]));
+
+    // A program without spaces around it says nothing.
+    let snap = advanced_snap();
+    let model = open_player(&snap);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(!flat(&text).contains(PROGRAM_TRIMMED), "{text}");
 }
 
 /// The cache and the program changed, the player saved first with Ctrl+S on its row, then Esc and `s`
@@ -3949,7 +4128,7 @@ fn save_changes_stops_when_the_disk_save_is_refused() {
 fn save_changes_stops_when_the_disk_save_times_out() {
     let snap = advanced_snap();
     let start = Instant::now();
-    let late = start + std::time::Duration::from_secs(11);
+    let late = start + std::time::Duration::from_secs(36);
     // The disk half first: no answer, the player is not sent, a late answer sends nothing.
     let mut model = open_advanced(&snap);
     replace_field(&mut model, &snap, "128");
@@ -4182,6 +4361,66 @@ fn save_changes_does_not_ride_on_another_sections_save() {
 }
 
 #[test]
+fn the_leave_question_says_another_sections_save_is_still_out() {
+    let snap = loaded(false);
+    // Speed is saved as loaded, so it is not dirty while its save is out.
+    let mut model = open_speed(&snap);
+    assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
+    press(&mut model, &snap, KeyCode::Tab);
+    press(&mut model, &snap, KeyCode::Up);
+    press(&mut model, &snap, KeyCode::Tab);
+    replace_field(&mut model, &snap, &dir("elsewhere").display().to_string());
+    press(&mut model, &snap, KeyCode::Esc);
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(
+        text.contains(
+            "You have unsaved changes in Downloads. The save in Speed is still waiting for its answer."
+        ),
+        "{text}"
+    );
+    // `s` sends nothing while Speed's save is out, and the line says why.
+    assert!(model.handle_key(letter('s'), &snap).is_empty());
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(
+        text.contains(
+            "You have unsaved changes in Downloads. The save in Speed is still waiting for its answer."
+        ),
+        "{text}"
+    );
+    // Speed's answer ends the wait: the line loses its second sentence.
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(
+        text.contains("You have unsaved changes in Downloads."),
+        "{text}"
+    );
+    assert!(!text.contains("still waiting"), "{text}");
+    // And `s` now saves Downloads.
+    let actions = model.handle_key(letter('s'), &snap);
+    match actions.as_slice() {
+        [
+            Action::Command(Command::Settings(SettingsCommand::Save(SettingsChange::Downloads(_)))),
+        ] => {}
+        other => panic!("expected the downloads save, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_leave_question_for_the_sections_own_save_says_nothing_more() {
+    let snap = loaded(false);
+    let mut model = open_speed(&snap);
+    replace_field(&mut model, &snap, "64");
+    assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
+    press(&mut model, &snap, KeyCode::Esc);
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(
+        text.contains("You have unsaved changes in Speed."),
+        "{text}"
+    );
+    assert!(!text.contains("still waiting"), "{text}");
+}
+
+#[test]
 fn a_late_answer_after_the_timeout_is_not_taken_for_the_next_save() {
     let snap = loaded(false);
     let mut model = open_speed(&snap);
@@ -4189,13 +4428,13 @@ fn a_late_answer_after_the_timeout_is_not_taken_for_the_next_save() {
     assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
     let start = Instant::now();
     model.tick(start);
-    model.tick(start + std::time::Duration::from_secs(11));
+    model.tick(start + std::time::Duration::from_secs(36));
     replace_field(&mut model, &snap, "65");
     assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
     // The timed-out send's answer arrives late, inside the remote request timeout.
     let _ = model.push_notice(
         Notice::Info("Saved.".to_string()),
-        start + std::time::Duration::from_secs(25),
+        start + std::time::Duration::from_secs(50),
     );
     assert!(
         model.handle_key(ctrl_s(), &snap).is_empty(),
@@ -4205,7 +4444,7 @@ fn a_late_answer_after_the_timeout_is_not_taken_for_the_next_save() {
     let line = "the engine did not take it";
     let _ = model.push_notice(
         Notice::Error(line.to_string()),
-        start + std::time::Duration::from_secs(26),
+        start + std::time::Duration::from_secs(51),
     );
     let text = Screen::new(&model, &snap, 120, 30).text();
     assert!(text.contains(line), "{text}");
@@ -4233,12 +4472,59 @@ fn a_refusal_while_a_save_and_an_update_are_out_is_the_saves() {
         "the save was still waiting: its refusal was taken for the update's"
     );
     let _ = model.push_notice(Notice::Error(line.to_string()), start);
-    model.tick(start + std::time::Duration::from_secs(11));
+    model.tick(start + std::time::Duration::from_secs(36));
     let text = Screen::new(&model, &snap, 140, 40).text();
     assert!(
         text.contains(line) && !text.contains("No answer from the server."),
         "{text}"
     );
+}
+
+#[test]
+fn an_update_failure_while_a_save_is_out_is_not_the_saves() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    down(&mut model, &snap, 5);
+    let actions = press(&mut model, &snap, KeyCode::Enter);
+    assert_eq!(actions, vec![Action::Command(Command::UpdateBlocklist)]);
+    assert!(!privacy_change(&model.handle_key(ctrl_s(), &snap)).dht);
+    let line = fbtt_core::blocklist::update_failed("the list could not be read");
+    let _ = model.push_notice(Notice::Error(line.clone()), Instant::now());
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(text.contains(&line), "{text}");
+    assert!(text.contains("Peer exchange"), "{text}");
+    assert!(
+        model.handle_key(ctrl_s(), &snap).is_empty(),
+        "the update's failure ended the save"
+    );
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    assert!(
+        !is_dirty(&mut model, &snap),
+        "the save's own answer was not taken"
+    );
+}
+
+#[test]
+fn an_update_failure_is_not_the_answer_of_a_discarded_save() {
+    let snap = loaded(false);
+    let mut model = open_speed(&snap);
+    discard_with_a_save_out(&mut model, &snap);
+    let _ = model.push_notice(
+        Notice::Error(fbtt_core::blocklist::update_failed("x")),
+        Instant::now(),
+    );
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Tab);
+    replace_field(&mut model, &snap, "66");
+    assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    assert!(
+        is_dirty(&mut model, &snap),
+        "the update's failure used up the discarded save's place"
+    );
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    assert!(!is_dirty(&mut model, &snap));
 }
 
 #[test]
@@ -4283,6 +4569,39 @@ fn a_refusal_is_shown_on_the_section_it_was_for() {
     let text = Screen::new(&model, &snap, 160, 40).text();
     assert!(text.contains("Listening port"), "{text}");
     assert!(text.contains(line), "Connection's refusal is lost:\n{text}");
+}
+
+#[test]
+fn discarding_one_section_keeps_another_sections_save() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_connection(&snap);
+    connection_change(&model.handle_key(ctrl_s(), &snap));
+    // Back to the list, into Privacy, flip DHT, and back up to Connection.
+    press(&mut model, &snap, KeyCode::Tab);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Tab);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    press(&mut model, &snap, KeyCode::Tab);
+    press(&mut model, &snap, KeyCode::Up);
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(
+        text.contains("You have unsaved changes in Privacy."),
+        "{text}"
+    );
+    // Discarding Privacy's edits must not give up on Connection's save.
+    assert!(model.handle_key(letter('d'), &snap).is_empty());
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(text.contains("Listening port"), "{text}");
+    let line = "the engine did not take it";
+    let _ = model.push_notice(Notice::Error(line.to_string()), Instant::now());
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(
+        text.contains(line),
+        "Connection's refusal was dropped with Privacy's edits:\n{text}"
+    );
+    // The save is no longer out: Save goes out again at once.
+    press(&mut model, &snap, KeyCode::Tab);
+    connection_change(&model.handle_key(ctrl_s(), &snap));
 }
 
 #[test]
