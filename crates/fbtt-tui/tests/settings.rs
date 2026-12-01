@@ -4318,6 +4318,39 @@ fn a_refusal_is_shown_on_the_section_it_was_for() {
 }
 
 #[test]
+fn discarding_one_section_keeps_another_sections_save() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_connection(&snap);
+    connection_change(&model.handle_key(ctrl_s(), &snap));
+    // Back to the list, into Privacy, flip DHT, and back up to Connection.
+    press(&mut model, &snap, KeyCode::Tab);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Tab);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    press(&mut model, &snap, KeyCode::Tab);
+    press(&mut model, &snap, KeyCode::Up);
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(
+        text.contains("You have unsaved changes in Privacy."),
+        "{text}"
+    );
+    // Discarding Privacy's edits must not give up on Connection's save.
+    assert!(model.handle_key(letter('d'), &snap).is_empty());
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(text.contains("Listening port"), "{text}");
+    let line = "the engine did not take it";
+    let _ = model.push_notice(Notice::Error(line.to_string()), Instant::now());
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(
+        text.contains(line),
+        "Connection's refusal was dropped with Privacy's edits:\n{text}"
+    );
+    // The save is no longer out: Save goes out again at once.
+    press(&mut model, &snap, KeyCode::Tab);
+    connection_change(&model.handle_key(ctrl_s(), &snap));
+}
+
+#[test]
 fn a_too_old_seeding_sends_nothing() {
     let snap = loaded(false);
     let mut model = open_seeding(&snap);

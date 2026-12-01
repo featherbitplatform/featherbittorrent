@@ -2342,7 +2342,15 @@ impl SettingsScreen {
     }
 
     fn discard(&mut self) {
-        self.abandon_save(false);
+        // Only the open section's own save is given up on: its answer is about a form that was just put
+        // back. A save of another section stays out, and its answer still goes to that section.
+        if self
+            .in_flight
+            .as_ref()
+            .is_some_and(|flight| flight.section == self.section)
+        {
+            self.abandon_save(false);
+        }
         self.error = None;
         self.editing = false;
         match self.section {
