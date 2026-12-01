@@ -417,8 +417,11 @@ pub(crate) async fn load(
 /// opened without waiting, then the open file is asked what it is; under roots it must be the very file
 /// that was looked at. What this does not catch: a folder above the file replaced by a link between the
 /// resolve and the look (the look then follows it, so the identity matches), and a hard link inside the
-/// roots to a file outside them, which no path can tell apart. Stops with [`CANCELLED`] once `cancel` is
-/// set. Blocks: run it on the blocking pool.
+/// roots to a file outside them, which no path can tell apart. On Windows the file is opened without
+/// following a link at its last component, so a list kept as a cloud placeholder or another kind of
+/// reparse point may not be read. A link swapped in at the last moment is refused after the open, not
+/// before it, so the open itself still follows it once. Stops with [`CANCELLED`] once `cancel` is set.
+/// Blocks: run it on the blocking pool.
 pub fn read_file(
     path: &Path,
     roots: Option<&[Root]>,
