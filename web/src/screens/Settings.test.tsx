@@ -113,6 +113,39 @@ it('the_privacy_section_is_the_privacy_form', async () => {
   expect(screen.getByRole('heading', { name: 'Privacy', level: 2 })).toBeTruthy()
 })
 
+const ADVANCED = { cache_size_mib: 32, recheck_on_completion: false, preallocate: false }
+
+it('the_advanced_section_is_the_advanced_form', async () => {
+  const { client } = fakeClient()
+  ;(client as unknown as { settings: () => Promise<unknown> }).settings = () =>
+    Promise.resolve({ speed: { ...SPEED }, downloads: {}, advanced: ADVANCED })
+  render(<Settings client={client} onBack={() => {}} section="advanced" />)
+  expect(await screen.findByLabelText('Disk cache MiB')).toBeTruthy()
+  expect(screen.getByLabelText('Check files again when a download completes')).toBeTruthy()
+  expect(screen.getByLabelText('Reserve disk space for new torrents')).toBeTruthy()
+  expect(screen.getByRole('heading', { name: 'Advanced', level: 2 })).toBeTruthy()
+  // The player is the terminal client's: the web page has no field for it.
+  expect(screen.queryByText(/Player/)).toBeNull()
+})
+
+it('leaving_advanced_with_unsaved_changes_asks', async () => {
+  const { client } = fakeClient()
+  const saveAdvanced = vi.fn()
+  ;(client as unknown as { settings: () => Promise<unknown> }).settings = () =>
+    Promise.resolve({ speed: { ...SPEED }, downloads: {}, advanced: ADVANCED })
+  ;(client as unknown as { saveAdvanced: unknown }).saveAdvanced = saveAdvanced
+  render(<Settings client={client} onBack={() => {}} section="advanced" />)
+  const cache = (await screen.findByLabelText('Disk cache MiB')) as HTMLInputElement
+  fireEvent.change(cache, { target: { value: '64' } })
+  pick('Devices')
+  expect(screen.getByText('You have unsaved changes in Advanced.')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }))
+  expect(screen.getByText('devices body')).toBeTruthy()
+  expect(saveAdvanced).not.toHaveBeenCalled()
+  pick('Advanced')
+  await waitFor(() => expect((screen.getByLabelText('Disk cache MiB') as HTMLInputElement).value).toBe('32'))
+})
+
 it('arrow_keys_move_and_focus_the_heading', async () => {
   await open()
   const speed = within(list()).getByRole('button', { name: 'Speed' })
