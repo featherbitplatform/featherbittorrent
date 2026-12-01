@@ -2974,8 +2974,10 @@ fn a_chosen_interface_that_leaves_the_list_stays_chosen() {
     assert_eq!(privacy_change(&actions).interface, Some("wg0".to_string()));
 }
 
-/// Draws the whole UI into a `width` by `height` area inside a larger terminal, and checks that no
-/// cell outside the area was touched.
+/// Draws the whole UI into a `width` by `height` area that does not start at the terminal's corner,
+/// and checks that it is drawn where the area is and that no cell outside the area was touched. The
+/// frame's buffer clips to the area, so what this catches is drawing placed by the terminal's corner
+/// rather than the area's (it is then cut away), and any panic.
 fn draw_inside(model: &Model, snap: &Snapshot, width: u16, height: u16) {
     use ratatui::backend::TestBackend;
     use ratatui::layout::Rect;
@@ -2993,6 +2995,13 @@ fn draw_inside(model: &Model, snap: &Snapshot, width: u16, height: u16) {
         .draw(|frame| fbtt_tui::draw(frame, model, snap))
         .expect("a drawn frame");
     let buffer = terminal.backend().buffer();
+    let top: String = (area.x..area.x + width)
+        .map(|x| buffer[(x, area.y)].symbol().to_string())
+        .collect();
+    assert!(
+        top.starts_with(" Settings"),
+        "the title is not on the area's first row at {width}x{height}: {top:?}"
+    );
     let blank = ratatui::buffer::Cell::default();
     for y in 0..buffer.area().height {
         for x in 0..buffer.area().width {
