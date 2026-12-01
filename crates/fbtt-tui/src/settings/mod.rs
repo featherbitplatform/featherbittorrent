@@ -1889,6 +1889,10 @@ pub struct SettingsScreen {
     pub(crate) advanced_loaded: bool,
     /// Whether a snapshot has said which player this machine has.
     pub(crate) player_loaded: bool,
+    /// The player a save was answered well with, until a snapshot carries it. `Saved.` arrives before
+    /// that snapshot, and until it does the snapshot's player is the old one and must not refill the
+    /// form. Both backends keep exactly the player they were sent, so the snapshot does come to equal it.
+    player_saved: Option<PlayerConfig>,
     /// The sections whose save was answered with the too-old line: this server has the settings
     /// routes but not that section's, so the section says so and holds nothing unsaved. Only
     /// sections newer than the settings routes are ever listed (see [`TOO_OLD_ROUTES`]).
@@ -1951,6 +1955,7 @@ impl SettingsScreen {
             privacy_loaded: false,
             advanced_loaded: false,
             player_loaded: false,
+            player_saved: None,
             too_old_sections: Vec::new(),
             update_sent: None,
             downloads_loaded: false,
@@ -2000,8 +2005,17 @@ impl SettingsScreen {
         }
         self.refresh(&snap.settings);
         // The player is this machine's, so it comes with every snapshot, whatever the server has.
+        // A save that was just answered is ahead of the snapshot until the snapshot carries it.
+        if self
+            .player_saved
+            .as_ref()
+            .is_some_and(|saved| *saved == snap.player)
+        {
+            self.player_saved = None;
+        }
         let fresh = PlayerForm::new(&snap.player);
-        if !self.player.dirty()
+        if self.player_saved.is_none()
+            && !self.player.dirty()
             && (!self.player_loaded
                 || fresh.base != self.player.base
                 || fresh.loaded != self.player.loaded)
@@ -3121,6 +3135,7 @@ impl SettingsScreen {
             SentValues::Privacy(base) => self.privacy.base = base,
             SentValues::Advanced(base) => self.advanced.base = base,
             SentValues::Player(base, player) => {
+                self.player_saved = Some(player.clone());
                 self.player.base = base;
                 self.player.loaded = player;
             }

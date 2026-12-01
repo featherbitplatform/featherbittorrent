@@ -3738,6 +3738,50 @@ fn player_form_is_clean_after_a_save() {
 }
 
 #[test]
+fn a_key_after_a_player_save_does_not_put_the_old_player_back() {
+    let snap = advanced_snap();
+    let mut model = open_player(&snap);
+    replace_field(&mut model, &snap, "vlc");
+    assert_eq!(
+        saved_player(&model.handle_key(ctrl_s(), &snap)).program,
+        "vlc"
+    );
+    let _ = saved(&mut model);
+    // A key arrives before the snapshot that carries the save: it must not put the old player back.
+    press(&mut model, &snap, KeyCode::Enter);
+    type_text(&mut model, &snap, "x");
+    press(&mut model, &snap, KeyCode::Enter);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(text.contains("vlcx"), "{text}");
+    assert!(!text.contains("mpvx"), "{text}");
+    assert_eq!(
+        saved_player(&model.handle_key(ctrl_s(), &snap)).program,
+        "vlcx"
+    );
+}
+
+#[test]
+fn the_player_follows_the_snapshot_again_once_it_carries_the_save() {
+    let snap = advanced_snap();
+    let mut model = open_player(&snap);
+    replace_field(&mut model, &snap, "vlc");
+    assert_eq!(
+        saved_player(&model.handle_key(ctrl_s(), &snap)).program,
+        "vlc"
+    );
+    let _ = saved(&mut model);
+    let caught_up = with_advanced(advanced_view(), player("vlc", &["--fs"]));
+    press(&mut model, &caught_up, KeyCode::Down);
+    let later = with_advanced(advanced_view(), player("mplayer", &["--fs"]));
+    press(&mut model, &later, KeyCode::Up);
+    let text = Screen::new(&model, &later, 120, 40).text();
+    assert!(
+        text.contains("mplayer"),
+        "a player changed elsewhere was not shown after the save was caught up with:\n{text}"
+    );
+}
+
+#[test]
 fn the_leave_question_saves_both_forms_then_leaves() {
     let snap = advanced_snap();
     let mut model = open_advanced(&snap);
