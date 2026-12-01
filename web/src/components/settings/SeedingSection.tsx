@@ -5,7 +5,9 @@
  * One Save sends the whole section to `PUT /api/v1/settings/seeding`. An empty field is no limit:
  * it goes out as `null`, and a field that is not a plain number is refused in the form with its own
  * line and nothing sent. A refusal the server gives is shown under the form with the server's own
- * words and every field stays as typed.
+ * words and every field stays as typed. A save's answer replaces the form only when nothing was typed
+ * while it was out; otherwise it becomes what "unsaved" is measured against and the typed values stay,
+ * still unsaved, with no `Saved.` over them.
  *
  * A server older than the seeding setting answers `404` to `GET /api/v1/settings`, or answers without
  * the `seeding` object: the section then says so and nothing else is shown.
@@ -63,6 +65,8 @@ export default function SeedingSection({ client: given }: { client?: Api }) {
   const [busy, setBusy] = useState(false)
   // Set synchronously: a second Enter or click in the same tick must not send a second save.
   const savingRef = useRef(false)
+  // Bumped by every edit: an answer to a save with an edit typed after it does not replace what was typed.
+  const edits = useRef(0)
 
   function show(next: SeedingSettings): void {
     setValues(fromSettings(next))
@@ -111,15 +115,21 @@ export default function SeedingSection({ client: given }: { client?: Api }) {
     setProblem(null)
     savingRef.current = true
     setBusy(true)
+    const typed = edits.current
     try {
       const answer = await client.saveSeeding({
         ratio: ratio.value,
         minutes: minutes.value,
         action: values.action,
       })
-      // A server that answers with the section refilled is the one that kept it.
-      if (typeof answer?.seeding === 'object' && answer.seeding !== null) show(answer.seeding)
-      setSaved(true)
+      // A server that answers with the section refilled is the one that kept it. Edited since the save
+      // went out: the answer is what is saved now, and the form keeps what was typed, still unsaved.
+      const untouched = edits.current === typed
+      if (typeof answer?.seeding === 'object' && answer.seeding !== null) {
+        if (untouched) show(answer.seeding)
+        else setBase(fromSettings(answer.seeding))
+      }
+      if (untouched) setSaved(true)
       return true
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 404) {
@@ -147,6 +157,7 @@ export default function SeedingSection({ client: given }: { client?: Api }) {
   }
 
   function change(next: Partial<Values>): void {
+    edits.current += 1
     setValues({ ...values!, ...next })
     setSaved(false)
   }

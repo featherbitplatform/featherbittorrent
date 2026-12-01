@@ -119,7 +119,8 @@ export default function AdvancedSection({ client: given }: { client?: Api }) {
         if (generation.current === mine) show(answer.advanced)
         else setBase(fromSettings(answer.advanced))
       }
-      setSaved(true)
+      // `Saved.` speaks for the form only when the form is what was saved.
+      if (generation.current === mine) setSaved(true)
       return true
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 404) {

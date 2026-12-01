@@ -903,6 +903,15 @@ impl Backend {
     /// form; the alternative pair's rates change only through its own section ([`Self::save_alt_speed`]).
     /// The queue counts have no alternative pair, so they apply whenever the engine takes them.
     async fn set_limits(&mut self, limits: LiveLimits) -> bool {
+        // The file first, as every other save: a write that failed moves neither the engine nor this
+        // run's view, so they never hold limits the file lacks.
+        if !self
+            .save_config(move |config| config.limits = Limits::from(limits))
+            .await
+        {
+            return false;
+        }
+        self.config.limits = Limits::from(limits);
         let session = self.engine.session();
         if !self.config.alt_speed.active {
             session.set_rate_limit(RateLimit::new(
@@ -918,11 +927,7 @@ impl Backend {
         let outcome = session.set_queue_settings(queue);
         let taken = outcome.is_ok();
         self.report(outcome);
-        self.config.limits = Limits::from(limits);
-        let written = self
-            .save_config(move |config| config.limits = Limits::from(limits))
-            .await;
-        taken && written
+        taken
     }
 
     /// Puts one of the two rate pairs in force, everywhere at once: the switch goes into the file
@@ -1523,10 +1528,12 @@ impl Backend {
         }
         let Some(error_line) = error_line else {
             self.base_settings = next;
+            // Logged, not sent: the save stands and its answer is `Saved.`, and the view already says
+            // the run is waiting (`interface_up`). An error notice here would read as the save's answer.
             if let Some(name) = binding.name.as_deref()
                 && !binding.up()
             {
-                self.notify(Notice::Error(waiting_for(name)));
+                tracing::info!("{}", waiting_for(name));
             }
             self.binding = binding;
             if reload {

@@ -237,6 +237,10 @@ struct InFlight {
 const SAVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// What the screen says when that happens.
 const NO_ANSWER: &str = "No answer from the server.";
+/// How long after its send a save that timed out may still be answered: a remote call gives up after
+/// 30 seconds, and this leaves room to spare. Until then its late answer is not taken for a newer
+/// save's.
+const LATE_ANSWER: Duration = Duration::from_secs(40);
 
 /// The one notice a good save is answered with.
 const SAVED: &str = "Saved.";
@@ -1894,11 +1898,11 @@ pub struct SettingsScreen {
     confirm: Option<Pending>,
     /// A save has gone out and its answer has not come back.
     in_flight: Option<InFlight>,
-    /// The sends that were discarded and may still be answered, oldest first, each with the moment its
-    /// answer stops being waited for (its send time plus [`SAVE_TIMEOUT`]; `None` until the next tick
-    /// or notice says what time it is). Answers arrive in send order, so while one is inside its
-    /// deadline the next answer is its and is ignored rather than taken for a newer save's. A send
-    /// that timed out is never listed: it is already past its deadline.
+    /// The sends that were discarded or timed out and may still be answered, oldest first, each with
+    /// the moment its answer stops being waited for (its send time plus [`SAVE_TIMEOUT`] for a discard,
+    /// or plus [`LATE_ANSWER`] for a timeout; `None` until the next tick or notice says what time it
+    /// is). Answers arrive in send order, so while one is inside its deadline the next answer is its
+    /// and is ignored rather than taken for a newer save's.
     abandoned: Vec<Option<Instant>>,
     /// A save answered well on the way out: the model closes the screen.
     close_requested: bool,
@@ -1906,6 +1910,9 @@ pub struct SettingsScreen {
     pub(crate) load_error: Option<String>,
     /// The line the last refused save came back with.
     pub(crate) error: Option<String>,
+    /// A refusal or `No answer` for a section that was not open when it came, with that section: it
+    /// is shown once the section is opened again.
+    held_error: Option<(TuiSection, String)>,
 }
 
 impl SettingsScreen {
@@ -1942,6 +1949,7 @@ impl SettingsScreen {
             close_requested: false,
             load_error: None,
             error: None,
+            held_error: None,
         };
         screen.refresh(state);
         screen
@@ -2230,8 +2238,21 @@ impl SettingsScreen {
             TuiSection::Advanced => self.advanced.discard(),
             TuiSection::Downloads | TuiSection::Speed | TuiSection::Proxy => {}
         }
-        self.editing = false;
-        self.focus = Focus::List;
+        // Only when that section is open: what is being typed in another one goes on.
+        if section == self.section {
+            self.editing = false;
+            self.focus = Focus::List;
+        }
+    }
+
+    /// Shows the line an answer for `section` came back with: on the error row when that section is
+    /// open, and otherwise kept until it is opened again, so it never lands on another section.
+    fn refuse(&mut self, section: TuiSection, line: String) {
+        if section == self.section {
+            self.error = Some(line);
+        } else {
+            self.held_error = Some((section, line));
+        }
     }
 
     /// Applies one press.
@@ -2288,14 +2309,14 @@ impl SettingsScreen {
     /// Gives up on the save that is out, if any: its answer, when it comes, is not about what the form
     /// holds now.
     ///
-    /// `may_answer` is true for a discard, whose answer can still arrive inside the deadline, and false
-    /// for a timeout, whose deadline has passed.
-    fn abandon_save(&mut self, may_answer: bool) {
+    /// `timed_out` is false for a discard, whose answer is skipped until [`SAVE_TIMEOUT`] after its
+    /// send, and true for a timeout, whose late answer is skipped until [`LATE_ANSWER`] after it.
+    fn abandon_save(&mut self, timed_out: bool) {
         if let Some(flight) = self.in_flight.take() {
             // A send through `SetLimits` has no answer to wait for or to skip.
-            if may_answer && !matches!(flight.sent, SentValues::Speed(_, Some(_))) {
-                self.abandoned
-                    .push(flight.started.map(|at| at + SAVE_TIMEOUT));
+            if !matches!(flight.sent, SentValues::Speed(_, Some(_))) {
+                let wait = if timed_out { LATE_ANSWER } else { SAVE_TIMEOUT };
+                self.abandoned.push(flight.started.map(|at| at + wait));
             }
         }
     }
@@ -2311,7 +2332,7 @@ impl SettingsScreen {
     }
 
     fn discard(&mut self) {
-        self.abandon_save(true);
+        self.abandon_save(false);
         self.error = None;
         self.editing = false;
         match self.section {
@@ -2336,6 +2357,13 @@ impl SettingsScreen {
                 self.section = section;
                 self.editing = false;
                 self.error = None;
+                if self
+                    .held_error
+                    .as_ref()
+                    .is_some_and(|(held, _)| *held == section)
+                {
+                    self.error = self.held_error.take().map(|(_, line)| line);
+                }
                 ScreenAnswer::Stay
             }
         }
@@ -2745,9 +2773,15 @@ impl SettingsScreen {
     /// out nothing is sent again.
     fn save(&mut self, then: Option<Pending>) -> ScreenAnswer {
         if let Some(flight) = self.in_flight.as_mut() {
-            // The question's answer is for after this save: it goes on waiting for it.
+            // The question's answer is for after this save when the save is the open section's: it
+            // goes on waiting for it. A save of another section saves nothing here, so the question
+            // stays up and nothing typed is lost.
             if then.is_some() {
-                flight.pending = then;
+                if flight.section == self.section {
+                    flight.pending = then;
+                } else {
+                    self.confirm = then;
+                }
             }
             return ScreenAnswer::Stay;
         }
@@ -2842,7 +2876,7 @@ impl SettingsScreen {
                 }
             }
             TuiSection::Seeding => {
-                if self.unsupported || !self.seeding_loaded {
+                if !self.section_ready() {
                     return ScreenAnswer::Stay;
                 }
                 match self.seeding.change() {
@@ -3036,23 +3070,25 @@ impl SettingsScreen {
                     // The field was edited while the save was out and is refused now: the
                     // alternative half stays as typed, and the line says why.
                     if let Some(line) = message {
-                        self.error = Some(line.to_string());
+                        self.refuse(TuiSection::Speed, line.to_string());
                     }
                     return NoticeAnswer::stay();
                 }
             }
         }
         // Edited since: the section still has unsaved changes, so the question that was waiting on
-        // this save is asked again rather than answered.
-        let clean = match flight.section {
-            TuiSection::Downloads => !self.downloads.dirty(),
-            TuiSection::Speed => !self.speed.dirty(),
-            TuiSection::Proxy => !self.proxy.dirty(),
-            TuiSection::Seeding => !self.seeding.dirty(),
-            TuiSection::Connection => !self.connection.dirty(),
-            TuiSection::Privacy => !self.privacy.dirty(),
-            TuiSection::Advanced => !self.advanced_dirty(),
-        };
+        // this save is asked again rather than answered. The open section has to be saved too: what
+        // is typed there is never closed or moved away from unasked.
+        let clean = !self.dirty()
+            && match flight.section {
+                TuiSection::Downloads => !self.downloads.dirty(),
+                TuiSection::Speed => !self.speed.dirty(),
+                TuiSection::Proxy => !self.proxy.dirty(),
+                TuiSection::Seeding => !self.seeding.dirty(),
+                TuiSection::Connection => !self.connection.dirty(),
+                TuiSection::Privacy => !self.privacy.dirty(),
+                TuiSection::Advanced => !self.advanced_dirty(),
+            };
         match pending {
             Some(Pending::Leave) if clean => return NoticeAnswer::close(),
             Some(Pending::Section(section)) if clean => {
@@ -3072,9 +3108,10 @@ impl SettingsScreen {
             return;
         };
         let started = *flight.started.get_or_insert(now);
+        let section = flight.section;
         if now.saturating_duration_since(started) >= SAVE_TIMEOUT {
-            self.abandon_save(false);
-            self.error = Some(NO_ANSWER.to_string());
+            self.abandon_save(true);
+            self.refuse(section, NO_ANSWER.to_string());
         }
     }
 
@@ -3109,10 +3146,13 @@ impl SettingsScreen {
             self.abandoned.remove(0);
             return NoticeAnswer::stay();
         }
-        // `Update now` is never sent while a save is out, and answers come back in send order: while
-        // it waits, the first refusal is its, even when a save went out after it. It is shown on the
-        // line a refusal goes to and nothing else: no section is marked too old, no edit is lost, and
-        // the save keeps waiting for its own answer.
+        // `Update now` is never sent while a save is out. While it waits and no save is out, the
+        // first refusal is its. It is shown on the line a refusal goes to and nothing else: no section
+        // is marked too old and no edit is lost.
+        //
+        // A save sent after it can be refused before the update is known to have gone through, which
+        // answers with no notice at all: the refusal is then the save's, so the save's real reason is
+        // shown at once rather than replaced by the timeout's line, and the update is not waited on.
         //
         // No line of information is ever the update's (neither backend sends one for it), so only a
         // refusal, the blocklist state moving, or the timeout in `tick` ends the wait.
@@ -3121,8 +3161,10 @@ impl SettingsScreen {
             && let Notice::Error(text) | Notice::SignInRefused(text) = notice
         {
             self.update_sent = None;
-            self.error = Some(text.clone());
-            return NoticeAnswer::stay();
+            if self.in_flight.is_none() {
+                self.refuse(TuiSection::Privacy, text.clone());
+                return NoticeAnswer::stay();
+            }
         }
         if self.in_flight.is_none() {
             if let Notice::Error(text) = notice
@@ -3146,7 +3188,7 @@ impl SettingsScreen {
                 // A server with the settings routes but not this section's answers its save with the
                 // too-old line: the section says so in place of its fields, and holds nothing unsaved.
                 // A player save never went to the server, so its refusal is only a refusal.
-                if let Some(flight) = flight
+                if let Some(flight) = &flight
                     && text == TOO_OLD
                     && TOO_OLD_ROUTES.contains(&flight.section)
                     && !matches!(flight.sent, SentValues::Player(..))
@@ -3154,7 +3196,8 @@ impl SettingsScreen {
                     self.mark_too_old(flight.section);
                     return NoticeAnswer::stay();
                 }
-                self.error = Some(text.clone());
+                let section = flight.map_or(self.section, |flight| flight.section);
+                self.refuse(section, text.clone());
                 NoticeAnswer::stay()
             }
             Notice::Info(_) | Notice::Play(_) => NoticeAnswer::stay(),

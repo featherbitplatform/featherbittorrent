@@ -402,7 +402,25 @@ impl Backend {
                 }
             }
             Err(_) if quiet => {}
-            Err(problem) => self.notify(problem.notice()),
+            Err(problem) => {
+                // Only an answer of the server's can be a save that stands: a lost link or a refused
+                // credential gets no second request, which would only make the next command wait.
+                let answered = matches!(problem, ApiError::Answer(_));
+                self.notify(problem.notice());
+                // A save the server answered with an error may still stand (`interface_not_applied`,
+                // a `saved_partly` line: file, memory and engine all moved). A quiet read follows, so
+                // this view is the server's own, as the local backend's is; a failed read says nothing.
+                if saving
+                    && answered
+                    && let Ok(dto) = self
+                        .api
+                        .json::<map::SettingsDto>(self.api.get("/api/v1/settings"))
+                        .await
+                {
+                    self.loaded_view(dto);
+                    self.want_limits = true;
+                }
+            }
         }
     }
 

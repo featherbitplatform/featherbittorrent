@@ -36,8 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Terminal client: `S` opens a full-screen Settings view with Downloads and Speed. ([#52](https://github.com/featherbitplatform/featherbittorrent/pull/52))
 - Settings shows one section at a time with a section list, in the web UI and the desktop app. ([#48](https://github.com/featherbitplatform/featherbittorrent/pull/48))
 - Saving settings keeps top-level keys in `config.yaml` that this version does not know about (keys inside a section it knows, such as `limits:`, are not kept). ([#44](https://github.com/featherbitplatform/featherbittorrent/pull/44))
-- Built on fbt-lib 0.13.0. ([#46](https://github.com/featherbitplatform/featherbittorrent/pull/46))
-- Built on fbt-lib 0.14.0. ([#64](https://github.com/featherbitplatform/featherbittorrent/pull/64))
+- Built on fbt-lib 0.14.0, by way of 0.13.0: 0.13.0 brought the proxy changing without a restart and the proxy's health ([#46](https://github.com/featherbitplatform/featherbittorrent/pull/46)), and 0.14.0 the seeding limits, the connection settings, the listen addresses, the disk settings and the bind addresses of a network interface changing without a restart ([#64](https://github.com/featherbitplatform/featherbittorrent/pull/64)).
 
 ### Fixed
 

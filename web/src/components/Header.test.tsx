@@ -312,6 +312,13 @@ it('a_click_whose_request_fails_re_reads_the_settings_and_shows_what_the_server_
   expect(settings.mock.calls.length, 'the header did not re-read after a failed click').toBeGreaterThan(reads)
   expect(toggle.getAttribute('aria-pressed'), 'the switch moved despite the refusal').toBe('false')
   expect(screen.queryByText('Alternative limits on')).toBeNull()
+  // The refusal is said beside the toggle, in the server's own words.
+  expect(screen.getByRole('alert').textContent, 'the refusal was swallowed').toBe('the switch cannot be moved')
+  // The next click starts over: a click the server takes clears the line.
+  setAltSpeedActive.mockResolvedValueOnce(body)
+  fireEvent.click(toggle)
+  await flush()
+  expect(screen.queryByRole('alert'), 'the old refusal stayed after a click that worked').toBeNull()
 })
 
 it('a_failed_read_keeps_the_last_shown_state', async () => {

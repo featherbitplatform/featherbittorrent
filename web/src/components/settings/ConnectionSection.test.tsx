@@ -200,6 +200,49 @@ describe('the form', () => {
     expect(dirty()).toBe(false)
   })
 
+  it('an_edit_typed_while_saving_is_kept', async () => {
+    const { saveConnection, dirty } = await open()
+    let answer: (value: ProductSettings) => void = () => {}
+    saveConnection.mockImplementationOnce(() => new Promise<ProductSettings>((resolve) => void (answer = resolve)))
+    fireEvent.change(field('Listening port'), { target: { value: '7000' } })
+    save()
+    await waitFor(() => expect(saveConnection).toHaveBeenCalledTimes(1))
+    // Typed while the save is out.
+    fireEvent.change(field('Maximum connections'), { target: { value: '400' } })
+    await act(async () => answer(all({ ...CONNECTION, listen_port: 7000, port_in_use: 7000 })))
+    expect(field('Maximum connections').value).toBe('400')
+    expect(field('Listening port').value).toBe('7000')
+    expect(dirty()).toBe(true)
+    expect(screen.queryByText('Saved.')).toBeNull()
+    // Typed back to what was saved, nothing is unsaved: the answer is what is saved now.
+    fireEvent.change(field('Maximum connections'), { target: { value: '200' } })
+    expect(dirty()).toBe(false)
+  })
+
+  it('connection_not_applied_saved_and_bound_is_a_kept_save', async () => {
+    const { saveConnection, settings, dirty } = await open()
+    const line = 'Saved and bound, but the engine did not take all of it: too many peers'
+    saveConnection.mockRejectedValueOnce(new ApiError(500, 'connection_not_applied', line))
+    settings.mockResolvedValueOnce(all({ ...CONNECTION, max_connections: 300 }))
+    fireEvent.change(field('Maximum connections'), { target: { value: '300' } })
+    save()
+    expect(await screen.findByText(line)).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
+    await waitFor(() => expect(settings).toHaveBeenCalledTimes(2))
+    expect(field('Maximum connections').value).toBe('300')
+    expect(dirty()).toBe(false)
+  })
+
+  it('connection_not_applied_without_saved_is_a_failure', async () => {
+    const { saveConnection, dirty } = await open()
+    const line = 'The engine did not take the connection settings: too many peers'
+    saveConnection.mockRejectedValueOnce(new ApiError(500, 'connection_not_applied', line))
+    fireEvent.change(field('Maximum connections'), { target: { value: '300' } })
+    save()
+    expect((await screen.findByRole('alert')).textContent).toBe(line)
+    expect(dirty()).toBe(true)
+  })
+
   it('a_late_reload_does_not_overwrite_new_edits', async () => {
     const { saveConnection, settings, dirty } = await open()
     const line = "Saved, but the engine could not apply it yet, so it sends nothing until it can. The engine's reason: no address"

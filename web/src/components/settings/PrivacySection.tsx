@@ -17,7 +17,8 @@
  * A save answers before the blocklist load it starts, so after a save that changed the source the section
  * reads the settings again every `poll.every` milliseconds until the blocklist state differs from the one
  * before the save, at most `poll.tries` times (by default 32 reads 2 seconds apart, past the server's
- * 60-second bound on a load), and never after the section closes or another save or update begins.
+ * 60-second bound on a load), and never after the section closes. Another save or update stops that loop;
+ * when the blocklist state has not settled yet, the newer save starts it again, whatever it changed.
  * `Update now` waits for its own answer, but the server waits at most 10 seconds for the load: when the
  * answer still has the state from before the click, the section reads again the same way. A read again
  * only updates what the server says about the engine, never what is being typed.
@@ -28,6 +29,9 @@
  * another part was not taken); any other `privacy_not_applied` is a failure. A server
  * older than the privacy setting answers `404` or has no `privacy` object: the section says so, with
  * nothing left unsaved. A server older than `Update now` (a `404` on it) affects only that control.
+ *
+ * A save's answer replaces the form only when nothing was typed while it was out; otherwise it becomes what
+ * "unsaved" is measured against and the typed values stay, still unsaved, with no `Saved.` over them.
  *
  * Every text from the server (interface names, the blocklist problem, error lines) is drawn as text.
  *
@@ -158,6 +162,9 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
   const generation = useRef(0)
   // Bumped by every edit: a read that started before it does not replace the form.
   const edits = useRef(0)
+  // The blocklist state a read-again loop waits to see change, until it settles or gives up: a newer save
+  // stops that loop and starts it again from here.
+  const awaited = useRef<BlocklistState | null>(null)
   // The pending read-again timer, cleared when the section closes.
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -206,6 +213,7 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
 
   /** Reads the settings again until the blocklist state is not `before` any more, a bounded number of times. */
   function readUntilSettled(before: BlocklistState, mine: number, left: number): void {
+    awaited.current = left > 0 ? before : null
     if (left <= 0) return
     timer.current = setTimeout(() => {
       timer.current = null
@@ -214,7 +222,10 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
         (all) => {
           if (!live.current || generation.current !== mine) return
           const section = absorb(all)
-          if (section !== null && !sameState(section.blocklist_state, before)) return
+          if (section !== null && !sameState(section.blocklist_state, before)) {
+            awaited.current = null
+            return
+          }
           readUntilSettled(before, mine, left - 1)
         },
         () => {
@@ -241,11 +252,14 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
     generation.current += 1
     const mine = generation.current
     const sent = values
-    const before = server.blocklist_state
     const sourceChanged = source.value !== (base.source.trim() === '' ? null : base.source)
+    // A load an earlier save started and nobody has seen finish is still waited for.
+    const pending = awaited.current
+    const before = sourceChanged || pending === null ? server.blocklist_state : pending
     const settle = (): void => {
-      if (sourceChanged) readUntilSettled(before, mine, poll.tries)
+      if (sourceChanged || pending !== null) readUntilSettled(before, mine, poll.tries)
     }
+    const typed = edits.current
     try {
       const answer = await client.savePrivacy({
         dht: values.dht,
@@ -254,8 +268,14 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
         interface: values.iface === '' ? null : values.iface,
         blocklist: source.value,
       })
-      show(answer)
-      setSaved(true)
+      // Edited since the save went out: the answer is what is saved now, and the form keeps what was typed.
+      if (edits.current === typed) {
+        show(answer)
+        setSaved(true)
+      } else {
+        const section = absorb(answer)
+        if (section !== null) setBase(fromSettings(section))
+      }
       settle()
       return true
     } catch (cause) {
@@ -267,7 +287,6 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
         // Saved: the form holds what was sent until the settings read again say what the server has.
         setBase(sent)
         setNotice(errorMessage(cause))
-        const typed = edits.current
         client.settings().then(
           (all) => {
             if (!live.current || generation.current !== mine) return
@@ -282,8 +301,9 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
         settle()
         return true
       }
-      // The server's own words; every field stays as typed.
+      // The server's own words; every field stays as typed. A load an earlier save started is still waited for.
       setProblem(errorMessage(cause))
+      if (pending !== null) readUntilSettled(pending, mine, poll.tries)
       return false
     } finally {
       savingRef.current = false
@@ -306,6 +326,8 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
       // The server stopped waiting before the load was done: read again until it is.
       if (section !== null && sameState(section.blocklist_state, before) && generation.current === mine) {
         readUntilSettled(before, mine, poll.tries)
+      } else if (section !== null && !sameState(section.blocklist_state, before)) {
+        awaited.current = null
       }
     } catch (cause) {
       if (!live.current) return

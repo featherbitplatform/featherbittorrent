@@ -9,6 +9,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import SpeedSection, { TOO_OLD } from './SpeedSection'
+import { SectionDirtyContext } from './useSectionDirty'
+import type { DirtyEntry } from './useSectionDirty'
 import { ApiError, createClient } from '../../api/client'
 import type { Api, SessionInfo } from '../../api/client'
 
@@ -294,11 +296,12 @@ describe('the alternative limits', () => {
     })
   })
 
-  it('a_schedule_without_days_shows_the_refusal', async () => {
+  it('a_schedule_without_days_is_refused_in_the_form', async () => {
+    const saveAltSpeed = vi.fn()
     const client = {
       settings: () => Promise.resolve({ speed: SPEED, downloads: DOWNLOADS, alt_speed: ALT_SPEED }),
       saveSpeed: () => Promise.reject(new Error('speed must not be sent')),
-      saveAltSpeed: () => Promise.reject(new ApiError(400, 'invalid_setting', 'Choose at least one day.')),
+      saveAltSpeed,
     } as unknown as Api
     render(<SpeedSection client={client} />)
     await screen.findByDisplayValue('30')
@@ -306,6 +309,25 @@ describe('the alternative limits', () => {
     fireEvent.click(screen.getByLabelText('Fri'))
     save()
     expect((await screen.findByRole('alert')).textContent).toBe('Choose at least one day.')
+    expect(saveAltSpeed, 'a schedule with no day was sent').not.toHaveBeenCalled()
+  })
+
+  it('a_loaded_schedule_without_days_does_not_stop_a_save_of_the_normal_limits', async () => {
+    const loaded = { ...ALT_SPEED, schedule: { ...ALT_SPEED.schedule, days: [] } }
+    const saveSpeed = vi.fn().mockResolvedValue({ speed: { ...SPEED, download_kib: 2048 }, downloads: DOWNLOADS })
+    const saveAltSpeed = vi.fn()
+    const client = {
+      settings: () => Promise.resolve({ speed: SPEED, downloads: DOWNLOADS, alt_speed: loaded }),
+      saveSpeed,
+      saveAltSpeed,
+    } as unknown as Api
+    render(<SpeedSection client={client} />)
+    await screen.findByDisplayValue('1024')
+    type('Download limit KiB/s', '2048')
+    save()
+    await waitFor(() => expect(saveSpeed, 'the normal limits were not sent').toHaveBeenCalledTimes(1))
+    expect(screen.queryByText('Choose at least one day.')).toBeNull()
+    expect(saveAltSpeed, 'the untouched alternative half was sent').not.toHaveBeenCalled()
   })
 
   it('an_old_server_without_alt_speed_hides_the_alternative_fields_and_speed_still_saves', async () => {
@@ -380,18 +402,83 @@ describe('the save round', () => {
     expect(screen.queryByText('Saved.')).toBeNull()
   })
 
-  it('an_emptied_from_is_sent_as_is_and_the_server_refusal_is_shown', async () => {
-    const saveAltSpeed = vi.fn().mockRejectedValue(new ApiError(400, 'invalid_setting', 'Write the time as HH:MM, from 00:00 to 23:59.'))
+  it('an_emptied_time_is_refused_in_the_form', async () => {
+    const saveAltSpeed = vi.fn()
     const client = {
       settings: () => Promise.resolve({ speed: SPEED, downloads: DOWNLOADS, alt_speed: ALT_SPEED }),
       saveAltSpeed,
     } as unknown as Api
     render(<SpeedSection client={client} />)
     await screen.findByDisplayValue('30')
-    type('From', '')
+    for (const name of ['From', 'To']) {
+      type(name, '')
+      save()
+      expect((await screen.findByRole('alert')).textContent).toBe('Write the time as HH:MM, from 00:00 to 23:59.')
+      expect(field(name).getAttribute('aria-invalid'), `${name} was not marked`).toBe('true')
+      type(name, name === 'From' ? '22:00' : '06:00')
+    }
+    expect(saveAltSpeed, 'an empty time was sent').not.toHaveBeenCalled()
+  })
+
+  it('an_edit_typed_while_the_speed_save_is_out_is_kept', async () => {
+    let answer: (value: unknown) => void = () => {}
+    const saveSpeed = vi.fn(() => new Promise((resolve) => void (answer = resolve)))
+    let entry: (() => DirtyEntry) | null = null
+    const registry = { register: (next: (() => DirtyEntry) | null) => void (entry = next) }
+    const client = {
+      settings: () => Promise.resolve({ speed: SPEED, downloads: DOWNLOADS, alt_speed: ALT_SPEED }),
+      saveSpeed,
+    } as unknown as Api
+    render(
+      <SectionDirtyContext.Provider value={registry}>
+        <SpeedSection client={client} />
+      </SectionDirtyContext.Provider>,
+    )
+    await screen.findByDisplayValue('30')
+    type('Download limit KiB/s', '64')
     save()
-    expect((await screen.findByRole('alert')).textContent).toBe('Write the time as HH:MM, from 00:00 to 23:59.')
-    expect(saveAltSpeed.mock.calls[0][0].schedule.from).toBe('')
+    await waitFor(() => expect(saveSpeed).toHaveBeenCalledTimes(1))
+    // Typed while the save is out.
+    type('Active seeds', '9')
+    await act(async () => answer({ speed: { ...SPEED, download_kib: 64 }, downloads: DOWNLOADS, alt_speed: ALT_SPEED }))
+    expect(field('Active seeds').value).toBe('9')
+    expect(field('Download limit KiB/s').value).toBe('64')
+    expect(entry!().dirty).toBe(true)
+    expect(screen.queryByText('Saved.')).toBeNull()
+    // Typed back to what was saved, nothing is unsaved: the answer is what is saved now.
+    type('Active seeds', '5')
+    expect(entry!().dirty).toBe(false)
+  })
+
+  it('an_edit_typed_while_the_alt_save_is_out_is_kept', async () => {
+    let answer: (value: unknown) => void = () => {}
+    const saveAltSpeed = vi.fn(() => new Promise((resolve) => void (answer = resolve)))
+    let entry: (() => DirtyEntry) | null = null
+    const registry = { register: (next: (() => DirtyEntry) | null) => void (entry = next) }
+    const client = {
+      settings: () => Promise.resolve({ speed: SPEED, downloads: DOWNLOADS, alt_speed: ALT_SPEED }),
+      saveAltSpeed,
+    } as unknown as Api
+    render(
+      <SectionDirtyContext.Provider value={registry}>
+        <SpeedSection client={client} />
+      </SectionDirtyContext.Provider>,
+    )
+    await screen.findByDisplayValue('30')
+    type('Alternative download limit KiB/s', '40')
+    save()
+    await waitFor(() => expect(saveAltSpeed).toHaveBeenCalledTimes(1))
+    // Typed while the save is out.
+    type('Alternative upload limit KiB/s', '7')
+    await act(async () =>
+      answer({ speed: SPEED, downloads: DOWNLOADS, alt_speed: { ...ALT_SPEED, download_kib: 40 } }),
+    )
+    expect(field('Alternative upload limit KiB/s').value).toBe('7')
+    expect(field('Alternative download limit KiB/s').value).toBe('40')
+    expect(entry!().dirty).toBe(true)
+    expect(screen.queryByText('Saved.')).toBeNull()
+    type('Alternative upload limit KiB/s', '5')
+    expect(entry!().dirty).toBe(false)
   })
 
   it('days_clicked_as_sun_then_mon_are_sent_in_canonical_order', async () => {

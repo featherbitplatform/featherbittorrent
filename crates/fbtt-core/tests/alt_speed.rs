@@ -874,3 +874,70 @@ async fn restart_inside_the_window_starts_active() {
         "and the file stayed on"
     );
 }
+
+/// A Speed save the file cannot record moves nothing: the file is written first, and a write that
+/// failed leaves the engine's rates and queue counts, and the view, where they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_speed_save_the_file_cannot_record_moves_nothing() {
+    let lib = Library::new("speed_write_fails");
+    let mut config = alt_config(&lib, 100, 50, false);
+    config.limits.download_kib = 300;
+    config.limits.upload_kib = 200;
+    let (mut client, task, session) = lib.start_on(config.clone()).await;
+
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    wait_for(&mut client, loaded).await;
+    assert_eq!(session_kib(&session), (300, 200));
+    let queue_before = session.queue_settings();
+
+    let config_path = lib.paths.config_file();
+    fs::create_dir_all(config_path.parent().expect("a parent directory"))
+        .expect("make the config dir");
+    fs::create_dir(&config_path).expect("put a directory where the file was");
+
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Speed(LiveLimits {
+            download_kib: 500,
+            upload_kib: 400,
+            active_downloads: Some(1),
+            active_seeds: Some(1),
+            active_total: Some(1),
+        }),
+    ))));
+    let problem = error_text(notice(&mut client).await);
+    assert!(
+        problem.contains("config.yaml"),
+        "the run says the save could not be written: {problem}"
+    );
+
+    // A command after the save is answered after it, so this view is the one the failed save left.
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    let snap = wait_for(&mut client, loaded).await;
+    assert_eq!(
+        view_speed(&snap),
+        config.limits.into(),
+        "the view keeps the limits the file has"
+    );
+    drop(snap);
+    assert_eq!(
+        session_kib(&session),
+        (300, 200),
+        "the engine keeps its rates"
+    );
+    let queue_after = session.queue_settings();
+    assert_eq!(
+        (
+            queue_after.active_downloads,
+            queue_after.active_seeds,
+            queue_after.active_limit
+        ),
+        (
+            queue_before.active_downloads,
+            queue_before.active_seeds,
+            queue_before.active_limit
+        ),
+        "and its queue counts"
+    );
+
+    shutdown(client, task).await;
+}

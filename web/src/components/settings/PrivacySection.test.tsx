@@ -270,6 +270,25 @@ describe('the form', () => {
     expect(dirty()).toBe(false)
   })
 
+  it('an_edit_typed_while_saving_is_kept', async () => {
+    const { savePrivacy, dirty } = await open()
+    let answer: (value: ProductSettings) => void = () => {}
+    savePrivacy.mockImplementationOnce(() => new Promise<ProductSettings>((resolve) => void (answer = resolve)))
+    fireEvent.click(box('Peer exchange'))
+    save()
+    await waitFor(() => expect(savePrivacy).toHaveBeenCalledTimes(1))
+    // Typed while the save is out.
+    fireEvent.change(iface(), { target: { value: 'wg0' } })
+    await act(async () => answer(all({ ...PRIVACY, pex: false })))
+    expect(iface().value).toBe('wg0')
+    expect(box('Peer exchange').checked).toBe(false)
+    expect(dirty()).toBe(true)
+    expect(screen.queryByText('Saved.')).toBeNull()
+    // Chosen back to what was saved, nothing is unsaved: the answer is what is saved now.
+    fireEvent.change(iface(), { target: { value: '' } })
+    expect(dirty()).toBe(false)
+  })
+
   it('a_double_submit_sends_once', async () => {
     const { savePrivacy } = await open()
     savePrivacy.mockImplementation(() => new Promise<ProductSettings>(() => {}))
@@ -414,20 +433,30 @@ describe('reading again', () => {
     expect(dirty()).toBe(true)
   })
 
-  it('a_new_save_stops_an_older_reread', async () => {
+  it('a_new_save_restarts_a_reread_that_has_not_settled', async () => {
     const { settings, savePrivacy } = await open(PRIVACY, NO_PROXY, { every: 10_000, tries: 10 })
     fireEvent.change(source(), { target: { value: '/srv/l.p2p' } })
     save()
     await screen.findByText('Saved.')
     await tick()
     expect(settings).toHaveBeenCalledTimes(2)
-    // A second save that keeps the source: it reads nothing again, and the first loop stops.
+    // A second save that keeps the source, while the first load is still not seen: the reading goes on.
     fireEvent.click(box('DHT'))
     save()
     await waitFor(() => expect(savePrivacy).toHaveBeenCalledTimes(2))
     await screen.findByText('Saved.')
+    settings.mockResolvedValue(all({ ...PRIVACY, blocklist: '/srv/l.p2p', blocklist_state: LOADED }))
+    await tick()
+    expect(await screen.findByText('42 ranges blocked')).toBeTruthy()
+    expect(settings).toHaveBeenCalledTimes(3)
     await tick(10)
-    expect(settings).toHaveBeenCalledTimes(2)
+    // Settled: no more reads, and a later save that keeps the source reads nothing again.
+    expect(settings).toHaveBeenCalledTimes(3)
+    fireEvent.click(box('DHT'))
+    save()
+    await waitFor(() => expect(savePrivacy).toHaveBeenCalledTimes(3))
+    await tick(10)
+    expect(settings).toHaveBeenCalledTimes(3)
   })
 
   it('update_now_stops_an_older_reread', async () => {
