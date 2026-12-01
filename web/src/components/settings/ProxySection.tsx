@@ -12,6 +12,11 @@
  * `None` hides every other field and removes the proxy. A server's refusal (or a keychain answer) is shown
  * under the form with the server's own words and every field stays as typed.
  *
+ * `500 interface_not_applied` (an engine bound to a network interface that could not take the new proxy
+ * yet) is not a failure: the server saved it. The section shows the server's line, holds what was sent
+ * (the password field emptied as after any save) and reads the settings again; a field edited, or another
+ * save started, before that read answers is not replaced.
+ *
  * @module components/settings/ProxySection
  */
 import { useEffect, useRef, useState } from 'react'
@@ -90,9 +95,14 @@ export default function ProxySection({ client: given }: { client?: Api }) {
   const [tooOld, setTooOld] = useState(false)
   const [loadFailed, setLoadFailed] = useState<string | null>(null)
   const [problem, setProblem] = useState<string | null>(null)
+  // The server's line after a save it kept but the engine could not apply yet.
+  const [notice, setNotice] = useState<string | null>(null)
   const [saved, setSaved] = useState(false)
   const [busy, setBusy] = useState(false)
   const savingRef = useRef(false)
+  const live = useRef(true)
+  // Bumped by every edit and every save: a read that started before one does not replace the form.
+  const generation = useRef(0)
 
   function show(next: ProxySettings): void {
     setProxy(next)
@@ -109,6 +119,13 @@ export default function ProxySection({ client: given }: { client?: Api }) {
         // A server that will not say has nothing to show.
       })
   }
+
+  useEffect(() => {
+    live.current = true
+    return () => {
+      live.current = false
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -158,6 +175,7 @@ export default function ProxySection({ client: given }: { client?: Api }) {
   async function save(): Promise<boolean> {
     if (values === null || savingRef.current || needsPassword) return false
     setSaved(false)
+    setNotice(null)
     let change: ProxyChange
     if (values.kind === 'none') {
       change = { type: 'none', host: '', port: 0, username: null, password: 'clear' }
@@ -185,6 +203,8 @@ export default function ProxySection({ client: given }: { client?: Api }) {
     setProblem(null)
     savingRef.current = true
     setBusy(true)
+    generation.current += 1
+    const sent = values
     try {
       const answer = await client.saveProxy(change)
       if (typeof answer?.proxy === 'object' && answer.proxy !== null) show(answer.proxy)
@@ -192,6 +212,16 @@ export default function ProxySection({ client: given }: { client?: Api }) {
       askHealth()
       return true
     } catch (cause) {
+      if (cause instanceof ApiError && cause.code === 'interface_not_applied') {
+        // Saved: the form holds what was sent until the settings read again say what the server has.
+        setBase(sent)
+        setPassword('')
+        setClear(false)
+        setNotice(errorMessage(cause))
+        reload()
+        askHealth()
+        return true
+      }
       // The server's own words; every field stays as typed.
       setProblem(errorMessage(cause))
       return false
@@ -199,6 +229,21 @@ export default function ProxySection({ client: given }: { client?: Api }) {
       savingRef.current = false
       setBusy(false)
     }
+  }
+
+  function reload(): void {
+    const mine = generation.current
+    client.settings().then(
+      (all) => {
+        if (!live.current || typeof all?.proxy !== 'object' || all.proxy === null) return
+        // Edited or saved again since: only whether a password is stored is taken in.
+        if (generation.current === mine) show(all.proxy)
+        else setProxy(all.proxy)
+      },
+      () => {
+        // The save stands; the form keeps what was sent.
+      },
+    )
   }
 
   useSectionDirty(dirty, save)
@@ -213,6 +258,7 @@ export default function ProxySection({ client: given }: { client?: Api }) {
   }
 
   function change(next: Partial<Values>): void {
+    generation.current += 1
     setValues({ ...values!, ...next })
     setSaved(false)
   }
@@ -230,6 +276,7 @@ export default function ProxySection({ client: given }: { client?: Api }) {
         void save()
       }}
     >
+      {notice !== null && <Banner>{displaySafe(notice)}</Banner>}
       {line !== null && <Banner tone="danger">{line}</Banner>}
       {udp && <Banner>{UDP_LINE}</Banner>}
       <div className="flex flex-col gap-1.5">
@@ -280,6 +327,7 @@ export default function ProxySection({ client: given }: { client?: Api }) {
             placeholder={showSaved ? 'saved' : ''}
             value={password}
             onChange={(event) => {
+              generation.current += 1
               setPassword(event.target.value)
               setClear(false)
               setSaved(false)
@@ -294,6 +342,7 @@ export default function ProxySection({ client: given }: { client?: Api }) {
                 type="button"
                 variant="secondary"
                 onClick={() => {
+                  generation.current += 1
                   setClear(true)
                   setPassword('')
                   setSaved(false)
