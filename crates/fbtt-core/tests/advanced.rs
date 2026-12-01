@@ -663,9 +663,10 @@ async fn a_malformed_client_config_is_never_overwritten_by_a_player_save() {
 
 /// A file holding only the player keeps holding only the player after a save, on any machine: a key
 /// left out reads as `Config::default()`'s value, so a save must not add `download_dir` (or anything
-/// else) because this library would root its default somewhere else. The library here is a scratch
-/// one, whose `<data_dir>/downloads` is never the host's Downloads folder or the relative `downloads`,
-/// so a comparison against the library-rooted default would add the key on every host.
+/// else) because this library would root its default somewhere else. A comparison against the
+/// library-rooted default adds the key only on a host with no Downloads folder (a headless Linux
+/// machine, CI's Linux runner), where that default is `<data_dir>/downloads`: this test catches it
+/// there, and passes either way on a host that has the folder.
 #[test]
 fn a_player_only_file_stays_player_only_whatever_the_machine() {
     let lib = Library::new("advanced_player_only");
