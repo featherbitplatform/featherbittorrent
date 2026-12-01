@@ -903,8 +903,6 @@ pub(super) async fn put_connection(
                 // desktop app's engine, and the engine would be handed a login without its password.
                 let proxy = applying_for_apply.engine_proxy();
                 let listen_port = config.listen_port;
-                // PEX is the privacy section's: the value the file now holds, never reset here.
-                let pex = config.privacy.pex;
                 async move {
                     // What the engine was last given, not the file: every save of any section reads the
                     // file back into the current config, so after a hand edit of the port the file's
@@ -929,12 +927,12 @@ pub(super) async fn put_connection(
                     let previous_network = session.network_settings();
                     let asked = engine_network(&next, &binding, proxy.as_ref(), offline);
                     let network_applied = session.set_network_settings(asked.clone()).await;
-                    // The limits, the encryption and PEX, over the engine's own connection settings.
+                    // The limits and the encryption, over the engine's own connection settings. PEX is in that value
+                    // and is the privacy section's: it stays as the engine has it.
                     let connection_for = |mut current: fbt::ConnectionSettings| {
                         current.max_peers_global = connection.max_connections;
                         current.max_peers_per_torrent = connection.max_connections_per_torrent;
                         current.encryption = connection.encryption.policy();
-                        current.pex_enabled = pex;
                         current
                     };
                     let mut error_line = String::new();

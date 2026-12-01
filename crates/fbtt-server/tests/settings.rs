@@ -4191,6 +4191,37 @@ async fn a_connection_save_keeps_the_privacy_pex() {
     served.stop().await;
 }
 
+/// A PEX switch written into the file by hand is left alone by the next connection save, like every
+/// other key of the privacy section: the save takes PEX from the engine it is changing, not from the
+/// file it is rewriting, so the hand edit still waits for the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_save_leaves_a_hand_edited_pex_alone() {
+    let served = Served::start("settings-connection-pex-hand-edit", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+    let running = served.server.connection_settings().pex_enabled;
+    served.save_config(&Config {
+        privacy: PrivacyConfig {
+            pex: !running,
+            ..PrivacyConfig::default()
+        },
+        ..with_alice(served.dir.path())
+    });
+    let (status, view, _port) = save_connection(&client, &served, &token, |port| {
+        connection_body(port, false, false, false, 100, 10, "preferred")
+    })
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(
+        served.server.connection_settings().pex_enabled,
+        running,
+        "the engine keeps the PEX it runs with"
+    );
+    assert_eq!(served.server.connection_settings().max_peers_global, 100);
+    assert_eq!(file_privacy(&served).pex, !running);
+    served.stop().await;
+}
+
 /// A config bound to [`IFACE`], served to [`USER`].
 fn bound_to_iface(dir: &Path) -> Config {
     Config {
