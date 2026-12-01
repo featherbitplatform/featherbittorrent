@@ -12,7 +12,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use fbtt_core::blocklist::Blocklist;
@@ -46,6 +46,44 @@ enum Answer {
     Body(Arc<Vec<u8>>),
     /// A `302` to this location.
     Redirect(String),
+    /// Nothing: the connection is closed as soon as the request is read.
+    Close,
+    /// A `200` declaring this `Content-Length`, then no body: the connection stays open until the
+    /// client closes it (or ten seconds pass).
+    Declares(u64),
+    /// `200` and these bytes, sent only once the gate is opened (or after thirty seconds).
+    Held(Arc<Vec<u8>>, Arc<Gate>),
+}
+
+/// A gate a held answer waits at, and the mark it leaves once it has answered.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn open(&self) {
+        self.state.lock().expect("the gate").0 = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until the gate is open, for at most thirty seconds.
+    fn wait_open(&self) {
+        let guard = self.state.lock().expect("the gate");
+        let _ = self
+            .changed
+            .wait_timeout_while(guard, Duration::from_secs(30), |state| !state.0);
+    }
+
+    fn mark_answered(&self) {
+        self.state.lock().expect("the gate").1 = true;
+        self.changed.notify_all();
+    }
+
+    fn answered(&self) -> bool {
+        self.state.lock().expect("the gate").1
+    }
 }
 
 /// A web server on loopback answering every request with one [`Answer`], counting what it accepted.
@@ -127,6 +165,26 @@ fn serve_one(stream: TcpStream, answer: &Answer, seen: &Mutex<Vec<String>>) {
                 )
                 .as_bytes(),
             );
+        }
+        Answer::Close => return,
+        Answer::Declares(length) => {
+            let _ = stream.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n").as_bytes(),
+            );
+            let _ = stream.flush();
+            // Hold the connection until the client lets it go: a client that read the body would wait
+            // here for bytes that never come.
+            let mut rest = [0u8; 64];
+            while matches!(std::io::Read::read(&mut stream, &mut rest), Ok(read) if read > 0) {}
+            return;
+        }
+        Answer::Held(bytes, gate) => {
+            gate.wait_open();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(bytes);
+            let _ = stream.flush();
+            gate.mark_answered();
+            return;
         }
     }
     let _ = stream.flush();
@@ -714,6 +772,81 @@ async fn a_bad_source_is_refused_at_the_save() {
     shutdown(client, task).await;
 }
 
+/// A failed fetch's line never carries the address it was asked for, so a token in its query cannot
+/// reach the state, a log or a screen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_fetch_never_shows_the_query() {
+    let lib = Library::new("blocklist_query");
+    let server = WebServer::start(Answer::Close);
+    let source = server.url("/list?pin=SECRET");
+    let (mut client, task, _session) = start(
+        &lib,
+        Some(source.clone()),
+        EngineOptions::new(false).with_blocklist_from(server.addr),
+    )
+    .await;
+    let (_, line) = failed(&mut client).await;
+    assert!(server.accepted() >= 1, "the request was made: {line}");
+    assert!(!line.contains("SECRET"), "{line}");
+    assert!(!line.contains("pin="), "{line}");
+    let fetched = Fetcher::new(Network::default())
+        .allowing(server.addr)
+        .fetch(&source.parse().expect("a url"))
+        .await;
+    let reason = fetched.expect_err("a closed connection fails the fetch");
+    assert!(!reason.contains("SECRET"), "{reason}");
+    shutdown(client, task).await;
+}
+
+/// Two sources asked for back to back, the first one slow: the second is the one in force, and the
+/// first, answered after it, never applies.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_newest_load_wins() {
+    let lib = Library::new("blocklist_newest");
+    let gate = Arc::new(Gate::default());
+    let slow = WebServer::start(Answer::Held(
+        Arc::new(b"slow:10.7.7.0-10.7.7.255\n".to_vec()),
+        Arc::clone(&gate),
+    ));
+    let second = write_file(lib.dir.path(), "second.p2p", b"second:10.8.8.1-10.8.8.2\n");
+    let (mut client, task, session) = start(
+        &lib,
+        None,
+        EngineOptions::new(false).with_blocklist_from(slow.addr),
+    )
+    .await;
+    save_source(&client, Some(slow.url("/slow")));
+    // The first load is in flight: its request has reached the slow server.
+    within(async {
+        while slow.requests().is_empty() {
+            tokio::time::sleep(support::POLL).await;
+        }
+    })
+    .await;
+    save_source(&client, Some(path_text(&second)));
+    let state = loaded(&mut client, 1).await;
+    assert!(session.ip_filter().is_blocked(ip("10.8.8.1")));
+    assert!(!session.ip_filter().is_blocked(ip("10.7.7.7")));
+
+    // The slow server answers now, after the second load.
+    gate.open();
+    within(async {
+        while !gate.answered() {
+            tokio::time::sleep(support::POLL).await;
+        }
+    })
+    .await;
+    let after = loaded(&mut client, 1).await;
+    assert_eq!(after, state, "the state is still the second load's");
+    let filter = session.ip_filter();
+    assert!(filter.is_blocked(ip("10.8.8.2")));
+    assert!(
+        !filter.is_blocked(ip("10.7.7.7")),
+        "the first load never applied"
+    );
+    shutdown(client, task).await;
+}
+
 /// Updates asked for over and over while a big list loads: the loader never runs two blocking stages
 /// at once, and the last request is the one in force.
 #[tokio::test(flavor = "multi_thread")]
@@ -753,4 +886,79 @@ async fn repeated_updates_run_one_load_at_a_time() {
     drop(blocklist);
     let _ = within(loader).await;
     shutdown(client, task).await;
+}
+
+/// A proxy whose URL cannot be built is a failed fetch with a message, and nothing goes direct.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_proxy_url_never_goes_direct() {
+    let server = WebServer::start(Answer::Body(Arc::new(b"10.0.0.1\n".to_vec())));
+    for kind in [ProxyType::Http, ProxyType::Socks5] {
+        let network = Network {
+            proxy: Some(ProxySetting {
+                kind: kind.clone(),
+                host: "pro{xy".to_string(),
+                port: 3128,
+                username: None,
+                password: None,
+            }),
+            ..Network::default()
+        };
+        let fetched = Fetcher::new(network)
+            .allowing(server.addr)
+            .fetch(&server.url("/list").parse().expect("a url"))
+            .await;
+        assert_eq!(
+            fetched,
+            Err("the proxy setting cannot be used".to_string()),
+            "{kind:?}"
+        );
+    }
+    assert_eq!(server.accepted(), 0, "nothing went direct");
+}
+
+/// Every other spelling of loopback in a URL is refused before any connection: hexadecimal, octal and
+/// decimal IPv4, a trailing dot, IPv4-mapped, NAT64 and 6to4 IPv6, and a name (with a trailing dot) that
+/// resolves to loopback. The name goes to a resolver double, so no real lookup is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn blocklist_literal_loopback_forms_are_refused() {
+    let server = WebServer::start(Answer::Body(Arc::new(b"10.0.0.1\n".to_vec())));
+    let port = server.addr.port();
+    for literal in [
+        format!("http://0x7f000001:{port}/"),
+        format!("http://017700000001:{port}/"),
+        format!("http://2130706433:{port}/"),
+        format!("http://127.0.0.1.:{port}/"),
+        format!("http://[::ffff:127.0.0.1]:{port}/"),
+        format!("http://[64:ff9b::7f00:1]:{port}/"),
+        format!("http://[2002:7f00:1::]:{port}/"),
+    ] {
+        let fetched = Fetcher::new(Network::default())
+            .fetch(&literal.parse().expect("a url"))
+            .await;
+        assert_eq!(
+            fetched,
+            Err("the address is not a public one".to_string()),
+            "{literal}"
+        );
+    }
+    let fetched = Fetcher::new(Network::default())
+        .with_lookup(Arc::new(Answers(vec![ip("127.0.0.1"), ip("::1")])))
+        .fetch(&format!("http://localhost.:{port}/").parse().expect("a url"))
+        .await;
+    assert_eq!(fetched, Err("the name has no public address".to_string()));
+    assert_eq!(server.accepted(), 0, "no connection was made");
+}
+
+/// A `Content-Length` over 64 MiB is refused as soon as the answer's head arrives, before any of the
+/// body is read: the server here never sends one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declared_length_over_the_cap_is_refused_early() {
+    let server = WebServer::start(Answer::Declares(64 * MIB as u64 + 1));
+    let fetched = within(
+        Fetcher::new(Network::default())
+            .allowing(server.addr)
+            .fetch(&server.url("/big").parse().expect("a url")),
+    )
+    .await;
+    assert_eq!(fetched, Err("it is larger than 64 MiB".to_string()));
 }
