@@ -504,7 +504,6 @@ impl Server {
             proxy.as_ref(),
             options.offline,
         ));
-        drop(proxy);
         if let Some(name) = binding.name.as_deref()
             && !binding.up()
         {
@@ -592,6 +591,7 @@ impl Server {
             base_settings,
             launch,
             proxy_password,
+            proxy,
             automation,
             alt_updates_tx,
             seeding_tx,

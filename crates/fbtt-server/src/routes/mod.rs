@@ -170,6 +170,12 @@ pub(crate) struct Shared {
     /// Where the proxy password is kept instead of `config.yaml`, on the desktop app's engine
     /// ([`crate::DesktopAccess::proxy_password`]); `None` on any other server. Not in a `Debug` printing.
     proxy_password: Option<Arc<crate::KeychainWorker>>,
+    /// The proxy setting the engine was last given, password included: on the desktop app's engine the
+    /// file and [`current`](Self::current) hold no password (the keychain does), so a save that builds
+    /// the network again takes the proxy from here, never from the file. Set at the start and by a proxy
+    /// save the engine took (or that stands); a refused one leaves it as it was. It holds a password: it
+    /// is never serialized, logged or answered by a route, and not in a `Debug` printing.
+    engine_proxy: Mutex<Option<fbtt_core::ProxySetting>>,
     /// The unfinished folder, the watch folder and the completion program this server runs beside the
     /// engine it serves. The settings routes read its two complaints - what went wrong with the watch
     /// folder last time it was read, and with the program last time it was run - so a browser sees them
@@ -257,6 +263,8 @@ impl Shared {
         // Built here, not in the caller: the field is a lock, and the lock is not a thing a caller
         // should construct per call.
         proxy_password: Option<Arc<crate::KeychainWorker>>,
+        // The proxy the engine started on, password included ([`Shared::engine_proxy`]).
+        engine_proxy: Option<fbtt_core::ProxySetting>,
         automation: fbtt_core::downloads::AutomationHandle,
         alt_updates: mpsc::UnboundedSender<(fbtt_core::Schedule, bool)>,
         seeding_updates: tokio::sync::watch::Sender<fbtt_core::SeedingConfig>,
@@ -296,6 +304,7 @@ impl Shared {
             rebind_problem: Mutex::new(None),
             blocklist,
             proxy_password,
+            engine_proxy: Mutex::new(engine_proxy),
             automation,
             alt_updates,
             seeding_updates,
@@ -419,7 +428,7 @@ impl Shared {
     /// binding it holds and `--offline`.
     pub(crate) fn blocklist_network(&self) -> fbtt_core::blocklist::Network {
         fbtt_core::blocklist::Network {
-            proxy: locked(&self.current).proxy.clone(),
+            proxy: self.engine_proxy(),
             binding: self.binding(),
             offline: self.offline,
         }
@@ -779,6 +788,18 @@ impl Shared {
     /// failed (a bound change fails closed): the proxy route's. Called under the same guard.
     pub(crate) fn set_running_proxy(&self, proxy: Option<fbtt_core::ProxySetting>) {
         locked(&self.current).proxy = proxy;
+    }
+
+    /// The proxy setting the engine was last given, password included ([`Self::engine_proxy`]'s field):
+    /// what a save that builds the engine's network again hands it. Never to be answered or logged.
+    pub(crate) fn engine_proxy(&self) -> Option<fbtt_core::ProxySetting> {
+        locked(&self.engine_proxy).clone()
+    }
+
+    /// Records the proxy setting the engine now holds, password included: a proxy save's, once the
+    /// engine took it or holds it failed closed. Called under the config lock.
+    pub(crate) fn set_engine_proxy(&self, proxy: Option<fbtt_core::ProxySetting>) {
+        *locked(&self.engine_proxy) = proxy;
     }
 
     /// The config as the last write left it, this run's own to begin with: what a settings screen reads

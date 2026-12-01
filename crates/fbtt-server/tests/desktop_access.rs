@@ -1402,3 +1402,127 @@ fn desktop_access_debug_never_prints_the_proxy_password() {
     assert!(!printed.contains(PROXY_PASSWORD), "{printed}");
     assert!(!printed.contains(LAUNCH_SECRET), "{printed}");
 }
+
+/// A `PUT` of `body` to `path` with the launch secret, answered as the status and the text.
+async fn put_with_secret(served: &Served, path: &str, body: Value) -> (StatusCode, String) {
+    let response = within(
+        http()
+            .put(served.url(path))
+            .bearer_auth(LAUNCH_SECRET)
+            .json(&body)
+            .send(),
+    )
+    .await
+    .expect("the server answered");
+    let status = response.status();
+    let text = within(response.text()).await.expect("a body");
+    (status, text)
+}
+
+/// A Connection save that changes only the connection limits: the section the view has now, with
+/// `max_connections` moved, so the port stays where the engine listens.
+async fn connection_save(served: &Served, max_connections: usize) -> (StatusCode, String) {
+    let view: Value = serde_json::from_str(&settings_text(served).await).expect("JSON");
+    let connection = &view["connection"];
+    put_with_secret(
+        served,
+        "/api/v1/settings/connection",
+        json!({
+            "listen_port": connection["listen_port"],
+            "random_port": connection["random_port"],
+            "upnp": connection["upnp"],
+            "natpmp": connection["natpmp"],
+            "max_connections": max_connections,
+            "max_connections_per_torrent": connection["max_connections_per_torrent"],
+            "encryption": connection["encryption"],
+        }),
+    )
+    .await
+}
+
+/// A Connection save on the desktop app's engine keeps the keychain's proxy password: the file holds the
+/// login without it, and the network the save builds again takes the proxy the engine holds, not the
+/// file's copy. Without it a SOCKS5 login with no password is refused by the engine and the save fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn desktop_connection_save_keeps_the_keychain_proxy_password() {
+    let store = MemoryStore::holding(Some(PROXY_PASSWORD));
+    let (served, _paths) = start_keychained(
+        "desktop-connection-keeps-password",
+        proxy_at(ProxyType::Socks5, closed_port(), None),
+        Some(store),
+    )
+    .await;
+    let before = served.server.network_settings().proxy;
+    assert_eq!(before.password.as_deref(), Some(PROXY_PASSWORD));
+
+    let (status, text) = connection_save(&served, 123).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(!text.contains(PROXY_PASSWORD), "{text}");
+    assert_eq!(
+        served.server.network_settings().proxy,
+        before,
+        "the engine keeps its proxy, password and all"
+    );
+    served.stop().await;
+}
+
+/// The same for a Privacy save.
+#[tokio::test(flavor = "multi_thread")]
+async fn desktop_privacy_save_keeps_the_keychain_proxy_password() {
+    let store = MemoryStore::holding(Some(PROXY_PASSWORD));
+    let (served, _paths) = start_keychained(
+        "desktop-privacy-keeps-password",
+        proxy_at(ProxyType::Socks5, closed_port(), None),
+        Some(store),
+    )
+    .await;
+    let before = served.server.network_settings().proxy;
+    assert_eq!(before.password.as_deref(), Some(PROXY_PASSWORD));
+
+    let (status, text) = put_with_secret(
+        &served,
+        "/api/v1/settings/privacy",
+        json!({ "dht": false, "pex": false, "lsd": false, "interface": null, "blocklist": null }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(!text.contains(PROXY_PASSWORD), "{text}");
+    assert_eq!(
+        served.server.network_settings().proxy,
+        before,
+        "the engine keeps its proxy, password and all"
+    );
+    served.stop().await;
+}
+
+/// After a proxy save through the route, a Connection save carries the new password: the one the proxy
+/// save handed the engine, not the start's and not the file's (which has none).
+#[tokio::test(flavor = "multi_thread")]
+async fn desktop_connection_save_after_a_proxy_save_carries_the_new_password() {
+    const NEW_PASSWORD: &str = "proxy-pass-new-hunter3";
+    let store = MemoryStore::holding(Some(PROXY_PASSWORD));
+    let port = closed_port();
+    let (served, _paths) = start_keychained(
+        "desktop-connection-after-proxy",
+        proxy_at(ProxyType::Socks5, port, None),
+        Some(store.clone()),
+    )
+    .await;
+
+    let (status, text) = put_proxy(
+        &served,
+        json!({"type": "socks5", "host": "127.0.0.1", "port": port, "username": "bob",
+               "password": {"set": NEW_PASSWORD}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(store.held().as_deref(), Some(NEW_PASSWORD));
+
+    let (status, text) = connection_save(&served, 77).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(!text.contains(NEW_PASSWORD), "{text}");
+    let proxy = served.server.network_settings().proxy;
+    assert_eq!(proxy.password.as_deref(), Some(NEW_PASSWORD));
+    assert_eq!(proxy.username.as_deref(), Some("bob"));
+    served.stop().await;
+}

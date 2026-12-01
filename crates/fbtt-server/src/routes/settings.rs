@@ -408,6 +408,7 @@ pub(super) async fn put_proxy(
                 )
                 .await
                 else {
+                    applying.set_engine_proxy(engine);
                     return Ok(());
                 };
                 tracing::warn!(problem = %problem, "the saved proxy could not be applied");
@@ -422,6 +423,7 @@ pub(super) async fn put_proxy(
                     // nothing until it can build its network on it. That is the setting in force, so
                     // the file, the keychain and this run's view keep it.
                     applying.set_running_proxy(saved_proxy);
+                    applying.set_engine_proxy(engine);
                     return Err(RouteError::new(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "interface_not_applied",
@@ -897,7 +899,9 @@ pub(super) async fn put_connection(
             },
             move |config: &Config| {
                 let connection = config.connection;
-                let proxy = config.proxy.clone();
+                // The proxy the engine holds, password included: the file's copy has none on the
+                // desktop app's engine, and the engine would be handed a login without its password.
+                let proxy = applying_for_apply.engine_proxy();
                 let listen_port = config.listen_port;
                 // PEX is the privacy section's: the value the file now holds, never reset here.
                 let pex = config.privacy.pex;
@@ -1224,8 +1228,10 @@ pub(super) async fn put_privacy(
                 config.privacy = saved;
                 Ok(config)
             },
-            move |config: &Config| {
-                let proxy = config.proxy.clone();
+            move |_config: &Config| {
+                // The proxy the engine holds, password included: the file's copy has none on the
+                // desktop app's engine, and the engine would be handed a login without its password.
+                let proxy = applying.engine_proxy();
                 async move {
                     // A source that changed is loaded once the save stands: asked for here, under the
                     // lock, and loaded on the loader's own task, so the answer does not wait for it.
