@@ -2262,6 +2262,57 @@ fn a_refused_connection_save_keeps_what_was_typed() {
 }
 
 #[test]
+fn a_connection_save_that_stands_unapplied_is_saved() {
+    let snap = with_connection(connection_view());
+    let mut model = open_connection(&snap);
+    replace_field(&mut model, &snap, "7777");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(connection_change(&actions).listen_port, 7777);
+    let line = fbtt_core::interfaces::saved_not_applied("no address");
+    let _ = model.push_notice(Notice::Error(line), Instant::now());
+    let text = Screen::new(&model, &snap, 200, 40).text();
+    assert!(
+        text.contains("Saved, but the engine could not apply it yet"),
+        "{text}"
+    );
+    assert!(
+        !is_dirty(&mut model, &snap),
+        "a save that stands was left unsaved"
+    );
+}
+
+#[test]
+fn a_privacy_save_that_stands_keeps_the_screen_open_with_its_line() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    press(&mut model, &snap, KeyCode::Esc);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("You have unsaved changes in Privacy."),
+        "{text}"
+    );
+    let actions = model.handle_key(letter('s'), &snap);
+    assert!(!privacy_change(&actions).dht);
+    let _ = model.push_notice(
+        Notice::Error(fbtt_core::interfaces::saved_partly("pex")),
+        Instant::now(),
+    );
+    assert!(model.settings.is_some(), "the screen closed over the line");
+    let text = Screen::new(&model, &snap, 200, 40).text();
+    assert!(
+        text.contains("Saved and bound, but the engine did not take all of it: pex"),
+        "{text}"
+    );
+    assert!(!text.contains("You have unsaved changes"), "{text}");
+    press(&mut model, &snap, KeyCode::Esc);
+    assert!(
+        model.settings.is_none(),
+        "Esc asked about changes after a save that stands"
+    );
+}
+
+#[test]
 fn the_port_in_use_line_and_the_proxy_note_are_drawn() {
     let note = "While a proxy is set, incoming connections and port forwarding are off.";
     let snap = with_connection(connection_view());

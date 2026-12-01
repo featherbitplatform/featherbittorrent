@@ -3021,34 +3021,7 @@ impl SettingsScreen {
         let was_speed = matches!(flight.sent, SentValues::Speed(..));
         let was_disk = matches!(flight.sent, SentValues::Advanced(_));
         let was_player = matches!(flight.sent, SentValues::Player(..));
-        match flight.sent {
-            SentValues::Speed(values, _) => self.speed.base = values,
-            SentValues::AltSpeed(values) => self.speed.alt_base = values,
-            SentValues::Downloads(texts, paused) => self.downloads.base = (texts, paused),
-            SentValues::Proxy(base, password) => {
-                self.proxy.base = base;
-                match password {
-                    PasswordSent::Keep => {}
-                    PasswordSent::Set => {
-                        self.proxy.stored = true;
-                        self.proxy.password.clear();
-                    }
-                    PasswordSent::Clear => {
-                        self.proxy.stored = false;
-                        self.proxy.clear = false;
-                        self.proxy.password.clear();
-                    }
-                }
-            }
-            SentValues::Seeding(base) => self.seeding.base = base,
-            SentValues::Connection(base) => self.connection.base = base,
-            SentValues::Privacy(base) => self.privacy.base = base,
-            SentValues::Advanced(base) => self.advanced.base = base,
-            SentValues::Player(base, player) => {
-                self.player.base = base;
-                self.player.loaded = player;
-            }
-        }
+        self.adopt(flight.sent);
         // The question on the way out saves both halves, one after the other, whichever went first:
         // the other, if it is unsaved, goes out now, and the screen waits for its answer too. A refusal,
         // in the form or from the backend, or a timeout ends the chain with the line shown.
@@ -3119,6 +3092,39 @@ impl SettingsScreen {
             _ => {}
         }
         NoticeAnswer::stay()
+    }
+
+    /// What a save carried is what its section has saved now: the form stays dirty only if it was
+    /// edited since.
+    fn adopt(&mut self, sent: SentValues) {
+        match sent {
+            SentValues::Speed(values, _) => self.speed.base = values,
+            SentValues::AltSpeed(values) => self.speed.alt_base = values,
+            SentValues::Downloads(texts, paused) => self.downloads.base = (texts, paused),
+            SentValues::Proxy(base, password) => {
+                self.proxy.base = base;
+                match password {
+                    PasswordSent::Keep => {}
+                    PasswordSent::Set => {
+                        self.proxy.stored = true;
+                        self.proxy.password.clear();
+                    }
+                    PasswordSent::Clear => {
+                        self.proxy.stored = false;
+                        self.proxy.clear = false;
+                        self.proxy.password.clear();
+                    }
+                }
+            }
+            SentValues::Seeding(base) => self.seeding.base = base,
+            SentValues::Connection(base) => self.connection.base = base,
+            SentValues::Privacy(base) => self.privacy.base = base,
+            SentValues::Advanced(base) => self.advanced.base = base,
+            SentValues::Player(base, player) => {
+                self.player.base = base;
+                self.player.loaded = player;
+            }
+        }
     }
 
     /// Counts the time a save has been waiting. After [`SAVE_TIMEOUT`] without an answer the screen
@@ -3218,8 +3224,17 @@ impl SettingsScreen {
                     self.mark_too_old(flight.section);
                     return NoticeAnswer::stay();
                 }
-                let section = flight.map_or(self.section, |flight| flight.section);
-                self.refuse(section, text.clone());
+                let Some(flight) = flight else {
+                    self.refuse(self.section, text.clone());
+                    return NoticeAnswer::stay();
+                };
+                // A save that stands: the file and the run hold what was sent, and the line says what the
+                // engine did not take. The section is saved; the line is shown, and whatever was waiting on
+                // this save (leaving, another section) is dropped so the line is read first.
+                if matches!(notice, Notice::Error(_)) && fbtt_core::interfaces::save_stands(text) {
+                    self.adopt(flight.sent);
+                }
+                self.refuse(flight.section, text.clone());
                 NoticeAnswer::stay()
             }
             Notice::Info(_) | Notice::Play(_) => NoticeAnswer::stay(),
