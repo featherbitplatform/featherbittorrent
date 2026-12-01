@@ -4214,6 +4214,66 @@ fn save_changes_does_not_ride_on_another_sections_save() {
 }
 
 #[test]
+fn the_leave_question_says_another_sections_save_is_still_out() {
+    let snap = loaded(false);
+    // Speed is saved as loaded, so it is not dirty while its save is out.
+    let mut model = open_speed(&snap);
+    assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
+    press(&mut model, &snap, KeyCode::Tab);
+    press(&mut model, &snap, KeyCode::Up);
+    press(&mut model, &snap, KeyCode::Tab);
+    replace_field(&mut model, &snap, &dir("elsewhere").display().to_string());
+    press(&mut model, &snap, KeyCode::Esc);
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(
+        text.contains(
+            "You have unsaved changes in Downloads. The save in Speed is still waiting for its answer."
+        ),
+        "{text}"
+    );
+    // `s` sends nothing while Speed's save is out, and the line says why.
+    assert!(model.handle_key(letter('s'), &snap).is_empty());
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(
+        text.contains(
+            "You have unsaved changes in Downloads. The save in Speed is still waiting for its answer."
+        ),
+        "{text}"
+    );
+    // Speed's answer ends the wait: the line loses its second sentence.
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(
+        text.contains("You have unsaved changes in Downloads."),
+        "{text}"
+    );
+    assert!(!text.contains("still waiting"), "{text}");
+    // And `s` now saves Downloads.
+    let actions = model.handle_key(letter('s'), &snap);
+    match actions.as_slice() {
+        [
+            Action::Command(Command::Settings(SettingsCommand::Save(SettingsChange::Downloads(_)))),
+        ] => {}
+        other => panic!("expected the downloads save, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_leave_question_for_the_sections_own_save_says_nothing_more() {
+    let snap = loaded(false);
+    let mut model = open_speed(&snap);
+    replace_field(&mut model, &snap, "64");
+    assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
+    press(&mut model, &snap, KeyCode::Esc);
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(
+        text.contains("You have unsaved changes in Speed."),
+        "{text}"
+    );
+    assert!(!text.contains("still waiting"), "{text}");
+}
+
+#[test]
 fn a_late_answer_after_the_timeout_is_not_taken_for_the_next_save() {
     let snap = loaded(false);
     let mut model = open_speed(&snap);

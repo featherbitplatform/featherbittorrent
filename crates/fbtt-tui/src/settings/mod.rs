@@ -3222,10 +3222,18 @@ impl SettingsScreen {
         }
     }
 
-    /// The unsaved-changes question's text, when it is being asked.
+    /// The unsaved-changes question's text, when it is being asked. While a save of another section is
+    /// out, `Save changes` sends nothing (see [`Self::save`]), and the line says so.
     pub(crate) fn question(&self) -> Option<String> {
-        self.confirm
-            .map(|_| format!("You have unsaved changes in {}.", self.section.title()))
+        self.confirm?;
+        let open = self.section.title();
+        match &self.in_flight {
+            Some(flight) if flight.section != self.section => Some(format!(
+                "You have unsaved changes in {open}. The save in {} is still waiting for its answer.",
+                flight.section.title()
+            )),
+            _ => Some(format!("You have unsaved changes in {open}.")),
+        }
     }
 }
 
