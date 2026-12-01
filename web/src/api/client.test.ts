@@ -647,6 +647,61 @@ it('save_seeding_puts_the_whole_section', async () => {
   expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
 })
 
+it('save_connection_puts_the_flat_section', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  const change = {
+    listen_port: 51413,
+    random_port: false,
+    upnp: true,
+    natpmp: false,
+    max_connections: 200,
+    max_connections_per_torrent: 50,
+    encryption: 'forced',
+    port_in_use: 1,
+    incoming_off_for_proxy: true,
+  } as unknown as Parameters<typeof client.saveConnection>[0]
+  await client.saveConnection(change)
+  expect([seen[0].method, seen[0].url]).toEqual(['PUT', '/api/v1/settings/connection'])
+  expect(JSON.parse(String(seen[0].body))).toStrictEqual({
+    listen_port: 51413,
+    random_port: false,
+    upnp: true,
+    natpmp: false,
+    max_connections: 200,
+    max_connections_per_torrent: 50,
+    encryption: 'forced',
+  })
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+})
+
+it('save_privacy_puts_every_key', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  const change = {
+    dht: false,
+    pex: true,
+    lsd: true,
+    interface: null,
+    blocklist: null,
+    forced_off: { dht: true, pex: false, lsd: false },
+    interfaces: ['en0'],
+  } as unknown as Parameters<typeof client.savePrivacy>[0]
+  await client.savePrivacy(change)
+  expect([seen[0].method, seen[0].url]).toEqual(['PUT', '/api/v1/settings/privacy'])
+  // The nulls are sent as keys: the route refuses a body that leaves one out, and any key it does not know.
+  expect(JSON.parse(String(seen[0].body))).toStrictEqual({ dht: false, pex: true, lsd: true, interface: null, blocklist: null })
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+})
+
+it('update_blocklist_posts_and_interfaces_reads', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  await client.updateBlocklist()
+  expect([seen[0].method, seen[0].url]).toEqual(['POST', '/api/v1/settings/blocklist/update'])
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+  const listed = clientFor(200, '[{"name":"wg0","addresses":["10.0.0.2"]}]')
+  expect(await listed.client.interfaces()).toEqual([{ name: 'wg0', addresses: ['10.0.0.2'] }])
+  expect([listed.seen[0].method, listed.seen[0].url]).toEqual(['GET', '/api/v1/settings/interfaces'])
+})
+
 it('set_alt_speed_active_sends_the_switch_only', async () => {
   const { seen, client } = clientFor(200, SETTINGS_ANSWER)
   await client.setAltSpeedActive(true)

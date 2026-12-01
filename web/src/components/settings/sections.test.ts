@@ -19,12 +19,12 @@ const ids = (desktop: boolean, built: ReadonlySet<SectionId> = BUILT_SECTIONS) =
 it('visible_sections_browser_has_no_this_app_group', () => {
   const sections = visibleSections({ desktop: false, built: BUILT_SECTIONS })
   expect(sections.some((s) => s.group === 'This app')).toBe(false)
-  expect(sections.map((s) => s.id)).toEqual(['downloads', 'speed', 'proxy', 'seeding', 'devices', 'shortcuts'])
+  expect(sections.map((s) => s.id)).toEqual(['downloads', 'speed', 'proxy', 'seeding', 'connection', 'privacy', 'devices', 'shortcuts'])
 })
 
 it('visible_sections_desktop_order', () => {
   expect(ids(true)).toEqual([
-    'downloads', 'speed', 'proxy', 'seeding', 'devices', 'shortcuts', 'window', 'serving', 'instances',
+    'downloads', 'speed', 'proxy', 'seeding', 'connection', 'privacy', 'devices', 'shortcuts', 'window', 'serving', 'instances',
   ])
 })
 
@@ -48,6 +48,19 @@ it('seeding_is_listed_after_proxy', () => {
   expect(ids.indexOf('seeding')).toBe(ids.indexOf('proxy') + 1)
   expect(ids.indexOf('seeding')).toBeLessThan(ids.indexOf('devices'))
   expect(resolveSection('seeding', v)).toBe('seeding')
+})
+
+it('sections_are_listed_in_order', () => {
+  const v = visibleSections({ desktop: false, built: BUILT_SECTIONS })
+  expect(v.map((s) => s.id)).toEqual([
+    'downloads', 'speed', 'proxy', 'seeding', 'connection', 'privacy', 'devices', 'shortcuts',
+  ])
+  expect(v.filter((s) => s.id === 'connection' || s.id === 'privacy').map((s) => [s.title, s.group])).toEqual([
+    ['Connection', 'Torrents'],
+    ['Privacy', 'Torrents'],
+  ])
+  expect(resolveSection('connection', v)).toBe('connection')
+  expect(resolveSection('privacy', v)).toBe('privacy')
 })
 
 it('unbuilt_sections_are_not_listed', () => {

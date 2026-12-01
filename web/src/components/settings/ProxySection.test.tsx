@@ -8,7 +8,10 @@
  */
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ReactNode } from 'react'
 import ProxySection from './ProxySection'
+import { SectionDirtyContext } from './useSectionDirty'
+import type { DirtyEntry } from './useSectionDirty'
 import { ApiError } from '../../api/client'
 import type { Api, ProductSettings, ProxyChange, ProxyHealth, ProxySettings } from '../../api/client'
 
@@ -50,12 +53,13 @@ function make(proxy: ProxySettings, health: ProxyHealth = { state: 'ok' }) {
         proxy: { ...proxy, type: change.type, host: change.host, port: change.port },
       }),
   )
+  const settings = vi.fn((): Promise<ProductSettings> => Promise.resolve({ speed: SPEED, downloads: DOWNLOADS, proxy }))
   const client = {
-    settings: () => Promise.resolve({ speed: SPEED, downloads: DOWNLOADS, proxy }),
+    settings,
     proxyState: () => Promise.resolve(health),
     saveProxy,
   } as unknown as Api
-  return { client, saveProxy }
+  return { client, saveProxy, settings }
 }
 
 const field = (name: string) => screen.getByLabelText(name) as HTMLInputElement
@@ -203,6 +207,40 @@ describe('the form', () => {
     expect((await screen.findByRole('alert')).textContent).toBe('A proxy login needs a user name.')
     expect(field('User name').value).toBe('')
     expect(client).toBeTruthy()
+  })
+})
+
+describe('a proxy the engine could not apply yet', () => {
+  it('a_saved_but_not_applied_proxy_is_shown_as_saved', async () => {
+    const made = make(SET)
+    let entry: (() => DirtyEntry) | null = null
+    const registry = { register: (next: (() => DirtyEntry) | null) => void (entry = next) }
+    const Wrap = ({ children }: { children: ReactNode }) => (
+      <SectionDirtyContext.Provider value={registry}>{children}</SectionDirtyContext.Provider>
+    )
+    render(<ProxySection client={made.client} />, { wrapper: Wrap })
+    await screen.findByLabelText('Proxy type')
+    const line = "Saved, but the engine could not apply it yet, so it sends nothing until it can. The engine's reason: no route"
+    made.saveProxy.mockRejectedValueOnce(new ApiError(500, 'interface_not_applied', line))
+    made.settings.mockResolvedValue({
+      speed: SPEED,
+      downloads: DOWNLOADS,
+      proxy: { ...SET, host: 'other.example', port: 1081 },
+    })
+    type('Host', 'other.example')
+    type('Port', '1081')
+    type('Password', 'hunter2')
+    save()
+    expect(await screen.findByText(line)).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
+    await waitFor(() => expect(made.settings).toHaveBeenCalledTimes(2))
+    expect(field('Host').value).toBe('other.example')
+    expect(field('Port').value).toBe('1081')
+    // Emptied as after any save, with the stored one shown as saved.
+    expect(field('Password').value).toBe('')
+    await waitFor(() => expect(field('Password').placeholder).toBe('saved'))
+    expect(entry!().dirty).toBe(false)
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false)
   })
 })
 

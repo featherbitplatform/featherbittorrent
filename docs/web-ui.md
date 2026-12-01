@@ -243,7 +243,7 @@ creates parent folders, and a name that already exists is refused. The server al
 The `Settings` button in the header opens the Settings page; `Back to torrents` stays at the top of it and
 returns to the list, and so does the browser's back button or a phone's back gesture.
 
-The page shows one section at a time. A list of sections is on the left, in groups: `Torrents` (Downloads, Speed, Proxy, Seeding),
+The page shows one section at a time. A list of sections is on the left, in groups: `Torrents` (Downloads, Speed, Proxy, Seeding, Connection, Privacy),
 `Access` (Devices, Keyboard shortcuts) and, in the desktop app only, `This app` (Window, Serve the web UI,
 Instances). Pick a section with a click, `Enter` or `Space` and its heading is focused; the arrow keys (`Home` and
 `End` go to the first and last) move through the list and open each section as they go, but keep the focus
@@ -317,7 +317,9 @@ keychain the section adds `This system has no keychain, so the proxy password is
 A proxy that cannot be reached, or that refuses the login, is said at the top of the section (`Can't reach the proxy`, with the
 reason) and in a button in the header of the torrent list that opens this section. `This proxy does not relay UDP, so the DHT and
 UDP trackers are off` is shown when the proxy answers TCP only. When the server refuses a change, its reason is shown under the
-form and what you typed is kept. A server older than the proxy setting says `This server is too old to change its settings
+form and what you typed is kept. On an engine bound to a network interface that cannot take the new proxy yet, the save is
+kept: the section shows the server's line (`Saved, but ...`), the form shows what was saved, and nothing is sent until the
+engine can apply it. A server older than the proxy setting says `This server is too old to change its settings
 here. Update it to change them.`
 
 ### Seeding
@@ -334,6 +336,61 @@ A field that is not a plain number is refused in the form, with nothing sent and
 a number from 0 to 9999.` and `The seeding time must be from 1 to 525600 minutes.` A refusal the server gives is shown
 under the form with the server's own words and what you typed is kept. A server older than the seeding setting says
 `This server is too old to change its settings here. Update it to change them.`
+
+### Connection
+
+`Listening port` is the port the engine listens on for incoming peers, a number from 1 to 65535. With `Use a random port on each
+start` on, each start draws a port from 49152 to 65535 instead and the field keeps the port you wrote; turning it on takes effect at
+the next start, turning it off moves the engine to `Listening port` at once. When the engine listens on another port than the one
+saved, the section says `Port in use now: <N>` under the field. `Forward the port with UPnP` and `Forward the port with NAT-PMP`
+ask the router to forward that port. `Maximum connections` is the number of peers across all torrents, from 2 to 10000, and
+`Maximum connections per torrent` the number for one torrent, from 1 to the maximum. `Encryption` is `Preferred` (try an encrypted
+connection and fall back to a plain one), `Forced` (encrypted connections only) or `Disabled`. While a proxy is set the section
+says `While a proxy is set, incoming connections and port forwarding are off.`, and they stay off whatever the switches say.
+
+`Save` applies the section to the running engine without a restart and writes it to the server's `config.yaml`. A number that is
+not a plain whole number in its range is refused in the form with nothing sent: `The port must be a number from 1 to 65535.`,
+`Maximum connections must be from 2 to 10000.` or `Connections per torrent must be from 1 to the maximum connections.` A port
+the engine cannot listen on is refused by the server with `Can't listen on port <N>: <reason>`, and the engine keeps the port it
+had. A refusal the server gives is shown under the form with the server's own words and what you typed is kept. A server older
+than the connection settings says `This server is too old to change its settings here. Update it to change them.`
+
+### Privacy
+
+`DHT`, `Peer exchange` and `Local peer discovery` are the three ways the engine finds peers besides trackers. A switch that
+something else keeps off is shown off, cannot be changed, and says why beside it. `Off while a proxy is set` is said only for
+a switch a proxy turns off: local peer discovery under any proxy, and the DHT under an HTTP proxy or a SOCKS5 proxy that does
+not relay UDP; a proxy never turns off peer exchange. `Off while a network interface is set` is said for local peer discovery
+with no proxy set, since it does not run while traffic is bound to an interface. Every other switch kept off says `Off for
+this run`: the running engine has it off for another reason, a debug run started with `--offline` until the server stops,
+any other reason until the section is saved again. What you saved comes back when the reason goes away, and
+saving the section keeps it.
+
+`Network interface` is `Any` or one of the interfaces the engine's machine has, for a VPN for example. The line under it says
+`Traffic leaves only through this interface. Names are still looked up by the system.`: the engine sends only from that
+interface's addresses, the system's routing still decides where a packet goes, and host names are still resolved by the system's
+own resolver. While the interface is missing or down nothing is sent at all, never through another interface, and the section
+says `Waiting for <interface>: no traffic until it is back`. A saved interface that is away stays selected: saving the other
+privacy settings keeps it, and no traffic flows until it is back. Choosing `Any` and saving unbinds. A name that is not the
+saved one and is not on the engine's machine is refused.
+
+`Blocklist` takes `File or web address`: an absolute file path on the server (inside the folders it allows) or an `http` or
+`https` address, or an empty field for none. Anything else is refused in the form with `Write a file path or an http or https
+address.`, and a file outside the allowed folders by the server with `Choose a file inside the server's allowed folders.`
+Peers whose address is in the list are refused. The section shows `<N> ranges blocked` and `<N> lines skipped` for the list in
+force, and `Can't load the blocklist: <reason>` when the last load failed (the previous list then stays in force). The list is
+loaded when the section is saved with a new source, which happens after the save answers, so the section reads the settings
+again every 2 seconds until the counts change, for at most about a minute. `Update now` loads the saved source again. The
+button answers once the load is done or after at most 10 seconds, so for a slow web address the counts can appear some seconds
+after it answers: the section keeps reading the settings the same way until they change. [docs/server.md](server.md) has the
+formats and limits a list may have.
+
+`Save` applies the section to the running engine without a restart and writes it to the server's `config.yaml`. When the
+engine cannot use a new interface yet, the save is kept, the section shows the server's line saying nothing is sent until it
+can, and the form shows what was saved. The same holds when the server answers that the interface was bound and saved but the
+engine did not take all of the change (its line starts with `Saved and bound`). A server older than the privacy settings says
+`This server is too old to change its settings here. Update it to change them.`, and one older than `Update now` says it in
+place of that button only.
 
 ### Devices
 
