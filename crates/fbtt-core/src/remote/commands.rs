@@ -501,8 +501,14 @@ impl Backend {
         let request = self.api.post("/api/v1/settings/blocklist/update");
         match self.api.json::<map::SettingsDto>(request).await {
             Ok(dto) => self.loaded_view(dto),
-            Err(ApiError::NotFound(_)) => self.notify(Notice::Error(TOO_OLD.to_owned())),
-            Err(problem) => self.notify(problem.notice()),
+            Err(ApiError::NotFound(_)) => {
+                self.notify(Notice::Error(crate::blocklist::update_failed(TOO_OLD)))
+            }
+            Err(problem) => self.notify(match problem.notice() {
+                Notice::Error(line) => Notice::Error(crate::blocklist::update_failed(&line)),
+                // A refused sign-in is about the connection, not the update: it goes on as it is.
+                other => other,
+            }),
         }
     }
 

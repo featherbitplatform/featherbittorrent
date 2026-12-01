@@ -3166,6 +3166,15 @@ impl SettingsScreen {
     /// a line about another torrent is not about this form. A refused Load is shown where the loading
     /// line was.
     pub(crate) fn on_notice(&mut self, notice: &Notice, now: Instant) -> NoticeAnswer {
+        // A failed `Update now` says so itself. It is never a save's answer, whether a save is out, was
+        // given up on, or neither: it goes to Privacy's line and nothing else moves.
+        if let Notice::Error(text) = notice
+            && fbtt_core::blocklist::is_update_failure(text)
+        {
+            self.update_sent = None;
+            self.refuse(TuiSection::Privacy, text.clone());
+            return NoticeAnswer::stay();
+        }
         // An answer to a send that was given up on is not about the one that is out now.
         let answer = matches!(notice, Notice::Error(_) | Notice::SignInRefused(_))
             || matches!(notice, Notice::Info(text) if text == SAVED);

@@ -4407,6 +4407,53 @@ fn a_refusal_while_a_save_and_an_update_are_out_is_the_saves() {
 }
 
 #[test]
+fn an_update_failure_while_a_save_is_out_is_not_the_saves() {
+    let snap = with_privacy(privacy_view());
+    let mut model = open_privacy(&snap);
+    press(&mut model, &snap, KeyCode::Char(' '));
+    down(&mut model, &snap, 5);
+    let actions = press(&mut model, &snap, KeyCode::Enter);
+    assert_eq!(actions, vec![Action::Command(Command::UpdateBlocklist)]);
+    assert!(!privacy_change(&model.handle_key(ctrl_s(), &snap)).dht);
+    let line = fbtt_core::blocklist::update_failed("the list could not be read");
+    let _ = model.push_notice(Notice::Error(line.clone()), Instant::now());
+    let text = Screen::new(&model, &snap, 160, 40).text();
+    assert!(text.contains(&line), "{text}");
+    assert!(text.contains("Peer exchange"), "{text}");
+    assert!(
+        model.handle_key(ctrl_s(), &snap).is_empty(),
+        "the update's failure ended the save"
+    );
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    assert!(
+        !is_dirty(&mut model, &snap),
+        "the save's own answer was not taken"
+    );
+}
+
+#[test]
+fn an_update_failure_is_not_the_answer_of_a_discarded_save() {
+    let snap = loaded(false);
+    let mut model = open_speed(&snap);
+    discard_with_a_save_out(&mut model, &snap);
+    let _ = model.push_notice(
+        Notice::Error(fbtt_core::blocklist::update_failed("x")),
+        Instant::now(),
+    );
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Tab);
+    replace_field(&mut model, &snap, "66");
+    assert_eq!(model.handle_key(ctrl_s(), &snap).len(), 1);
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    assert!(
+        is_dirty(&mut model, &snap),
+        "the update's failure used up the discarded save's place"
+    );
+    let _ = model.push_notice(Notice::Info("Saved.".to_string()), Instant::now());
+    assert!(!is_dirty(&mut model, &snap));
+}
+
+#[test]
 fn a_too_old_answer_for_another_section_does_not_stop_the_typing() {
     let snap = with_privacy(privacy_view());
     // Connection is saved as loaded, so the cursor can leave it while the save is out.
