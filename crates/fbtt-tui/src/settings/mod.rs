@@ -16,10 +16,12 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fbtt_core::proxy::ProxyHealth;
 use fbtt_core::{
-    AltSpeedConfig, ClockTime, Command, Day, DownloadsChange, DownloadsView, LiveLimits, Notice,
-    OnCompleteSet, PasswordChange, PasswordStorage, ProxyChange, ProxyType, ProxyView, Schedule,
-    SeedAction, SeedingConfig, SettingsChange, SettingsCommand, SettingsProblem, SettingsState,
-    SettingsView, Snapshot, validate_alt_speed, validate_seeding,
+    AltSpeedConfig, BlocklistState, ClockTime, Command, ConnectionChange, ConnectionView, Day,
+    DownloadsChange, DownloadsView, Encryption, ForcedOff, LiveLimits, Notice, OnCompleteSet,
+    PasswordChange, PasswordStorage, PrivacyConfig, PrivacyView, ProxyChange, ProxyType, ProxyView,
+    Schedule, SeedAction, SeedingConfig, SettingsChange, SettingsCommand, SettingsProblem,
+    SettingsState, SettingsView, Snapshot, validate_alt_speed, validate_blocklist_source,
+    validate_connection, validate_seeding,
 };
 
 use crate::modal::{Input, Masked, type_into, type_into_masked};
@@ -41,14 +43,20 @@ pub enum TuiSection {
     Proxy,
     /// The seeding limits and the action taken when one is reached.
     Seeding,
+    /// The listening port, port forwarding, the two peer limits and encryption.
+    Connection,
+    /// The discovery switches, the network interface and the blocklist.
+    Privacy,
 }
 
 /// Every section, top to bottom.
-pub(crate) const SECTIONS: [TuiSection; 4] = [
+pub(crate) const SECTIONS: [TuiSection; 6] = [
     TuiSection::Downloads,
     TuiSection::Speed,
     TuiSection::Proxy,
     TuiSection::Seeding,
+    TuiSection::Connection,
+    TuiSection::Privacy,
 ];
 
 /// What the proxy section says when the host is empty.
@@ -69,6 +77,18 @@ pub(crate) const UDP_LINE: &str =
 /// What the seeding section says about the limits.
 pub(crate) const SEEDING_HELP: &str =
     "Limits apply to queued torrents, not to ones you started by force.";
+/// What the connection section says while a proxy keeps incoming connections off.
+pub(crate) const INCOMING_OFF_NOTE: &str =
+    "While a proxy is set, incoming connections and port forwarding are off.";
+/// What the interface row says about the binding.
+pub(crate) const INTERFACE_HELP: &str =
+    "Traffic leaves only through this interface. Names are still looked up by the system.";
+/// Beside a privacy switch the proxy rule keeps off.
+pub(crate) const OFF_FOR_PROXY: &str = "Off while a proxy is set";
+/// Beside local peer discovery while an interface binding keeps it off and no proxy is set.
+pub(crate) const OFF_FOR_INTERFACE: &str = "Off while a network interface is set";
+/// Beside a switch kept off by anything else (a `serve --offline` run), which names no proxy.
+pub(crate) const OFF_THIS_RUN: &str = "Off for this run";
 
 impl TuiSection {
     /// The title the list and the section's heading show.
@@ -78,6 +98,8 @@ impl TuiSection {
             TuiSection::Speed => "Speed",
             TuiSection::Proxy => "Proxy",
             TuiSection::Seeding => "Seeding",
+            TuiSection::Connection => "Connection",
+            TuiSection::Privacy => "Privacy",
         }
     }
 }
@@ -126,6 +148,10 @@ enum SentValues {
     Proxy(ProxyBase, PasswordSent),
     /// The seeding section's texts and the action.
     Seeding(SeedingBase),
+    /// The connection section's texts, switches and encryption.
+    Connection(ConnectionBase),
+    /// The privacy section's switches, interface and blocklist text.
+    Privacy(PrivacyBase),
 }
 
 /// What a notice did to the screen: whether the screen should close, and the command it owes
@@ -161,6 +187,14 @@ impl NoticeAnswer {
         }
     }
 }
+
+/// The sections a server with the settings routes may still lack, newer than the routes themselves:
+/// a save of one answered with [`TOO_OLD`] marks only that section too old.
+const TOO_OLD_ROUTES: [TuiSection; 3] = [
+    TuiSection::Seeding,
+    TuiSection::Connection,
+    TuiSection::Privacy,
+];
 
 /// What a proxy save did with the password, without holding it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1079,6 +1113,436 @@ impl SeedingForm {
     }
 }
 
+/// A whole number as the connection form types it: ASCII digits only, nothing else (no sign, no
+/// point, no exponent). Spaces around it are ignored, as the seeding form ignores them. A number too
+/// big for `u64` is no number.
+fn plain_number(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// One row of the connection section a cursor can stand on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectionRow {
+    Port,
+    RandomPort,
+    Upnp,
+    Natpmp,
+    MaxConnections,
+    MaxPerTorrent,
+    Encryption,
+    Save,
+}
+
+const CONNECTION_ROWS: [ConnectionRow; 8] = [
+    ConnectionRow::Port,
+    ConnectionRow::RandomPort,
+    ConnectionRow::Upnp,
+    ConnectionRow::Natpmp,
+    ConnectionRow::MaxConnections,
+    ConnectionRow::MaxPerTorrent,
+    ConnectionRow::Encryption,
+    ConnectionRow::Save,
+];
+
+/// The connection section as a form was filled with it and as a save carried it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConnectionBase {
+    port: String,
+    random_port: bool,
+    upnp: bool,
+    natpmp: bool,
+    max: String,
+    per: String,
+    encryption: Encryption,
+}
+
+/// The connection section: the port, the forwarding switches, the two peer limits and encryption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConnectionForm {
+    pub(crate) port: Input,
+    pub(crate) random_port: bool,
+    pub(crate) upnp: bool,
+    pub(crate) natpmp: bool,
+    pub(crate) max: Input,
+    pub(crate) per: Input,
+    pub(crate) encryption: Encryption,
+    base: ConnectionBase,
+    /// The port the file holds, as the last view said: `Port in use now` is drawn against it.
+    pub(crate) saved_port: u16,
+    /// What the engine listens on now, as the last view said.
+    pub(crate) port_in_use: Option<u16>,
+    /// The proxy rule keeps incoming connections and forwarding off, as the last view said.
+    pub(crate) incoming_off_for_proxy: bool,
+    /// The row refused last, drawn red.
+    pub(crate) invalid: Option<ConnectionRow>,
+    /// The row the cursor is on, as an index into [`CONNECTION_ROWS`].
+    pub(crate) row: usize,
+}
+
+impl ConnectionForm {
+    fn new(view: &ConnectionView) -> ConnectionForm {
+        let base = ConnectionBase {
+            port: view.listen_port.to_string(),
+            random_port: view.random_port,
+            upnp: view.upnp,
+            natpmp: view.natpmp,
+            max: view.max_connections.to_string(),
+            per: view.max_connections_per_torrent.to_string(),
+            encryption: view.encryption,
+        };
+        ConnectionForm {
+            port: Input::new(base.port.clone()),
+            random_port: base.random_port,
+            upnp: base.upnp,
+            natpmp: base.natpmp,
+            max: Input::new(base.max.clone()),
+            per: Input::new(base.per.clone()),
+            encryption: base.encryption,
+            base,
+            saved_port: view.listen_port,
+            port_in_use: view.port_in_use,
+            incoming_off_for_proxy: view.incoming_off_for_proxy,
+            invalid: None,
+            row: 0,
+        }
+    }
+
+    pub(crate) fn current(&self) -> ConnectionRow {
+        CONNECTION_ROWS[self.row.min(CONNECTION_ROWS.len() - 1)]
+    }
+
+    fn input_mut(&mut self, row: ConnectionRow) -> Option<&mut Input> {
+        match row {
+            ConnectionRow::Port => Some(&mut self.port),
+            ConnectionRow::MaxConnections => Some(&mut self.max),
+            ConnectionRow::MaxPerTorrent => Some(&mut self.per),
+            _ => None,
+        }
+    }
+
+    fn values(&self) -> ConnectionBase {
+        ConnectionBase {
+            port: self.port.text.clone(),
+            random_port: self.random_port,
+            upnp: self.upnp,
+            natpmp: self.natpmp,
+            max: self.max.text.clone(),
+            per: self.per.text.clone(),
+            encryption: self.encryption,
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.values() != self.base
+    }
+
+    fn discard(&mut self) {
+        let base = self.base.clone();
+        self.port = Input::new(base.port);
+        self.random_port = base.random_port;
+        self.upnp = base.upnp;
+        self.natpmp = base.natpmp;
+        self.max = Input::new(base.max);
+        self.per = Input::new(base.per);
+        self.encryption = base.encryption;
+        self.invalid = None;
+    }
+
+    /// The three policies in the order the plan names them, round and round.
+    fn cycle_encryption(&mut self) {
+        self.encryption = match self.encryption {
+            Encryption::Preferred => Encryption::Forced,
+            Encryption::Forced => Encryption::Disabled,
+            Encryption::Disabled => Encryption::Preferred,
+        };
+    }
+
+    fn mark(&mut self, row: ConnectionRow) {
+        self.invalid = Some(row);
+        self.row = CONNECTION_ROWS.iter().position(|r| *r == row).unwrap_or(0);
+    }
+
+    /// The section as a change, or the refusal. The texts must be plain numbers; the ranges are the
+    /// core's own check, so the line is the one the backend would answer with.
+    fn change(&mut self) -> Result<ConnectionChange, &'static str> {
+        let Some(listen_port) = plain_number(&self.port.text).and_then(|n| u16::try_from(n).ok())
+        else {
+            self.mark(ConnectionRow::Port);
+            return Err(SettingsProblem::BadPort.message());
+        };
+        let Some(max_connections) =
+            plain_number(&self.max.text).and_then(|n| usize::try_from(n).ok())
+        else {
+            self.mark(ConnectionRow::MaxConnections);
+            return Err(SettingsProblem::BadMaxConnections.message());
+        };
+        let Some(max_connections_per_torrent) =
+            plain_number(&self.per.text).and_then(|n| usize::try_from(n).ok())
+        else {
+            self.mark(ConnectionRow::MaxPerTorrent);
+            return Err(SettingsProblem::BadMaxPerTorrent.message());
+        };
+        let change = ConnectionChange {
+            listen_port,
+            random_port: self.random_port,
+            upnp: self.upnp,
+            natpmp: self.natpmp,
+            max_connections,
+            max_connections_per_torrent,
+            encryption: self.encryption,
+        };
+        if let Err(problem) = validate_connection(&change) {
+            match problem {
+                SettingsProblem::BadPort => self.mark(ConnectionRow::Port),
+                SettingsProblem::BadMaxConnections => self.mark(ConnectionRow::MaxConnections),
+                SettingsProblem::BadMaxPerTorrent => self.mark(ConnectionRow::MaxPerTorrent),
+                _ => {}
+            }
+            return Err(problem.message());
+        }
+        Ok(change)
+    }
+}
+
+/// One row of the privacy section a cursor can stand on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrivacyRow {
+    Dht,
+    Pex,
+    Lsd,
+    Interface,
+    Blocklist,
+    UpdateNow,
+    Save,
+}
+
+const PRIVACY_ROWS: [PrivacyRow; 7] = [
+    PrivacyRow::Dht,
+    PrivacyRow::Pex,
+    PrivacyRow::Lsd,
+    PrivacyRow::Interface,
+    PrivacyRow::Blocklist,
+    PrivacyRow::UpdateNow,
+    PrivacyRow::Save,
+];
+
+/// The privacy section as a form was filled with it and as a save carried it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrivacyBase {
+    dht: bool,
+    pex: bool,
+    lsd: bool,
+    interface: Option<String>,
+    blocklist: String,
+}
+
+/// The privacy section: the three discovery switches, the interface and the blocklist.
+///
+/// The switches hold the values the file holds; a switch an override keeps off is drawn off and is
+/// not toggled, and its stored value goes back unchanged with the section, so it comes back when the
+/// override goes away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrivacyForm {
+    pub(crate) dht: bool,
+    pub(crate) pex: bool,
+    pub(crate) lsd: bool,
+    /// The interface chosen: `None` is `Any`.
+    pub(crate) interface: Option<String>,
+    pub(crate) blocklist: Input,
+    base: PrivacyBase,
+    /// The switches an override keeps off, as the last view said.
+    pub(crate) forced: ForcedOff,
+    /// The proxy's type, as the last view said, and how it is doing, as the last snapshot said:
+    /// together they say which forced switch the proxy is the reason for.
+    pub(crate) proxy_kind: ProxyType,
+    pub(crate) proxy_health: ProxyHealth,
+    /// The interface the file holds, as the last view said.
+    pub(crate) saved_interface: Option<String>,
+    /// Whether traffic flows through it, as the last view said.
+    pub(crate) interface_up: Option<bool>,
+    /// The names the engine's machine has now.
+    pub(crate) interfaces: Vec<String>,
+    /// How the blocklist did when it was last loaded.
+    pub(crate) state: BlocklistState,
+    /// The row refused last, drawn red.
+    pub(crate) invalid: Option<PrivacyRow>,
+    /// The row the cursor is on, as an index into [`PRIVACY_ROWS`].
+    pub(crate) row: usize,
+}
+
+impl PrivacyForm {
+    fn new(view: &PrivacyView, proxy_kind: ProxyType, proxy_health: ProxyHealth) -> PrivacyForm {
+        let base = PrivacyBase {
+            dht: view.dht,
+            pex: view.pex,
+            lsd: view.lsd,
+            interface: view.interface.clone(),
+            blocklist: view.blocklist.clone().unwrap_or_default(),
+        };
+        PrivacyForm {
+            dht: base.dht,
+            pex: base.pex,
+            lsd: base.lsd,
+            interface: base.interface.clone(),
+            blocklist: Input::new(base.blocklist.clone()),
+            base,
+            forced: view.forced_off,
+            proxy_kind,
+            proxy_health,
+            saved_interface: view.interface.clone(),
+            interface_up: view.interface_up,
+            interfaces: view.interfaces.clone(),
+            state: view.blocklist_state.clone(),
+            invalid: None,
+            row: 0,
+        }
+    }
+
+    /// Takes what the engine says now without touching what is typed.
+    fn follow(&mut self, fresh: &PrivacyForm) {
+        self.forced = fresh.forced;
+        self.proxy_kind = fresh.proxy_kind.clone();
+        self.proxy_health = fresh.proxy_health.clone();
+        self.saved_interface = fresh.saved_interface.clone();
+        self.interface_up = fresh.interface_up;
+        self.interfaces = fresh.interfaces.clone();
+        self.state = fresh.state.clone();
+    }
+
+    pub(crate) fn current(&self) -> PrivacyRow {
+        PRIVACY_ROWS[self.row.min(PRIVACY_ROWS.len() - 1)]
+    }
+
+    fn values(&self) -> PrivacyBase {
+        PrivacyBase {
+            dht: self.dht,
+            pex: self.pex,
+            lsd: self.lsd,
+            interface: self.interface.clone(),
+            blocklist: self.blocklist.text.clone(),
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.values() != self.base
+    }
+
+    fn discard(&mut self) {
+        let base = self.base.clone();
+        self.dht = base.dht;
+        self.pex = base.pex;
+        self.lsd = base.lsd;
+        self.interface = base.interface;
+        self.blocklist = Input::new(base.blocklist);
+        self.invalid = None;
+    }
+
+    /// The choices of the interface row: `Any`, the machine's names, and then the saved name and the
+    /// chosen one when they are not on the machine now. An interface that is away stays a choice, so
+    /// a save never unbinds by accident.
+    pub(crate) fn choices(&self) -> Vec<Option<String>> {
+        let mut choices: Vec<Option<String>> = vec![None];
+        for name in self
+            .interfaces
+            .iter()
+            .chain(self.base.interface.iter())
+            .chain(self.interface.iter())
+        {
+            let choice = Some(name.clone());
+            if !choices.contains(&choice) {
+                choices.push(choice);
+            }
+        }
+        choices
+    }
+
+    fn cycle_interface(&mut self) {
+        let choices = self.choices();
+        let at = choices
+            .iter()
+            .position(|choice| *choice == self.interface)
+            .unwrap_or(0);
+        self.interface = choices[(at + 1) % choices.len()].clone();
+    }
+
+    /// Whether the switch on `row` is kept off by an override.
+    pub(crate) fn forced(&self, row: PrivacyRow) -> bool {
+        match row {
+            PrivacyRow::Dht => self.forced.dht,
+            PrivacyRow::Pex => self.forced.pex,
+            PrivacyRow::Lsd => self.forced.lsd,
+            _ => false,
+        }
+    }
+
+    /// Why the switch on `row` is off, by the core's proxy rule: any proxy turns local peer
+    /// discovery off; the DHT goes off only behind an HTTP proxy or a SOCKS5 proxy that does not
+    /// relay UDP (a type this version does not know runs as SOCKS5); peer exchange is never the
+    /// proxy's doing. An interface binding turns local peer
+    /// discovery off too, and anything else is this run's (`serve --offline`).
+    pub(crate) fn forced_reason(&self, row: PrivacyRow) -> &'static str {
+        let proxy_set = self.proxy_kind != ProxyType::None;
+        match row {
+            PrivacyRow::Dht
+                if self.proxy_kind == ProxyType::Http
+                    || (matches!(self.proxy_kind, ProxyType::Socks5 | ProxyType::Other(_))
+                        && self.proxy_health == ProxyHealth::UdpNotRelayed) =>
+            {
+                OFF_FOR_PROXY
+            }
+            PrivacyRow::Lsd if proxy_set => OFF_FOR_PROXY,
+            PrivacyRow::Lsd if self.saved_interface.is_some() => OFF_FOR_INTERFACE,
+            _ => OFF_THIS_RUN,
+        }
+    }
+
+    /// Flips the switch on the cursor's row, unless an override keeps it off.
+    fn toggle(&mut self) {
+        let row = self.current();
+        if self.forced(row) {
+            return;
+        }
+        match row {
+            PrivacyRow::Dht => self.dht = !self.dht,
+            PrivacyRow::Pex => self.pex = !self.pex,
+            PrivacyRow::Lsd => self.lsd = !self.lsd,
+            _ => {}
+        }
+    }
+
+    fn mark(&mut self, row: PrivacyRow) {
+        self.invalid = Some(row);
+        self.row = PRIVACY_ROWS.iter().position(|r| *r == row).unwrap_or(0);
+    }
+
+    /// The whole section as a change: every field, so saving one never resets another. The
+    /// blocklist field is trimmed, as the number fields are: nothing but spaces is no blocklist, and
+    /// anything else must have a shape a load can use.
+    fn change(&mut self) -> Result<PrivacyConfig, &'static str> {
+        let source = self.blocklist.text.trim();
+        let blocklist = if source.is_empty() {
+            None
+        } else {
+            Some(source.to_string())
+        };
+        if let Err(problem) = validate_blocklist_source(blocklist.as_deref()) {
+            self.mark(PrivacyRow::Blocklist);
+            return Err(problem.message());
+        }
+        Ok(PrivacyConfig {
+            dht: self.dht,
+            pex: self.pex,
+            lsd: self.lsd,
+            interface: self.interface.clone(),
+            blocklist,
+        })
+    }
+}
+
 /// The settings screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsScreen {
@@ -1090,12 +1554,29 @@ pub struct SettingsScreen {
     pub(crate) downloads: DownloadsForm,
     pub(crate) proxy: ProxyForm,
     pub(crate) seeding: SeedingForm,
+    pub(crate) connection: ConnectionForm,
+    pub(crate) privacy: PrivacyForm,
     /// How the proxy is doing, as the last snapshot said.
     pub(crate) health: ProxyHealth,
     /// Whether the proxy values have arrived.
     pub(crate) proxy_loaded: bool,
     /// Whether the seeding values have arrived.
     pub(crate) seeding_loaded: bool,
+    /// Whether the connection values have arrived.
+    pub(crate) connection_loaded: bool,
+    /// Whether the privacy values have arrived.
+    pub(crate) privacy_loaded: bool,
+    /// The sections whose save was answered with the too-old line: this server has the settings
+    /// routes but not that section's, so the section says so and holds nothing unsaved. Only
+    /// sections newer than the settings routes are ever listed (see [`TOO_OLD_ROUTES`]).
+    too_old_sections: Vec<TuiSection>,
+    /// `Update now` went out and its answer, if it has one, has not come back: `Some`, holding the
+    /// first clock reading after the send (`None` until the next tick or notice says what time it is),
+    /// the way [`InFlight::started`] does. Only a failure is answered with a notice; a load that went
+    /// through answers with none, and shows in the next snapshot's blocklist state when that state
+    /// moves. When it does not move, the wait ends after [`SAVE_TIMEOUT`], so a refusal after that is
+    /// never taken for the update's.
+    update_sent: Option<Option<Instant>>,
     /// Whether the downloads values have arrived.
     pub(crate) downloads_loaded: bool,
     /// Whether the speed values have arrived.
@@ -1133,9 +1614,15 @@ impl SettingsScreen {
             downloads: DownloadsForm::new(&empty_downloads()),
             proxy: ProxyForm::new(&empty_proxy()),
             seeding: SeedingForm::new(&SeedingConfig::default()),
+            connection: ConnectionForm::new(&ConnectionView::default()),
+            privacy: PrivacyForm::new(&PrivacyView::default(), ProxyType::None, ProxyHealth::Off),
             health: ProxyHealth::Off,
             proxy_loaded: false,
             seeding_loaded: false,
+            connection_loaded: false,
+            privacy_loaded: false,
+            too_old_sections: Vec::new(),
+            update_sent: None,
             downloads_loaded: false,
             speed_loaded: false,
             unsupported: false,
@@ -1182,6 +1669,7 @@ impl SettingsScreen {
         }
         self.refresh(&snap.settings);
         self.health = snap.proxy.clone();
+        self.privacy.proxy_health = snap.proxy.clone();
         if self.unsupported {
             // `SetLimits` has no acknowledgement: the snapshot that carries the numbers sent is it.
             if let Some(InFlight {
@@ -1252,6 +1740,39 @@ impl SettingsScreen {
             };
         }
         self.seeding_loaded = true;
+        let fresh = ConnectionForm::new(&view.connection);
+        if !self.connection.dirty()
+            && (!self.connection_loaded || fresh.base != self.connection.base)
+        {
+            self.connection = ConnectionForm {
+                row: self.connection.row,
+                ..fresh
+            };
+        } else {
+            // What the engine says now is drawn whatever is being typed.
+            self.connection.saved_port = fresh.saved_port;
+            self.connection.port_in_use = fresh.port_in_use;
+            self.connection.incoming_off_for_proxy = fresh.incoming_off_for_proxy;
+        }
+        self.connection_loaded = true;
+        // A load that went through answers with no notice: the state it left is the answer.
+        if self.privacy_loaded && view.privacy.blocklist_state != self.privacy.state {
+            self.update_sent = None;
+        }
+        let fresh = PrivacyForm::new(
+            &view.privacy,
+            view.proxy.kind.clone(),
+            self.privacy.proxy_health.clone(),
+        );
+        if !self.privacy.dirty() && (!self.privacy_loaded || fresh.base != self.privacy.base) {
+            self.privacy = PrivacyForm {
+                row: self.privacy.row,
+                ..fresh
+            };
+        } else {
+            self.privacy.follow(&fresh);
+        }
+        self.privacy_loaded = true;
         self.load_error = None;
     }
 
@@ -1285,7 +1806,15 @@ impl SettingsScreen {
             TuiSection::Downloads => self.downloads.dirty(),
             TuiSection::Speed => self.speed.dirty(),
             TuiSection::Proxy => self.proxy.dirty(),
-            TuiSection::Seeding => self.seeding.dirty(),
+            TuiSection::Seeding => {
+                !self.section_too_old(TuiSection::Seeding) && self.seeding.dirty()
+            }
+            TuiSection::Connection => {
+                !self.section_too_old(TuiSection::Connection) && self.connection.dirty()
+            }
+            TuiSection::Privacy => {
+                !self.section_too_old(TuiSection::Privacy) && self.privacy.dirty()
+            }
         }
     }
 
@@ -1300,8 +1829,41 @@ impl SettingsScreen {
             TuiSection::Downloads => self.downloads_loaded && !self.unsupported,
             TuiSection::Speed => self.speed_loaded,
             TuiSection::Proxy => self.proxy_loaded && !self.unsupported,
-            TuiSection::Seeding => self.seeding_loaded && !self.unsupported,
+            TuiSection::Seeding => self.seeding_loaded && !self.too_old(),
+            TuiSection::Connection => self.connection_loaded && !self.too_old(),
+            TuiSection::Privacy => self.privacy_loaded && !self.too_old(),
         }
+    }
+
+    /// Whether the open section says the server is too old for it: every section but Speed on a
+    /// server with no settings routes, and Seeding, Connection or Privacy on one that answered their
+    /// save with the too-old line.
+    pub(crate) fn too_old(&self) -> bool {
+        match self.section {
+            TuiSection::Speed => false,
+            section => self.unsupported || self.section_too_old(section),
+        }
+    }
+
+    /// Whether `section`'s save was answered with the too-old line.
+    fn section_too_old(&self, section: TuiSection) -> bool {
+        self.too_old_sections.contains(&section)
+    }
+
+    /// `section`'s save was answered with the too-old line: the section says so in place of its
+    /// fields and holds nothing unsaved, and the keys go back to the list.
+    fn mark_too_old(&mut self, section: TuiSection) {
+        if !self.section_too_old(section) {
+            self.too_old_sections.push(section);
+        }
+        match section {
+            TuiSection::Seeding => self.seeding.discard(),
+            TuiSection::Connection => self.connection.discard(),
+            TuiSection::Privacy => self.privacy.discard(),
+            TuiSection::Downloads | TuiSection::Speed | TuiSection::Proxy => {}
+        }
+        self.editing = false;
+        self.focus = Focus::List;
     }
 
     /// Applies one press.
@@ -1389,6 +1951,8 @@ impl SettingsScreen {
             TuiSection::Speed => self.speed.discard(),
             TuiSection::Proxy => self.proxy.discard(),
             TuiSection::Seeding => self.seeding.discard(),
+            TuiSection::Connection => self.connection.discard(),
+            TuiSection::Privacy => self.privacy.discard(),
         }
     }
 
@@ -1443,6 +2007,8 @@ impl SettingsScreen {
             TuiSection::Speed => self.speed.rows().len(),
             TuiSection::Proxy => self.proxy.rows().len(),
             TuiSection::Seeding => self.seeding.rows().len(),
+            TuiSection::Connection => CONNECTION_ROWS.len(),
+            TuiSection::Privacy => PRIVACY_ROWS.len(),
         }
     }
 
@@ -1452,6 +2018,8 @@ impl SettingsScreen {
             TuiSection::Speed => &mut self.speed.row,
             TuiSection::Proxy => &mut self.proxy.row,
             TuiSection::Seeding => &mut self.seeding.row,
+            TuiSection::Connection => &mut self.connection.row,
+            TuiSection::Privacy => &mut self.privacy.row,
         }
     }
 
@@ -1476,15 +2044,18 @@ impl SettingsScreen {
                 ScreenAnswer::Stay
             }
             KeyCode::Esc => self.request(Pending::Leave),
+            KeyCode::Char(' ') if self.on_update_now() => self.update_now(),
             KeyCode::Char(' ') => {
                 self.toggle();
                 ScreenAnswer::Stay
             }
-            KeyCode::Left | KeyCode::Right if self.on_proxy_type() || self.on_seeding_action() => {
-                if self.section == TuiSection::Proxy {
-                    self.proxy.cycle_kind();
-                } else {
-                    self.seeding.cycle_action();
+            KeyCode::Left | KeyCode::Right if self.on_choice() => {
+                match self.section {
+                    TuiSection::Proxy => self.proxy.cycle_kind(),
+                    TuiSection::Seeding => self.seeding.cycle_action(),
+                    TuiSection::Connection => self.connection.cycle_encryption(),
+                    TuiSection::Privacy => self.privacy.cycle_interface(),
+                    TuiSection::Downloads | TuiSection::Speed => {}
                 }
                 self.error = None;
                 ScreenAnswer::Stay
@@ -1502,6 +2073,32 @@ impl SettingsScreen {
     /// Whether the cursor is on the seeding action.
     fn on_seeding_action(&self) -> bool {
         self.section == TuiSection::Seeding && self.seeding.current() == SeedingRow::Action
+    }
+
+    /// Whether the cursor is on a row Left and Right cycle through: the proxy type, the seeding
+    /// action, the encryption policy or the network interface.
+    pub(crate) fn on_choice(&self) -> bool {
+        self.on_proxy_type()
+            || self.on_seeding_action()
+            || (self.section == TuiSection::Connection
+                && self.connection.current() == ConnectionRow::Encryption)
+            || (self.section == TuiSection::Privacy
+                && self.privacy.current() == PrivacyRow::Interface)
+    }
+
+    /// Whether the cursor is on `Update now`.
+    pub(crate) fn on_update_now(&self) -> bool {
+        self.section == TuiSection::Privacy && self.privacy.current() == PrivacyRow::UpdateNow
+    }
+
+    /// `Update now`: loads the saved blocklist source again. It does not save the form, and while a
+    /// save is out it does nothing, so its answer can never be taken for the save's.
+    fn update_now(&mut self) -> ScreenAnswer {
+        if self.in_flight.is_some() {
+            return ScreenAnswer::Stay;
+        }
+        self.update_sent = Some(None);
+        ScreenAnswer::Send(Command::UpdateBlocklist)
     }
 
     /// Space: flips the switch when the cursor is on it, or the proxy type or `Clear password`.
@@ -1540,6 +2137,25 @@ impl SettingsScreen {
             self.seeding.cycle_action();
             self.error = None;
         }
+        if self.section == TuiSection::Connection {
+            let form = &mut self.connection;
+            match form.current() {
+                ConnectionRow::RandomPort => form.random_port = !form.random_port,
+                ConnectionRow::Upnp => form.upnp = !form.upnp,
+                ConnectionRow::Natpmp => form.natpmp = !form.natpmp,
+                ConnectionRow::Encryption => form.cycle_encryption(),
+                _ => return,
+            }
+            self.error = None;
+        }
+        if self.section == TuiSection::Privacy {
+            match self.privacy.current() {
+                PrivacyRow::Dht | PrivacyRow::Pex | PrivacyRow::Lsd => self.privacy.toggle(),
+                PrivacyRow::Interface => self.privacy.cycle_interface(),
+                _ => return,
+            }
+            self.error = None;
+        }
     }
 
     /// Chooses `Clear password`: the stored password is removed with the next save.
@@ -1571,6 +2187,20 @@ impl SettingsScreen {
                 SeedingRow::Save => return self.save(None),
                 SeedingRow::Action => self.toggle(),
                 _ => self.editing = true,
+            },
+            TuiSection::Connection => match self.connection.current() {
+                ConnectionRow::Save => return self.save(None),
+                ConnectionRow::Port
+                | ConnectionRow::MaxConnections
+                | ConnectionRow::MaxPerTorrent => self.editing = true,
+                _ => self.toggle(),
+            },
+            TuiSection::Privacy => match self.privacy.current() {
+                PrivacyRow::Save => return self.save(None),
+                // Loads the saved source again; it does not save the form.
+                PrivacyRow::UpdateNow => return self.update_now(),
+                PrivacyRow::Blocklist => self.editing = true,
+                _ => self.toggle(),
             },
         }
         ScreenAnswer::Stay
@@ -1632,6 +2262,26 @@ impl SettingsScreen {
                             .is_some_and(|field| type_into(field, key));
                         if typed && self.seeding.invalid == Some(row) {
                             self.seeding.invalid = None;
+                        }
+                        typed
+                    }
+                    TuiSection::Connection => {
+                        let row = self.connection.current();
+                        let typed = self
+                            .connection
+                            .input_mut(row)
+                            .is_some_and(|field| type_into(field, key));
+                        if typed && self.connection.invalid == Some(row) {
+                            self.connection.invalid = None;
+                        }
+                        typed
+                    }
+                    TuiSection::Privacy => {
+                        let row = self.privacy.current();
+                        let typed = row == PrivacyRow::Blocklist
+                            && type_into(&mut self.privacy.blocklist, key);
+                        if typed && self.privacy.invalid == Some(row) {
+                            self.privacy.invalid = None;
                         }
                         typed
                     }
@@ -1759,6 +2409,38 @@ impl SettingsScreen {
                     }
                 }
             }
+            TuiSection::Connection => {
+                if !self.section_ready() {
+                    return ScreenAnswer::Stay;
+                }
+                match self.connection.change() {
+                    Ok(change) => (
+                        Command::Settings(SettingsCommand::Save(SettingsChange::Connection(
+                            change,
+                        ))),
+                        SentValues::Connection(self.connection.values()),
+                    ),
+                    Err(refusal) => {
+                        self.error = Some(refusal.to_string());
+                        return ScreenAnswer::Stay;
+                    }
+                }
+            }
+            TuiSection::Privacy => {
+                if !self.section_ready() {
+                    return ScreenAnswer::Stay;
+                }
+                match self.privacy.change() {
+                    Ok(change) => (
+                        Command::Settings(SettingsCommand::Save(SettingsChange::Privacy(change))),
+                        SentValues::Privacy(self.privacy.values()),
+                    ),
+                    Err(refusal) => {
+                        self.error = Some(refusal.to_string());
+                        return ScreenAnswer::Stay;
+                    }
+                }
+            }
         };
         self.in_flight = Some(InFlight {
             section: self.section,
@@ -1798,6 +2480,8 @@ impl SettingsScreen {
                 }
             }
             SentValues::Seeding(base) => self.seeding.base = base,
+            SentValues::Connection(base) => self.connection.base = base,
+            SentValues::Privacy(base) => self.privacy.base = base,
         }
         // The normal half was answered well: the alternative half, if it is still dirty, goes out
         // now, and the screen does not close until it has been answered too.
@@ -1831,6 +2515,8 @@ impl SettingsScreen {
             TuiSection::Speed => !self.speed.dirty(),
             TuiSection::Proxy => !self.proxy.dirty(),
             TuiSection::Seeding => !self.seeding.dirty(),
+            TuiSection::Connection => !self.connection.dirty(),
+            TuiSection::Privacy => !self.privacy.dirty(),
         };
         match pending {
             Some(Pending::Leave) if clean => return NoticeAnswer::close(),
@@ -1846,6 +2532,7 @@ impl SettingsScreen {
     /// says so and frees the Save row; the form stays as typed, still unsaved.
     pub(crate) fn tick(&mut self, now: Instant) {
         self.settle_abandoned(now);
+        self.settle_update(now);
         let Some(flight) = self.in_flight.as_mut() else {
             return;
         };
@@ -1853,6 +2540,18 @@ impl SettingsScreen {
         if now.saturating_duration_since(started) >= SAVE_TIMEOUT {
             self.abandon_save(false);
             self.error = Some(NO_ANSWER.to_string());
+        }
+    }
+
+    /// Starts the clock on an `Update now` that is waited on, and stops waiting once it has gone
+    /// [`SAVE_TIMEOUT`] without a refusal: an update that went through silently is not waited on for
+    /// ever.
+    fn settle_update(&mut self, now: Instant) {
+        if let Some(started) = self.update_sent.as_mut() {
+            let started = *started.get_or_insert(now);
+            if now.saturating_duration_since(started) >= SAVE_TIMEOUT {
+                self.update_sent = None;
+            }
         }
     }
 
@@ -1875,12 +2574,29 @@ impl SettingsScreen {
             self.abandoned.remove(0);
             return NoticeAnswer::stay();
         }
+        // `Update now` is never sent while a save is out, and answers come back in send order: while
+        // it waits, the first refusal is its, even when a save went out after it. It is shown on the
+        // line a refusal goes to and nothing else: no section is marked too old, no edit is lost, and
+        // the save keeps waiting for its own answer.
+        //
+        // No line of information is ever the update's (neither backend sends one for it), so only a
+        // refusal, the blocklist state moving, or the timeout in `tick` ends the wait.
+        self.settle_update(now);
+        if self.update_sent.is_some()
+            && let Notice::Error(text) | Notice::SignInRefused(text) = notice
+        {
+            self.update_sent = None;
+            self.error = Some(text.clone());
+            return NoticeAnswer::stay();
+        }
         if self.in_flight.is_none() {
             if let Notice::Error(text) = notice
                 && !self.speed_loaded
                 && !self.proxy_loaded
                 && !self.downloads_loaded
                 && !self.seeding_loaded
+                && !self.connection_loaded
+                && !self.privacy_loaded
                 && !self.unsupported
             {
                 self.load_error = Some(text.clone());
@@ -1890,7 +2606,16 @@ impl SettingsScreen {
         match notice {
             Notice::Info(text) if text == SAVED => self.complete_save(),
             Notice::Error(text) | Notice::SignInRefused(text) => {
-                self.in_flight = None;
+                let flight = self.in_flight.take();
+                // A server with the settings routes but not this section's answers its save with the
+                // too-old line: the section says so in place of its fields, and holds nothing unsaved.
+                if let Some(section) = flight.map(|flight| flight.section)
+                    && text == TOO_OLD
+                    && TOO_OLD_ROUTES.contains(&section)
+                {
+                    self.mark_too_old(section);
+                    return NoticeAnswer::stay();
+                }
                 self.error = Some(text.clone());
                 NoticeAnswer::stay()
             }
