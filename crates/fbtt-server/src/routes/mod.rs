@@ -1813,7 +1813,7 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
         // source, saved and applied without a restart; and the interfaces a name may be chosen from.
         .route(
             "/api/v1/settings/privacy",
-            put(settings::put_privacy).layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
+            put(settings::put_privacy).layer(DefaultBodyLimit::max(settings::MAX_PRIVACY_BODY)),
         )
         .route("/api/v1/settings/interfaces", get(settings::get_interfaces))
         // The Advanced section: the disk cache size, the recheck on completion and pre-allocation, saved
