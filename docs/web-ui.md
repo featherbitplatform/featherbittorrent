@@ -358,7 +358,7 @@ not a plain whole number in its range is refused in the form with nothing sent: 
 the engine cannot listen on is refused by the server with `Can't listen on port <N>: <reason>`, and the engine keeps the port it
 had. A refusal the server gives is shown under the form with the server's own words and what you typed is kept. On an engine
 bound to a network interface that cannot take the new settings yet, the save is kept: the section shows the server's line
-(`Saved, but ...`), the form shows what was saved, and nothing is sent until the engine can apply it. The same holds when the
+(`Saved, but ...`), the form shows what was saved, and nothing is sent until the engine can apply it. The save is also kept when the
 server answers that the section was saved and bound but the engine did not take all of it (`Saved and bound, but ...`). A server older
 than the connection settings says `This server is too old to change its settings here. Update it to change them.`
 

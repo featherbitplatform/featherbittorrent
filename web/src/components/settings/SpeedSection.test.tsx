@@ -312,6 +312,24 @@ describe('the alternative limits', () => {
     expect(saveAltSpeed, 'a schedule with no day was sent').not.toHaveBeenCalled()
   })
 
+  it('a_loaded_schedule_without_days_does_not_stop_a_save_of_the_normal_limits', async () => {
+    const loaded = { ...ALT_SPEED, schedule: { ...ALT_SPEED.schedule, days: [] } }
+    const saveSpeed = vi.fn().mockResolvedValue({ speed: { ...SPEED, download_kib: 2048 }, downloads: DOWNLOADS })
+    const saveAltSpeed = vi.fn()
+    const client = {
+      settings: () => Promise.resolve({ speed: SPEED, downloads: DOWNLOADS, alt_speed: loaded }),
+      saveSpeed,
+      saveAltSpeed,
+    } as unknown as Api
+    render(<SpeedSection client={client} />)
+    await screen.findByDisplayValue('1024')
+    type('Download limit KiB/s', '2048')
+    save()
+    await waitFor(() => expect(saveSpeed, 'the normal limits were not sent').toHaveBeenCalledTimes(1))
+    expect(screen.queryByText('Choose at least one day.')).toBeNull()
+    expect(saveAltSpeed, 'the untouched alternative half was sent').not.toHaveBeenCalled()
+  })
+
   it('an_old_server_without_alt_speed_hides_the_alternative_fields_and_speed_still_saves', async () => {
     const { client, calls } = serverClient()
     render(<SpeedSection client={client} />)

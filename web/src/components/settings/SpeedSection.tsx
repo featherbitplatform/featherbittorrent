@@ -241,15 +241,19 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
         }
         parsedAlt[key] = value
       }
-      for (const key of ['from', 'to'] as const) {
-        if (!CLOCK_TIME.test(alt[key])) {
-          setProblem({ key, text: BAD_CLOCK_TIME })
+      // The schedule is checked only when it is about to be sent: a file may hold one with no days, and that
+      // must not stop a save of the normal limits.
+      if (altChanged) {
+        for (const key of ['from', 'to'] as const) {
+          if (!CLOCK_TIME.test(alt[key])) {
+            setProblem({ key, text: BAD_CLOCK_TIME })
+            return false
+          }
+        }
+        if (alt.days.length === 0) {
+          setProblem({ key: null, text: NO_DAYS })
           return false
         }
-      }
-      if (alt.days.length === 0) {
-        setProblem({ key: null, text: NO_DAYS })
-        return false
       }
     }
     setProblem(null)
