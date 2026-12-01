@@ -4,7 +4,7 @@
  *
  * @module components/settings/AdvancedSection.test
  */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import AdvancedSection from './AdvancedSection'
 import { SectionDirtyContext } from './useSectionDirty'
@@ -152,8 +152,10 @@ describe('the form', () => {
     await waitFor(() => expect(made.saveAdvanced).toHaveBeenCalledTimes(1))
     // Typed while the save is out.
     fireEvent.change(cacheField(), { target: { value: '128' } })
-    answer({ speed: SPEED, downloads: DOWNLOADS, advanced: { ...ADVANCED, cache_size_mib: 64 } })
-    await screen.findByText('Saved.')
+    await act(async () => answer({ speed: SPEED, downloads: DOWNLOADS, advanced: { ...ADVANCED, cache_size_mib: 64 } }))
+    await waitFor(() => expect(entry().dirty).toBe(true))
+    // The form holds an edit the save did not carry: `Saved.` would speak for it.
+    expect(screen.queryByText('Saved.')).toBeNull()
     expect(cacheField().value).toBe('128')
     expect(entry().dirty).toBe(true)
     // Typed back to what was saved, nothing is unsaved: the answer is the saved value.

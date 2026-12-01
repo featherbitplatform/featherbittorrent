@@ -4,7 +4,7 @@
  *
  * @module components/settings/SeedingSection.test
  */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import SeedingSection from './SeedingSection'
 import { SectionDirtyContext } from './useSectionDirty'
@@ -173,6 +173,32 @@ describe('an old server', () => {
     expect(entry!().dirty).toBe(true)
     save()
     await screen.findByText(/too old to change its settings/)
+    expect(entry!().dirty).toBe(false)
+  })
+
+  it('an_edit_typed_while_saving_is_kept', async () => {
+    const made = make(SEEDING)
+    let answer: (value: ProductSettings) => void = () => {}
+    made.saveSeeding.mockImplementationOnce(() => new Promise<ProductSettings>((resolve) => void (answer = resolve)))
+    let entry: (() => DirtyEntry) | null = null
+    const registry = { register: (next: (() => DirtyEntry) | null) => void (entry = next) }
+    const Wrap = ({ children }: { children: ReactNode }) => (
+      <SectionDirtyContext.Provider value={registry}>{children}</SectionDirtyContext.Provider>
+    )
+    render(<SeedingSection client={made.client} />, { wrapper: Wrap })
+    await screen.findByLabelText('Stop seeding at ratio')
+    fireEvent.change(ratioField(), { target: { value: '2' } })
+    save()
+    await waitFor(() => expect(made.saveSeeding).toHaveBeenCalledTimes(1))
+    // Typed while the save is out.
+    fireEvent.change(minutesField(), { target: { value: '90' } })
+    await act(async () => answer({ speed: SPEED, downloads: DOWNLOADS, seeding: { ...SEEDING, ratio: 2 } }))
+    expect(minutesField().value).toBe('90')
+    expect(ratioField().value).toBe('2')
+    expect(entry!().dirty).toBe(true)
+    expect(screen.queryByText('Saved.')).toBeNull()
+    // Typed back to what was saved, nothing is unsaved: the answer is what is saved now.
+    fireEvent.change(minutesField(), { target: { value: '60' } })
     expect(entry!().dirty).toBe(false)
   })
 

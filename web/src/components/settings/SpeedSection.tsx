@@ -8,7 +8,11 @@
  * nothing meaning unlimited. One Save sends what changed: the normal half to
  * `PUT /api/v1/settings/speed` and the alternative half to `PUT /api/v1/settings/alt-speed`, speed
  * first when both changed. A value that is not a plain non-negative whole number is refused in the
- * form with nothing sent, so half-typed text never quietly becomes unlimited.
+ * form with nothing sent, so half-typed text never quietly becomes unlimited. So is a schedule time
+ * that is not `HH:MM` from 00:00 to 23:59, and a schedule with no day, in the core's own words.
+ *
+ * A save's answer replaces the form only when nothing was typed while it was out; otherwise it becomes
+ * what "unsaved" is measured against and the typed values stay, still unsaved, with no `Saved.` over them.
  *
  * A server older than the settings routes answers `404` to `GET /api/v1/settings`. The section then
  * says so and keeps working through the engine routes as it always did: the rates come from the
@@ -60,6 +64,12 @@ const DAY_LABELS: Record<(typeof DAYS)[number], string> = {
 
 type Key = (typeof RATES)[number]['key'] | (typeof COUNTS)[number]['key']
 type AltKey = (typeof ALT_RATES)[number]['key']
+type ScheduleKey = 'from' | 'to'
+
+/** The core's refusals of a schedule (`SettingsProblem::message`), word for word. */
+const BAD_CLOCK_TIME = 'Write the time as HH:MM, from 00:00 to 23:59.'
+const NO_DAYS = 'Choose at least one day.'
+const CLOCK_TIME = /^([01]\d|2[0-3]):[0-5]\d$/
 type Values = Record<Key, string>
 
 /** The alternative half of the form: the two rates and the schedule's window, as the form holds them. */
@@ -143,12 +153,14 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
   // A save of the rates carries it and the server keeps whatever the file has, so a stale copy is never written.
   const [altActive, setAltActive] = useState(false)
   const [legacy, setLegacy] = useState<Legacy | null>(null)
-  const [problem, setProblem] = useState<{ key: Key | AltKey | null; text: string } | null>(null)
+  const [problem, setProblem] = useState<{ key: Key | AltKey | ScheduleKey | null; text: string } | null>(null)
   const [loadFailed, setLoadFailed] = useState<string | null>(null)
   const [saved, setSaved] = useState(false)
   const [busy, setBusy] = useState(false)
   // Set synchronously: a second Enter or click in the same tick must not send a second save.
   const savingRef = useRef(false)
+  // Bumped by every edit: an answer to a save with an edit typed after it does not replace what was typed.
+  const edits = useRef(0)
 
   useEffect(() => {
     let cancelled = false
@@ -229,12 +241,23 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
         }
         parsedAlt[key] = value
       }
+      for (const key of ['from', 'to'] as const) {
+        if (!CLOCK_TIME.test(alt[key])) {
+          setProblem({ key, text: BAD_CLOCK_TIME })
+          return false
+        }
+      }
+      if (alt.days.length === 0) {
+        setProblem({ key: null, text: NO_DAYS })
+        return false
+      }
     }
     setProblem(null)
     savingRef.current = true
     setBusy(true)
     let limitsApplied = false
     let sent = false
+    const typed = edits.current
     try {
       if (legacy === null) {
         // The normal half first, then the alternative half, one request each for what changed.
@@ -246,8 +269,9 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
             active_seeds: orNull(parsed.seeds),
             active_total: orNull(parsed.total),
           })
+          // Edited since the save went out: the answer is what is saved now, and the form keeps what was typed.
           setBase(fromSettings(answer.speed))
-          setValues(fromSettings(answer.speed))
+          if (edits.current === typed) setValues(fromSettings(answer.speed))
           limitsApplied = true
           sent = true
         }
@@ -264,7 +288,7 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
             },
           })
           if (typeof answer?.alt_speed === 'object' && answer.alt_speed !== null) {
-            setAlt(fromAlt(answer.alt_speed))
+            if (edits.current === typed) setAlt(fromAlt(answer.alt_speed))
             setAltBase(fromAlt(answer.alt_speed))
             setAltActive(answer.alt_speed.active)
           }
@@ -292,8 +316,8 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
         setLegacy({ queue, down: down ?? 0, up: up ?? 0 })
         setBase(values)
       }
-      // An untouched form sends nothing and shows nothing.
-      if (sent) setSaved(true)
+      // An untouched form sends nothing and shows nothing; neither does one edited while the save was out.
+      if (sent && edits.current === typed) setSaved(true)
       return true
     } catch (cause) {
       const reason = errorMessage(cause)
@@ -323,6 +347,12 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
     )
   }
 
+  /** Every edit: the form no longer is what was saved. */
+  function touched(): void {
+    edits.current += 1
+    setSaved(false)
+  }
+
   function field({ key, label }: { key: Key; label: string }) {
     return (
       <TextField
@@ -334,7 +364,7 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
         aria-invalid={problem?.key === key}
         onChange={(event) => {
           setValues({ ...values!, [key]: event.target.value })
-          setSaved(false)
+          touched()
         }}
       />
     )
@@ -352,7 +382,7 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
         aria-invalid={problem?.key === key}
         onChange={(event) => {
           setAlt({ ...alt!, [fieldKey]: event.target.value })
-          setSaved(false)
+          touched()
         }}
       />
     )
@@ -381,7 +411,7 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
               checked={alt.enabled}
               onChange={(event) => {
                 setAlt({ ...alt, enabled: event.target.checked })
-                setSaved(false)
+                touched()
               }}
               className="h-4 w-4 accent-accent"
             />
@@ -393,9 +423,10 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
                 label="From"
                 type="time"
                 value={alt.from}
+                aria-invalid={problem?.key === 'from'}
                 onChange={(event) => {
                   setAlt({ ...alt, from: event.target.value })
-                  setSaved(false)
+                  touched()
                 }}
               />
             </div>
@@ -404,9 +435,10 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
                 label="To"
                 type="time"
                 value={alt.to}
+                aria-invalid={problem?.key === 'to'}
                 onChange={(event) => {
                   setAlt({ ...alt, to: event.target.value })
-                  setSaved(false)
+                  touched()
                 }}
               />
             </div>
@@ -424,7 +456,7 @@ export default function SpeedSection({ client: given }: { client?: Api }) {
                       ...alt,
                       days: checked ? DAYS.filter((d) => [...alt.days, day].includes(d)) : alt.days.filter((d) => d !== day),
                     })
-                    setSaved(false)
+                    touched()
                   }}
                   className="h-4 w-4 accent-accent"
                 />

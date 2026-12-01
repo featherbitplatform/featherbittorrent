@@ -8,8 +8,13 @@
  * the form with the server's own words, and every field stays as typed.
  *
  * `500 interface_not_applied` is not a failure: the server saved the section and the engine sends nothing
- * until it can apply it. The section shows the server's line and reads the settings again, so the form
- * holds what was saved; a field edited, or another save started, before that read answers is not replaced.
+ * until it can apply it. The same holds for `500 connection_not_applied` with a line that starts with
+ * `Saved` (saved and bound, and the engine did not take all of it); any other `connection_not_applied` is
+ * a failure. The section shows the server's line and reads the settings again, so the form holds what was
+ * saved; a field edited, or another save started, before that read answers is not replaced.
+ *
+ * A save's answer replaces the form only when nothing was typed while it was out; otherwise it becomes
+ * what "unsaved" is measured against and the typed values stay, still unsaved, with no `Saved.` over them.
  *
  * A server older than the connection setting answers `404`, or answers the settings without the
  * `connection` object: the section then says so and nothing else is shown, with nothing left unsaved.
@@ -80,6 +85,16 @@ function same(a: Values, b: Values): boolean {
   )
 }
 
+/**
+ * Whether a refused save stood all the same: `interface_not_applied` (saved, nothing sent until the engine
+ * can apply it), or `connection_not_applied` with the server's `Saved and bound...` line.
+ */
+function savedAnyway(cause: unknown): cause is ApiError {
+  if (!(cause instanceof ApiError)) return false
+  if (cause.code === 'interface_not_applied') return true
+  return cause.code === 'connection_not_applied' && errorMessage(cause).startsWith('Saved')
+}
+
 /** The connection object of a settings answer, or null when the server has none. */
 function connectionOf(all: unknown): ConnectionSettings | null {
   const section = (all as { connection?: unknown } | null)?.connection
@@ -148,6 +163,7 @@ export default function ConnectionSection({ client: given }: { client?: Api }) {
     savingRef.current = true
     setBusy(true)
     generation.current += 1
+    const mine = generation.current
     const sent = values
     try {
       const answer = await client.saveConnection({
@@ -158,19 +174,27 @@ export default function ConnectionSection({ client: given }: { client?: Api }) {
         encryption: values.encryption,
       })
       const section = connectionOf(answer)
-      if (section !== null) show(section)
-      setSaved(true)
+      // Edited since the save went out: the answer is what is saved now, and the form keeps what was typed.
+      const untouched = generation.current === mine
+      if (section !== null) {
+        if (untouched) show(section)
+        else {
+          setServer(section)
+          setBase(fromSettings(section))
+        }
+      }
+      if (untouched) setSaved(true)
       return true
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 404) {
         setTooOld(true)
         return false
       }
-      if (cause instanceof ApiError && cause.code === 'interface_not_applied') {
+      if (savedAnyway(cause)) {
         // Saved: the form holds what was sent until the settings read again say what the server has.
         setBase(sent)
         setNotice(errorMessage(cause))
-        reload()
+        reload(mine)
         return true
       }
       // The server's own words; every field stays as typed.
@@ -182,8 +206,8 @@ export default function ConnectionSection({ client: given }: { client?: Api }) {
     }
   }
 
-  function reload(): void {
-    const mine = generation.current
+  /** Reads the settings again after a kept save; `mine` is that save's generation. */
+  function reload(mine: number): void {
     client.settings().then(
       (all) => {
         const section = connectionOf(all)
