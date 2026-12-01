@@ -509,6 +509,7 @@ const OUTSIDE_ROOTS: &str = "the file is outside the server's allowed folders";
 /// What a load says of a path that is no regular file: a folder, a pipe, a device.
 const NOT_REGULAR: &str = "it is not a regular file";
 /// What a load says when the file that was opened is not the one that was looked at.
+#[cfg(unix)]
 const CHANGED: &str = "the file changed while it was being opened";
 
 fn cannot_read(problem: &std::io::Error) -> String {
