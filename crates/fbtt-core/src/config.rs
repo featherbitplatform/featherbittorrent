@@ -1204,48 +1204,81 @@ impl Config {
         }
     }
 
-    /// Changes one library's `config.yaml` in place: reads it as a run would, hands it to `change`,
-    /// and writes it back atomically ([`save`](Self::save)), so every key `change` does not touch -
-    /// another section somebody saved meanwhile, a key from a newer version - stays as the file had
-    /// it. Blocking: a caller on a task runs it on the blocking pool.
+    /// Changes one library's `config.yaml` in place: reads it, hands it to `change`, and writes it
+    /// back atomically ([`save`](Self::save)), so every key `change` does not touch - another section
+    /// somebody saved meanwhile, a key from a newer version - stays as the file had it. Blocking: a
+    /// caller on a task runs it on the blocking pool. `change` refusing writes nothing, and the `Err`
+    /// is the one line to show.
     ///
-    /// A file whose `proxy:` section this run may not act on is never written over (the same reason
-    /// [`load_for_edit`](Self::load_for_edit) refuses one), and `change` refusing writes nothing;
-    /// either way the `Err` is the one line to show. A file that cannot be parsed has been set aside
-    /// as `.bad` by [`load`](Self::load) and its defaults are what the change is made on.
+    /// With `fallback` - a run driving its own engine, which holds the config it started with - the
+    /// file is read as a run reads it ([`load`](Self::load)): one that cannot be parsed has been set
+    /// aside as `.bad` and the change is made on the library's defaults, and with no file, or one
+    /// that cannot be opened at all, the change is made on `fallback`, which is what the file would
+    /// have said. A file whose `proxy:` section this run may not act on is never written over (the
+    /// same reason [`load_for_edit`](Self::load_for_edit) refuses one).
     ///
-    /// With no file, or one that cannot be opened at all, `fallback` is what the change is made on:
-    /// the config a run started with, which is what the file would have said. With no fallback - a
-    /// client connected to a server, which has no config of its own in hand - a missing file is
-    /// created with only the keys the change made differ from this library's defaults, so a client
-    /// that never had a config gets one holding only what it needs.
+    /// Without one - a client connected to a server, which has no config of its own in hand - nothing
+    /// is guessed. A missing file is created with only the keys the change made differ from this
+    /// library's defaults, so a client that never had a config gets one holding only what it needs. A
+    /// file that reads as a config is changed and written back; one whose only problem is the player's
+    /// setting too, since that setting is read at its default and a player save replaces it anyway. A
+    /// file that cannot be parsed, that names a proxy this run may not act on, or that cannot be read
+    /// at all is left exactly as it is - not renamed, not rewritten - and its problem is the answer:
+    /// writing defaults over a hand edit with a typo in it would replace the person's settings.
     pub fn edit_file<T>(
         paths: &Paths,
         fallback: Option<Config>,
         change: impl FnOnce(&mut Config) -> Result<T, String>,
     ) -> Result<T, String> {
         let file = paths.config_file();
+        let Some(fallback) = fallback else {
+            return Self::edit_file_alone(paths, change);
+        };
         let loaded = match Config::load(paths) {
-            Ok(ConfigLoad::Loaded(config)) => Some(config),
+            Ok(ConfigLoad::Loaded(config)) => config,
             // A file we could not parse is already kept aside as `.bad`; the library's own defaults it
             // came with are what to write on.
-            Ok(ConfigLoad::Bad { config, .. }) => Some(config),
+            Ok(ConfigLoad::Bad { config, .. }) => config,
             // The file was read and is left where it is: its settings, the player's at its default, are
             // what to write on.
-            Ok(ConfigLoad::PlayerProblem { config, .. }) => Some(config),
+            Ok(ConfigLoad::PlayerProblem { config, .. }) => config,
             Err(problem @ ConfigError::Proxy(_)) => return Err(problem.to_string()),
-            Ok(ConfigLoad::Missing) => None,
-            Err(problem) => match &fallback {
-                Some(_) => None,
-                None => return Err(problem.to_string()),
-            },
+            Ok(ConfigLoad::Missing) | Err(_) => fallback,
         };
-        if let Some(mut config) = loaded.or(fallback) {
-            let value = change(&mut config)?;
-            config.save(&file).map_err(|error| error.to_string())?;
-            return Ok(value);
-        }
-        // No file and nothing to fall back on: only the keys the change moved away from the defaults.
+        let mut config = loaded;
+        let value = change(&mut config)?;
+        config.save(&file).map_err(|error| error.to_string())?;
+        Ok(value)
+    }
+
+    /// [`edit_file`](Self::edit_file) with no config of a run's own to fall back on: the file is read
+    /// without renaming anything, and only a file that reads as a config (or is not there) is written.
+    fn edit_file_alone<T>(
+        paths: &Paths,
+        change: impl FnOnce(&mut Config) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let file = paths.config_file();
+        let mut config = match read_and_parse(&file, PasswordPlace::ConfigFile) {
+            Ok(Reading::Parsed(config)) => *config,
+            // The player's setting is the one part not acted on, and it is read at its default.
+            Ok(Reading::PlayerProblem(config, _)) => *config,
+            Ok(Reading::Absent) => return Self::create_minimal(paths, change),
+            Ok(Reading::ProxyProblem(problem)) => return Err(problem.message()),
+            Ok(Reading::Unparsable { error, .. }) => return Err(problem_line(&file, &error)),
+            Err(problem) => return Err(problem.to_string()),
+        };
+        let value = change(&mut config)?;
+        config.save(&file).map_err(|error| error.to_string())?;
+        Ok(value)
+    }
+
+    /// The file a client that never had one gets: only the keys `change` moved away from this
+    /// library's defaults.
+    fn create_minimal<T>(
+        paths: &Paths,
+        change: impl FnOnce(&mut Config) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let file = paths.config_file();
         let defaults = Config::default_for(paths);
         let mut config = defaults.clone();
         let value = change(&mut config)?;

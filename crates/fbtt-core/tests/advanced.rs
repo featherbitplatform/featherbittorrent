@@ -578,3 +578,59 @@ async fn connected_to_a_server_the_player_is_still_saved_locally() {
 
     assert!(client.send(Command::Shutdown));
 }
+
+/// A connection to a server started on `lib`'s machine, against the recording stand-in.
+fn connect_on(lib: &Library, addr: SocketAddr) -> Client {
+    RemoteBackend::start_on(
+        RemoteTarget {
+            url: format!("http://{addr}"),
+            login: LoginMethod::None,
+            user: None,
+            key_path: None,
+            token_url: None,
+            client_id: None,
+            gateway_key_header: None,
+        },
+        Secret::None,
+        None,
+        ClientMachine {
+            paths: lib.paths.clone(),
+            player: PlayerConfig::default(),
+        },
+    )
+}
+
+/// A client's `config.yaml` with a typo in it is not replaced by a player save: the save answers the
+/// file's problem, the bytes stay exactly as they were, and nothing is set aside as `.bad`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_client_config_is_never_overwritten_by_a_player_save() {
+    let lib = Library::new("advanced_malformed_client");
+    let file = lib.paths.config_file();
+    std::fs::create_dir_all(&lib.paths.config_dir).expect("the config folder");
+    let garbage = "listen_port: 7000\nlimits: [unclosed\n  download_kib: 5\n";
+    std::fs::write(&file, garbage).expect("a hand edit with a typo");
+    let (addr, _asked) = recording_server();
+    let mut client = connect_on(&lib, addr);
+
+    let player = fake_player(&lib.dir.path().join("never.log"));
+    let answer = save_on_connection(&mut client, player).await;
+    assert!(
+        matches!(&answer, Notice::Error(_)),
+        "a file that cannot be read is not saved over: {answer:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("the file is still there"),
+        garbage,
+        "the bytes are exactly as the person left them"
+    );
+    let set_aside: Vec<_> = std::fs::read_dir(&lib.paths.config_dir)
+        .expect("the config folder")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".bad"))
+        .collect();
+    assert!(set_aside.is_empty(), "nothing was set aside: {set_aside:?}");
+    assert_eq!(client.snapshot().player, PlayerConfig::default());
+
+    assert!(client.send(Command::Shutdown));
+}
