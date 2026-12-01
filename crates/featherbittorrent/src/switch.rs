@@ -41,7 +41,7 @@ use ratatui::layout::{Constraint, Layout};
 use ratatui::style::Stylize;
 use ratatui::widgets::{Fill, Paragraph};
 use tokio::runtime::Handle;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use fbtt_core::client::ClientParts;
 use fbtt_core::player::{self, SystemLookup};
@@ -801,12 +801,12 @@ async fn run_loop(
                             // every other piece of off-screen work, and what comes back on the queue below is
                             // the line about what was opened.
                             Notice::Play(target) => {
-                                // The player the latest snapshot carries: this machine's, as the run
+                                // The player the newest snapshot carries: this machine's, as the run
                                 // started with it or as a player save since has changed it.
                                 play_file(
                                     &jobs,
                                     runtime.clone(),
-                                    snap.player.clone(),
+                                    player_to_play(snap, &parts.snapshots),
                                     paths.play_dir(),
                                     target,
                                 );
@@ -1216,6 +1216,21 @@ fn forget(target: RemoteTarget, store: &Arc<dyn SecretStore + Send + Sync>, jobs
             .map(|problem| vec![Notice::Error(problem)])
             .unwrap_or_default()
     });
+}
+
+/// The player a Play starts: the newest snapshot's, this machine's player as the run started with it or
+/// as a player save since changed it.
+///
+/// The screen's own copy (`screen`) can be older than that: a player save answers `Saved.` and then
+/// publishes, and the loop can drain the notices - the `Saved.` and a Play pressed right after it - before
+/// its snapshot branch has taken the snapshot that carries the save. So the channel is asked first.
+fn player_to_play(screen: &Snapshot, snapshots: &watch::Receiver<Arc<Snapshot>>) -> PlayerConfig {
+    match snapshots.has_changed() {
+        // Nothing published since the loop last took a snapshot: the screen's copy is the newest.
+        Ok(false) => screen.player.clone(),
+        // Something newer, or a backend that has gone: the channel's last value is the newest there is.
+        _ => snapshots.borrow().player.clone(),
+    }
 }
 
 /// Ask the media player to open one target, and send back the one line about it.
@@ -2502,6 +2517,30 @@ mod tests {
         haystack
             .windows(needle.len())
             .position(|window| window == needle)
+    }
+
+    /// A Play pressed right after a player save starts the saved player, even while the loop has not yet
+    /// taken the snapshot that carries it: the newest value on the channel wins over the screen's copy.
+    #[test]
+    fn play_uses_the_newest_snapshots_player() {
+        let old = snapshot();
+        let (tx, mut rx) = tokio::sync::watch::channel(std::sync::Arc::new(old.clone()));
+        // The loop has seen this one: it is what the screen draws.
+        let screen = rx.borrow_and_update().clone();
+        let saved = fbtt_core::PlayerConfig {
+            program: "the-saved-player".to_string(),
+            args: Vec::new(),
+        };
+        tx.send(std::sync::Arc::new(fbtt_core::Snapshot {
+            player: saved.clone(),
+            ..old
+        }))
+        .expect("the receiver is alive");
+
+        assert_eq!(super::player_to_play(&screen, &rx), saved);
+        // Once the loop has taken it, the screen's copy is the same answer.
+        let screen = rx.borrow_and_update().clone();
+        assert_eq!(super::player_to_play(&screen, &rx), saved);
     }
 
     fn snapshot() -> fbtt_core::Snapshot {
