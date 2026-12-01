@@ -811,6 +811,14 @@ impl Server {
         self.shared.session().seed_limits()
     }
 
+    /// Shuts the engine's session down while the server keeps answering, so every engine call after
+    /// this refuses with the session's own "shut down": the one engine refusal a test can cause on
+    /// loopback, used to drive a save's rollback. Only a test calls this.
+    #[cfg(feature = "test-support")]
+    pub async fn shut_engine_down(&self) {
+        self.shared.session().shutdown().await;
+    }
+
     /// The engine's disk settings right now: the cache size, the allocation mode and the recheck
     /// switch a save put the run under, or the ones it started with. Only a test reads this.
     #[cfg(feature = "test-support")]

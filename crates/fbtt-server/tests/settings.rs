@@ -4947,3 +4947,53 @@ async fn a_later_save_keeps_the_disk_settings() {
 
     served.stop().await;
 }
+
+/// An engine that refuses the Advanced section puts everything back: the answer is
+/// `500 advanced_not_applied` with the engine's line, the file holds the bytes it had, and the
+/// settings the server reports are the old three values.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_engine_refusal_puts_the_advanced_settings_back() {
+    let served = Served::start("settings-advanced-refused", with_alice).await;
+    served.save_config(&with_alice(served.dir.path()));
+    let client = http();
+    let token = bearer(&served).await;
+    let before = bytes(&served.file());
+    let old = Config::default();
+
+    // A session that has shut down refuses every change: the one engine refusal a test can cause.
+    within(served.server.shut_engine_down()).await;
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/advanced"),
+        &token,
+        advanced_body(8, true, true),
+    )
+    .await;
+    let (status, code, message) = error_of(response).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{message}");
+    assert_eq!(code, "advanced_not_applied");
+    assert!(
+        message.contains("shut down"),
+        "the engine's own line: {message}"
+    );
+    assert_eq!(bytes(&served.file()), before, "the file went back");
+
+    let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+    assert_eq!(
+        view["advanced"]["cache_size_mib"], old.cache_size_mib,
+        "{view}"
+    );
+    assert_eq!(
+        view["advanced"]["recheck_on_completion"], old.advanced.recheck_on_completion,
+        "{view}"
+    );
+    assert_eq!(
+        view["advanced"]["preallocate"], old.advanced.preallocate,
+        "{view}"
+    );
+
+    // The last save fails on a session that is already gone; only the stop matters here.
+    let Served { dir, server, .. } = served;
+    let _ = within(server.shutdown()).await;
+    drop(dir);
+}
