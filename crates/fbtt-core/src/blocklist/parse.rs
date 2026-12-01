@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// The longest line read, in bytes. A longer one is skipped and counted.
 pub const MAX_LINE_BYTES: usize = 1024;
 /// How many lines are read between two looks at the cancel flag.
-pub(crate) const LINES_PER_CANCEL_CHECK: usize = 4096;
+pub const LINES_PER_CANCEL_CHECK: usize = 4096;
 /// The most colons an IPv6 address has as text (`1:2:3:4:5:6:7::`), so the most a P2P line's IPv6
 /// start address puts between the colon that ends the name and the range's dash.
 const MAX_V6_COLONS: usize = 8;
