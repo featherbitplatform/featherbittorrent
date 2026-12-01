@@ -19,7 +19,9 @@
  * `Update now` waits for its own answer (the server waits up to 10 seconds for the load).
  *
  * `500 interface_not_applied` is not a failure: the server saved the section and sends nothing until the
- * engine can apply it, so the section shows the server's line and reads the settings again. A server
+ * engine can apply it, so the section shows the server's line and reads the settings again. The same holds
+ * for `500 privacy_not_applied` with a line that starts with `Saved` (the interface was bound and saved,
+ * another part was not taken); any other `privacy_not_applied` is a failure. A server
  * older than the privacy setting answers `404` or has no `privacy` object: the section says so, with
  * nothing left unsaved. A server older than `Update now` (a `404` on it) affects only that control.
  *
@@ -108,6 +110,16 @@ function privacyOf(all: unknown): PrivacySettings | null {
     interfaces: Array.isArray(privacy.interfaces) ? privacy.interfaces : [],
     blocklist_state: { ...NO_STATE, ...privacy.blocklist_state },
   }
+}
+
+/**
+ * Whether a refused save stood all the same: `interface_not_applied` (saved, nothing sent until the engine
+ * can apply it), or `privacy_not_applied` with the server's `Saved and bound...` line.
+ */
+function savedAnyway(cause: unknown): cause is ApiError {
+  if (!(cause instanceof ApiError)) return false
+  if (cause.code === 'interface_not_applied') return true
+  return cause.code === 'privacy_not_applied' && errorMessage(cause).startsWith('Saved')
 }
 
 /** Whether the settings answer names a proxy. */
@@ -238,7 +250,7 @@ export default function PrivacySection({ client: given, poll = DEFAULT_POLL }: {
         setTooOld(true)
         return false
       }
-      if (cause instanceof ApiError && cause.code === 'interface_not_applied') {
+      if (savedAnyway(cause)) {
         // Saved: the form holds what was sent until the settings read again say what the server has.
         setBase(sent)
         setNotice(errorMessage(cause))

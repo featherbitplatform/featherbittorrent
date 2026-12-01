@@ -191,6 +191,33 @@ describe('the form', () => {
     expect(source().value).toBe('/etc/lists.p2p')
   })
 
+  it('saved_and_bound_is_saved_and_reloaded', async () => {
+    const { savePrivacy, settings, dirty } = await open()
+    const line = 'Saved and bound, but the engine did not take all of it: peer exchange stays as it was'
+    savePrivacy.mockRejectedValueOnce(new ApiError(500, 'privacy_not_applied', line))
+    settings.mockResolvedValue(all({ ...PRIVACY, pex: false, interface: 'wg0', interface_up: true }))
+    fireEvent.click(box('Peer exchange'))
+    fireEvent.change(iface(), { target: { value: 'wg0' } })
+    save()
+    expect(await screen.findByText(line)).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
+    await waitFor(() => expect(settings).toHaveBeenCalledTimes(2))
+    expect(iface().value).toBe('wg0')
+    expect(box('Peer exchange').checked).toBe(false)
+    expect(dirty()).toBe(false)
+  })
+
+  it('privacy_not_applied_without_saved_stays_a_failure', async () => {
+    const { savePrivacy, settings, dirty } = await open()
+    savePrivacy.mockRejectedValueOnce(new ApiError(500, 'privacy_not_applied', 'Not saved: the engine refused the change.'))
+    fireEvent.change(iface(), { target: { value: 'wg0' } })
+    save()
+    expect((await screen.findByRole('alert')).textContent).toBe('Not saved: the engine refused the change.')
+    expect(iface().value).toBe('wg0')
+    expect(dirty()).toBe(true)
+    expect(settings).toHaveBeenCalledTimes(1)
+  })
+
   it('a_failed_save_keeps_what_was_typed', async () => {
     const { savePrivacy, dirty } = await open()
     savePrivacy.mockRejectedValueOnce(new ApiError(500, 'privacy_not_applied', 'The engine refused the change.'))
