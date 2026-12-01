@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use fbtt_core::blocklist::Blocklist;
 use fbtt_core::blocklist::fetch::{Fetcher, Lookup, Network};
 use fbtt_core::{
     AddSource, Binding, BlocklistState, Client, Command, Config, EngineOptions, Interface,
@@ -710,5 +711,46 @@ async fn a_bad_source_is_refused_at_the_save() {
             "{source}"
         );
     }
+    shutdown(client, task).await;
+}
+
+/// Updates asked for over and over while a big list loads: the loader never runs two blocking stages
+/// at once, and the last request is the one in force.
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_updates_run_one_load_at_a_time() {
+    let lib = Library::new("blocklist_one_at_a_time");
+    let lines = 400_000;
+    let mut text = Vec::with_capacity(lines * 16);
+    for line in 0..lines {
+        text.extend_from_slice(format!("10.{}.{}.1\n", (line >> 8) & 0xff, line & 0xff).as_bytes());
+    }
+    let big = write_file(lib.dir.path(), "big.txt", &text);
+    let (client, task, session) = start(&lib, None, EngineOptions::new(false)).await;
+    let (blocklist, loader) = Blocklist::spawn(session.clone(), None, None);
+    let mut generation = 0;
+    for _ in 0..12 {
+        generation = blocklist.request(Some(path_text(&big)), Network::default());
+        // Wait until this load's blocking work runs (or the load is already over), then ask again.
+        within(async {
+            while blocklist.blocking_now() == 0 && blocklist.subscribe().borrow().done < generation
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(
+            blocklist.blocking_peak() <= 1,
+            "{} blocking stages ran at once",
+            blocklist.blocking_peak()
+        );
+    }
+    within(blocklist.settled(generation, support::DEADLINE)).await;
+    let state = blocklist.state();
+    assert_eq!(state.problem, None, "{state:?}");
+    assert_eq!(state.ranges, lines, "{state:?}");
+    assert_eq!(blocklist.blocking_peak(), 1);
+    assert!(session.ip_filter().is_blocked(ip("10.1.2.1")));
+    drop(blocklist);
+    let _ = within(loader).await;
     shutdown(client, task).await;
 }

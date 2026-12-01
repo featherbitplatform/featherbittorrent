@@ -13,9 +13,16 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The longest line read, in bytes. A longer one is skipped and counted.
 pub const MAX_LINE_BYTES: usize = 1024;
+/// How many lines are read between two looks at the cancel flag.
+pub(crate) const LINES_PER_CANCEL_CHECK: usize = 4096;
+
+/// A parse stopped because its load was cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
 
 /// What a list's bytes came to: the filter, how many entries went into it and how many lines were not
 /// entries.
@@ -31,16 +38,29 @@ pub struct Parsed {
 
 /// Reads `bytes` as a blocklist (already inflated), stopping at [`fbt::MAX_IP_FILTER_RANGES`] entries.
 pub fn parse(bytes: &[u8]) -> Parsed {
-    parse_capped(bytes, fbt::MAX_IP_FILTER_RANGES).0
+    let never = AtomicBool::new(false);
+    match parse_capped(bytes, fbt::MAX_IP_FILTER_RANGES, &never) {
+        Ok((parsed, _)) => parsed,
+        Err(Cancelled) => Parsed::default(),
+    }
 }
 
 /// [`parse`] with the cap given, and whether the list had more entries than the cap (the reading stopped
-/// at the first entry past it, so `ranges` is never above `cap`).
-pub(crate) fn parse_capped(bytes: &[u8], cap: usize) -> (Parsed, bool) {
+/// at the first entry past it, so `ranges` is never above `cap`). `cancel` is looked at before the first
+/// line and every [`LINES_PER_CANCEL_CHECK`] lines after it: once it is set the parse stops with
+/// [`Cancelled`].
+pub(crate) fn parse_capped(
+    bytes: &[u8],
+    cap: usize,
+    cancel: &AtomicBool,
+) -> Result<(Parsed, bool), Cancelled> {
     let mut parsed = Parsed::default();
     // A BOM is not part of the first line's entry.
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    for raw in bytes.split(|byte| *byte == b'\n') {
+    for (index, raw) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        if index % LINES_PER_CANCEL_CHECK == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(Cancelled);
+        }
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         if raw.len() > MAX_LINE_BYTES {
             parsed.skipped += 1;
@@ -63,12 +83,12 @@ pub(crate) fn parse_capped(bytes: &[u8], cap: usize) -> (Parsed, bool) {
         // silently drops an entry this count says went in.
         if parsed.ranges >= cap || parsed.filter.len().saturating_add(2) > fbt::MAX_IP_FILTER_RANGES
         {
-            return (parsed, true);
+            return Ok((parsed, true));
         }
         parsed.filter.block(range);
         parsed.ranges += 1;
     }
-    (parsed, false)
+    Ok((parsed, false))
 }
 
 /// The range one line blocks, or `None` when it is not an entry this reads.
@@ -308,15 +328,19 @@ mod tests {
 
     #[test]
     fn stops_at_the_range_cap() {
+        let never = AtomicBool::new(false);
         let (parsed, over) = parse_capped(
             b"1.1.1.1\n2.2.2.2\n3.3.3.3\n# a comment\n4.4.4.4\n5.5.5.5\n",
             3,
-        );
+            &never,
+        )
+        .expect("not cancelled");
         assert!(over, "{parsed:?}");
         assert_eq!(parsed.ranges, 3, "{parsed:?}");
         assert!(blocks(&parsed, "3.3.3.3"));
         assert!(!blocks(&parsed, "4.4.4.4"), "nothing past the cap goes in");
-        let (parsed, over) = parse_capped(b"1.1.1.1\n2.2.2.2\n3.3.3.3\n", 3);
+        let (parsed, over) =
+            parse_capped(b"1.1.1.1\n2.2.2.2\n3.3.3.3\n", 3, &never).expect("not cancelled");
         assert!(!over, "exactly the cap is not over it: {parsed:?}");
         assert_eq!(parsed.ranges, 3);
     }

@@ -7,7 +7,11 @@
 //! is bounded: [`fetch::MAX_SOURCE_BYTES`] read, [`MAX_INFLATED_BYTES`] inflated (counted while it
 //! inflates, so a gzip bomb stops there), [`fbt::MAX_IP_FILTER_RANGES`] entries, a line of
 //! [`parse::MAX_LINE_BYTES`], and [`fetch::FETCH_DEADLINE`] around the whole load. Reading a file,
-//! inflating and parsing run on the blocking pool.
+//! inflating and parsing run on the blocking pool, one such stage at a time per loader (a semaphore with
+//! one permit, the permit moved into the blocking closure), and each looks at its load's cancel flag as it
+//! goes (every chunk read or inflated, every [`parse::LINES_PER_CANCEL_CHECK`] lines parsed). The flag is
+//! set when the load ends, finished or dropped, so a cancelled load's blocking work stops promptly and a
+//! newer load waits for it to end before starting its own.
 //!
 //! A load that fails, or finds no range, leaves the filter in force and sets
 //! [`BlocklistState::problem`] to `Can't load the blocklist: <reason>`. Clearing the source sets an
@@ -15,8 +19,8 @@
 //!
 //! Loads run on one task, [`Blocklist::spawn`], one at a time: a request is a generation number and a
 //! source in a `watch` channel, so a newer request replaces one not yet started, and one that arrives
-//! while a load runs cancels that load (it is dropped at its next await; a parse already on the
-//! blocking pool finishes there and is thrown away). Results are applied in the order the requests were
+//! while a load runs cancels that load (it is dropped at its next await, and its blocking work stops at
+//! its next look at the cancel flag and is thrown away). Results are applied in the order the requests were
 //! made and only the newest is applied. The state, with the generation it answers, is published on a
 //! second `watch` channel, which is how a backend learns the result.
 
@@ -27,10 +31,11 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::Url;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
 pub use fetch::{Fetcher, Network};
@@ -45,6 +50,92 @@ pub const MAX_INFLATED_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_SOURCE_CHARS: usize = 4096;
 /// gzip's magic: the first two bytes of every gzip member.
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+/// What a read, an inflate or a parse says when its load was cancelled. A cancelled load's result is
+/// thrown away, so nobody reads this but a test.
+pub const CANCELLED: &str = "the load was cancelled";
+/// How much a capped read takes from its reader at a time, between two looks at the cancel flag.
+const READ_CHUNK: usize = 64 * 1024;
+
+/// Sets a load's cancel flag when the load ends, finished or dropped, so the blocking work it started
+/// stops at its next look at the flag.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A loader's blocking stage: reading a file, inflating and parsing go through it, one at a time.
+#[derive(Debug, Clone)]
+pub(crate) struct Stage {
+    /// One permit: the blocking work that holds it is the only one this loader runs.
+    permits: Arc<Semaphore>,
+    /// How many blocking stages run now, and the most that ever ran at once.
+    #[cfg(any(test, feature = "test-support"))]
+    busy: Arc<Busy>,
+}
+
+/// The test-only count of a loader's blocking stages.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Default)]
+struct Busy {
+    now: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+/// One blocking stage counted in [`Busy`] while it lives.
+#[cfg(any(test, feature = "test-support"))]
+struct Entered(Arc<Busy>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Entered {
+    fn new(busy: Arc<Busy>) -> Entered {
+        let now = busy.now.fetch_add(1, Ordering::SeqCst) + 1;
+        busy.peak.fetch_max(now, Ordering::SeqCst);
+        Entered(busy)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for Entered {
+    fn drop(&mut self) {
+        self.0.now.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Stage {
+    pub(crate) fn new() -> Stage {
+        Stage {
+            permits: Arc::new(Semaphore::new(1)),
+            #[cfg(any(test, feature = "test-support"))]
+            busy: Arc::default(),
+        }
+    }
+
+    /// Runs `work` on the blocking pool once no other blocking stage of this loader runs; the permit
+    /// moves into the closure and is let go only when `work` returns, even if the load that asked was
+    /// dropped meanwhile. `Err` when the work could not run or panicked.
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, ()> {
+        let permit = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| ())?;
+        #[cfg(any(test, feature = "test-support"))]
+        let busy = Arc::clone(&self.busy);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            #[cfg(any(test, feature = "test-support"))]
+            let _entered = Entered::new(busy);
+            work()
+        })
+        .await
+        .map_err(|_| ())
+    }
+}
 
 /// Where a blocklist comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +209,9 @@ pub struct Progress {
 pub struct Blocklist {
     requests: watch::Sender<(u64, Option<Request>)>,
     progress: watch::Receiver<Progress>,
+    /// The loader's blocking stage, kept here for the test-only counts.
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    stage: Stage,
 }
 
 impl Blocklist {
@@ -132,8 +226,36 @@ impl Blocklist {
     ) -> (Blocklist, JoinHandle<()>) {
         let (requests, receiver) = watch::channel((0, None));
         let (published, progress) = watch::channel(Progress::default());
-        let task = tokio::spawn(run(session, roots, exempt, receiver, published));
-        (Blocklist { requests, progress }, task)
+        let stage = Stage::new();
+        let task = tokio::spawn(run(
+            session,
+            roots,
+            exempt,
+            stage.clone(),
+            receiver,
+            published,
+        ));
+        (
+            Blocklist {
+                requests,
+                progress,
+                stage,
+            },
+            task,
+        )
+    }
+
+    /// How many of this loader's blocking stages run now. Needs the `test-support` feature.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn blocking_now(&self) -> usize {
+        self.stage.busy.now.load(Ordering::SeqCst)
+    }
+
+    /// The most of this loader's blocking stages that ever ran at once. Needs the `test-support`
+    /// feature.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn blocking_peak(&self) -> usize {
+        self.stage.busy.peak.load(Ordering::SeqCst)
     }
 
     /// Asks for a load of `source` (`None`: clear the filter) and returns the request's generation,
@@ -173,6 +295,7 @@ async fn run(
     session: fbt::Session,
     roots: Option<Arc<[Root]>>,
     exempt: Option<SocketAddr>,
+    stage: Stage,
     mut requests: watch::Receiver<(u64, Option<Request>)>,
     published: watch::Sender<Progress>,
 ) {
@@ -186,7 +309,7 @@ async fn run(
             let outcome = match request.source.as_deref() {
                 None => None,
                 Some(source) => {
-                    let loading = load(source, &request.network, roots.as_deref(), exempt);
+                    let loading = load(source, &request.network, roots.as_deref(), exempt, &stage);
                     tokio::select! {
                         changed = requests.changed() => {
                             // A newer request: this load is dropped, and the newer one starts.
@@ -246,20 +369,26 @@ fn now_unix() -> u64 {
 }
 
 /// One load of `source`, within [`fetch::FETCH_DEADLINE`]: the list's filter, or the reason it could
-/// not be had (a list with no range in it is a reason too).
-pub async fn load(
+/// not be had (a list with no range in it is a reason too). Its blocking work goes through `stage`, and
+/// stops at its next look at the cancel flag once this future ends, finished or dropped.
+pub(crate) async fn load(
     source: &str,
     network: &Network,
     roots: Option<&[Root]>,
     exempt: Option<SocketAddr>,
+    stage: &Stage,
 ) -> Result<Parsed, String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancel));
     let loading = async {
         let bytes = match Source::parse(source).map_err(|problem| problem.message().to_owned())? {
             Source::File(path) => {
                 let roots: Option<Vec<Root>> = roots.map(<[Root]>::to_vec);
-                tokio::task::spawn_blocking(move || read_file(&path, roots.as_deref()))
+                let cancel = Arc::clone(&cancel);
+                stage
+                    .run(move || read_file(&path, roots.as_deref(), &cancel))
                     .await
-                    .map_err(|_| "the file could not be read".to_owned())??
+                    .map_err(|()| "the file could not be read".to_owned())??
             }
             Source::Web(url) => {
                 Fetcher::for_run(network.clone(), exempt)
@@ -267,9 +396,11 @@ pub async fn load(
                     .await?
             }
         };
-        tokio::task::spawn_blocking(move || decode_and_parse(&bytes))
+        let cancel = Arc::clone(&cancel);
+        stage
+            .run(move || decode_and_parse(&bytes, &cancel))
             .await
-            .map_err(|_| "the list could not be read".to_owned())?
+            .map_err(|()| "the list could not be read".to_owned())?
     };
     match tokio::time::timeout(fetch::FETCH_DEADLINE, loading).await {
         Ok(loaded) => loaded.map_err(|reason| fbt::display_safe(&reason, fbt::MAX_DISPLAY_CHARS)),
@@ -283,8 +414,12 @@ pub async fn load(
 /// Reads a blocklist file: a regular file (not a folder, a device or a pipe), at most
 /// [`fetch::MAX_SOURCE_BYTES`]. With `roots` (a server's allowed folders) it must be inside one of them
 /// as written and again once every link in its path is followed, so a link inside the roots that leads
-/// out is refused. Blocks: run it on the blocking pool.
-pub fn read_file(path: &Path, roots: Option<&[Root]>) -> Result<Vec<u8>, String> {
+/// out is refused. Stops with [`CANCELLED`] once `cancel` is set. Blocks: run it on the blocking pool.
+pub fn read_file(
+    path: &Path,
+    roots: Option<&[Root]>,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, String> {
     let outside = || SettingsProblem::BlocklistOutsideRoots.message().to_owned();
     let target = match roots {
         Some(roots) => {
@@ -312,11 +447,12 @@ pub fn read_file(path: &Path, roots: Option<&[Root]>) -> Result<Vec<u8>, String>
     if !opened.is_file() {
         return Err("it is not a regular file".to_owned());
     }
-    read_capped(file, fetch::MAX_SOURCE_BYTES).map_err(|problem| match problem {
+    read_capped(file, fetch::MAX_SOURCE_BYTES, cancel).map_err(|problem| match problem {
         Capped::Over => format!(
             "it is larger than {} MiB",
             fetch::MAX_SOURCE_BYTES / (1024 * 1024)
         ),
+        Capped::Cancelled => CANCELLED.to_owned(),
         Capped::Io(problem) => cannot_read(&problem),
     })
 }
@@ -330,18 +466,35 @@ fn cannot_read(problem: &std::io::Error) -> String {
 enum Capped {
     /// There was more than the cap.
     Over,
+    /// The load was cancelled.
+    Cancelled,
     /// The reader failed.
     Io(std::io::Error),
 }
 
 /// Reads at most `cap` bytes from `reader`; more than that is [`Capped::Over`], found by reading one
-/// byte past the cap and no further.
-fn read_capped(reader: impl Read, cap: u64) -> Result<Vec<u8>, Capped> {
+/// byte past the cap and no further. `cancel` is looked at before every chunk of [`READ_CHUNK`] bytes,
+/// the first one included: once it is set the read stops with [`Capped::Cancelled`].
+fn read_capped(mut reader: impl Read, cap: u64, cancel: &AtomicBool) -> Result<Vec<u8>, Capped> {
+    let limit = cap.saturating_add(1);
     let mut bytes = Vec::new();
-    reader
-        .take(cap.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(Capped::Io)?;
+    let mut chunk = vec![0u8; READ_CHUNK];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Capped::Cancelled);
+        }
+        let room = limit.saturating_sub(bytes.len() as u64);
+        if room == 0 {
+            break;
+        }
+        let want = usize::try_from(room).map_or(READ_CHUNK, |room| room.min(READ_CHUNK));
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+            Err(problem) if problem.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(problem) => return Err(Capped::Io(problem)),
+        }
+    }
     if bytes.len() as u64 > cap {
         return Err(Capped::Over);
     }
@@ -349,27 +502,32 @@ fn read_capped(reader: impl Read, cap: u64) -> Result<Vec<u8>, Capped> {
 }
 
 /// The list's bytes as text: inflated when they start with gzip's magic, at most
-/// [`MAX_INFLATED_BYTES`] of output, counted while inflating.
-pub fn decode(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+/// [`MAX_INFLATED_BYTES`] of output, counted while inflating; [`CANCELLED`] once `cancel` is set.
+pub fn decode<'a>(
+    bytes: &'a [u8],
+    cancel: &AtomicBool,
+) -> Result<std::borrow::Cow<'a, [u8]>, String> {
     if !bytes.starts_with(&GZIP_MAGIC) {
         return Ok(std::borrow::Cow::Borrowed(bytes));
     }
     let inflating = flate2::read::MultiGzDecoder::new(bytes);
-    match read_capped(inflating, MAX_INFLATED_BYTES) {
+    match read_capped(inflating, MAX_INFLATED_BYTES, cancel) {
         Ok(text) => Ok(std::borrow::Cow::Owned(text)),
         Err(Capped::Over) => Err(format!(
             "it expands to more than {} MiB",
             MAX_INFLATED_BYTES / (1024 * 1024)
         )),
+        Err(Capped::Cancelled) => Err(CANCELLED.to_owned()),
         Err(Capped::Io(_)) => Err("it is not a gzip file that can be read".to_owned()),
     }
 }
 
 /// [`decode`] then [`parse::parse`], refusing a list with more than [`fbt::MAX_IP_FILTER_RANGES`]
-/// entries or with none. Blocks: run it on the blocking pool.
-pub fn decode_and_parse(bytes: &[u8]) -> Result<Parsed, String> {
-    let text = decode(bytes)?;
-    let (parsed, over) = parse::parse_capped(&text, fbt::MAX_IP_FILTER_RANGES);
+/// entries or with none; [`CANCELLED`] once `cancel` is set. Blocks: run it on the blocking pool.
+pub fn decode_and_parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Parsed, String> {
+    let text = decode(bytes, cancel)?;
+    let (parsed, over) = parse::parse_capped(&text, fbt::MAX_IP_FILTER_RANGES, cancel)
+        .map_err(|parse::Cancelled| CANCELLED.to_owned())?;
     if over {
         return Err(format!(
             "it has more than {} ranges",
@@ -429,21 +587,96 @@ mod tests {
         );
     }
 
+    fn going() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
     #[test]
     fn a_read_stops_one_byte_past_the_cap() {
-        assert_eq!(read_capped(&b"12345"[..], 5).expect("at the cap"), b"12345");
-        assert!(matches!(read_capped(&b"123456"[..], 5), Err(Capped::Over)));
+        assert_eq!(
+            read_capped(&b"12345"[..], 5, &going()).expect("at the cap"),
+            b"12345"
+        );
+        assert!(matches!(
+            read_capped(&b"123456"[..], 5, &going()),
+            Err(Capped::Over)
+        ));
+        // Over many chunks, too.
+        let long = vec![b'x'; 3 * READ_CHUNK + 7];
+        assert_eq!(
+            read_capped(&long[..], long.len() as u64, &going())
+                .expect("at the cap")
+                .len(),
+            long.len()
+        );
+        assert!(matches!(
+            read_capped(&long[..], long.len() as u64 - 1, &going()),
+            Err(Capped::Over)
+        ));
     }
 
     #[test]
     fn a_broken_gzip_is_a_reason_not_a_panic() {
         assert_eq!(
-            decode(&[0x1f, 0x8b, 0x08, 0x00, 0xff]).err(),
+            decode(&[0x1f, 0x8b, 0x08, 0x00, 0xff], &going()).err(),
             Some("it is not a gzip file that can be read".to_owned())
         );
         assert_eq!(
-            decode(b"1.2.3.4\n").expect("plain text").as_ref(),
+            decode(b"1.2.3.4\n", &going()).expect("plain text").as_ref(),
             b"1.2.3.4\n"
         );
+    }
+
+    /// With its load's cancel flag set, the capped reader (which reads files and inflates gzip) and the
+    /// parser stop with the cancelled error before they take anything from their input.
+    #[test]
+    fn a_cancelled_load_stops_its_work() {
+        let cancelled = AtomicBool::new(true);
+        let mut input = std::io::Cursor::new(b"1.2.3.4\n".repeat(10_000));
+        assert!(matches!(
+            read_capped(&mut input, fetch::MAX_SOURCE_BYTES, &cancelled),
+            Err(Capped::Cancelled)
+        ));
+        assert_eq!(input.position(), 0, "nothing was read");
+
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gzip, &b"1.2.3.4\n".repeat(10_000)).expect("gzip in memory");
+        let gzip = gzip.finish().expect("gzip in memory");
+        assert_eq!(decode(&gzip, &cancelled).err(), Some(CANCELLED.to_owned()));
+        assert_eq!(
+            decode_and_parse(b"1.2.3.4\n", &cancelled).err(),
+            Some(CANCELLED.to_owned())
+        );
+        assert!(
+            parse::parse_capped(b"1.2.3.4\n", 10, &cancelled).is_err(),
+            "the parse stops before its first line"
+        );
+
+        // Set midway, the read stops at its next chunk rather than at the end of the input.
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut midway = SetsFlagAfterOneRead {
+            flag: Arc::clone(&flag),
+            reads: 0,
+        };
+        assert!(matches!(
+            read_capped(&mut midway, u64::MAX - 1, &flag),
+            Err(Capped::Cancelled)
+        ));
+        assert_eq!(midway.reads, 1);
+    }
+
+    /// An endless reader that sets the cancel flag on its first read.
+    struct SetsFlagAfterOneRead {
+        flag: Arc<AtomicBool>,
+        reads: usize,
+    }
+
+    impl Read for SetsFlagAfterOneRead {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            self.flag.store(true, Ordering::SeqCst);
+            buf.fill(b'#');
+            Ok(buf.len())
+        }
     }
 }
