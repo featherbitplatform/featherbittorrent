@@ -21,12 +21,16 @@
  * rates and the buttons, into the app's title bar through the slots in `titleBarSlots`, with the
  * buttons at the toolbar's 36px so they fit the bar.
  *
+ * A refused click on `Use alternative limits` shows the server's own words beside the toggle until the
+ * next click; the settings are read again either way, so the toggle shows what the server holds.
+ *
  * @module components/Header
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { LogOut, Plus, Settings } from 'lucide-react'
+import { errorMessage } from '../api/client'
 import type { Api, AltSpeedSettings } from '../api/client'
 import { formatRate } from '../format'
 import type { LinkState } from '../live'
@@ -94,6 +98,8 @@ export default function Header({
   // server that has no `alt_speed` at all (which is then not shown).
   const [alt, setAlt] = useState<AltSpeedSettings | null>(null)
   const [altBusy, setAltBusy] = useState(false)
+  // The server's words for the last click it refused, until the next click.
+  const [altProblem, setAltProblem] = useState<string | null>(null)
   // The mounted flag: a read that lands after the header left the screen does nothing. The id:
   // only the answer to the latest read is applied, so a slow read never overwrites a newer one.
   const mounted = useRef(false)
@@ -132,10 +138,12 @@ export default function Header({
     if (client === undefined || alt === null || busy.current) return
     busy.current = true
     setAltBusy(true)
+    setAltProblem(null)
     try {
       await client.setAltSpeedActive(!alt.active)
-    } catch {
-      // The re-read below shows the truth, whatever the server did.
+    } catch (cause) {
+      // Said beside the toggle; the re-read below shows the truth, whatever the server did.
+      if (mounted.current) setAltProblem(errorMessage(cause))
     } finally {
       busy.current = false
       if (mounted.current) setAltBusy(false)
@@ -195,6 +203,11 @@ export default function Header({
         Use alternative limits
       </Button>
       {alt.active && <span className="text-[13px] text-muted">Alternative limits on</span>}
+      {altProblem !== null && (
+        <span role="alert" className="text-[13px] text-error">
+          {altProblem}
+        </span>
+      )}
     </div>
   )
   const buttons = (
