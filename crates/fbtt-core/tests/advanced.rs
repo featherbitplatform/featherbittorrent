@@ -539,6 +539,25 @@ async fn connected_to_a_server_the_player_is_still_saved_locally() {
     assert_eq!(file_config(&lib.paths).player, first);
     wait_for(&mut client, |snapshot| snapshot.player == first).await;
 
+    // A second save into that file keeps it that small: the keys it had, and the player.
+    let again = fake_player(&lib.dir.path().join("again.log"));
+    assert_eq!(
+        info_text(save_on_connection(&mut client, again.clone()).await),
+        "Saved."
+    );
+    let text = std::fs::read_to_string(lib.paths.config_file()).expect("the file");
+    let keys: Vec<String> = serde_norway::from_str::<serde_norway::Mapping>(&text)
+        .expect("a YAML mapping")
+        .keys()
+        .map(|key| key.as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(
+        keys,
+        vec!["player".to_string()],
+        "still only the player: {text}"
+    );
+    assert_eq!(file_config(&lib.paths).player, again);
+
     // A file with more in it: every other key survives the next save.
     let mut edited = file_config(&lib.paths);
     edited.limits.upload_kib = 55;

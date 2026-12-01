@@ -1253,6 +1253,8 @@ impl Config {
 
     /// [`edit_file`](Self::edit_file) with no config of a run's own to fall back on: the file is read
     /// without renaming anything, and only a file that reads as a config (or is not there) is written.
+    /// What is written is the keys the file already had plus the keys the change moved away from this
+    /// library's defaults, so a file that held only `player:` still holds only that after the next save.
     fn edit_file_alone<T>(
         paths: &Paths,
         change: impl FnOnce(&mut Config) -> Result<T, String>,
@@ -1262,36 +1264,28 @@ impl Config {
             Ok(Reading::Parsed(config)) => *config,
             // The player's setting is the one part not acted on, and it is read at its default.
             Ok(Reading::PlayerProblem(config, _)) => *config,
-            Ok(Reading::Absent) => return Self::create_minimal(paths, change),
+            Ok(Reading::Absent) => Config::default_for(paths),
             Ok(Reading::ProxyProblem(problem)) => return Err(problem.message()),
             Ok(Reading::Unparsable { error, .. }) => return Err(problem_line(&file, &error)),
             Err(problem) => return Err(problem.to_string()),
         };
-        let value = change(&mut config)?;
-        config.save(&file).map_err(|error| error.to_string())?;
-        Ok(value)
-    }
-
-    /// The file a client that never had one gets: only the keys `change` moved away from this
-    /// library's defaults.
-    fn create_minimal<T>(
-        paths: &Paths,
-        change: impl FnOnce(&mut Config) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let file = paths.config_file();
-        let defaults = Config::default_for(paths);
-        let mut config = defaults.clone();
+        // The keys the file holds now, read off the same bytes' top level: none for a file not there.
+        let present: Vec<Value> = std::fs::read(&file)
+            .ok()
+            .and_then(|bytes| serde_norway::from_slice::<serde_norway::Mapping>(&bytes).ok())
+            .map(|mapping| mapping.keys().cloned().collect())
+            .unwrap_or_default();
         let value = change(&mut config)?;
         let as_yaml = |config: &Config| {
             serde_norway::to_value(config.for_the_file())
                 .map_err(|error| format!("the config cannot be written as YAML: {error}"))
         };
         let (Value::Mapping(mut wanted), Value::Mapping(default)) =
-            (as_yaml(&config)?, as_yaml(&defaults)?)
+            (as_yaml(&config)?, as_yaml(&Config::default_for(paths))?)
         else {
             return Err("the config cannot be written as YAML".to_string());
         };
-        wanted.retain(|key, value| default.get(key) != Some(value));
+        wanted.retain(|key, value| present.contains(key) || default.get(key) != Some(value));
         let text = serde_norway::to_string(&wanted)
             .map_err(|error| format!("the config cannot be written as YAML: {error}"))?;
         if let Some(parent) = file

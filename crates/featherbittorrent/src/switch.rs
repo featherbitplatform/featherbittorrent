@@ -197,9 +197,10 @@ fn remembered_ui(login: &Login) -> Option<LastUsed> {
 /// macOS a keychain can be waiting for somebody to unlock it - so neither happens on the thread that draws
 /// the screen: each goes to this run's one worker thread (see [`Jobs`], [`send_work`]) and whatever it says
 /// arrives on this queue, which the loop reads whenever it turns up (see [`run_loop`]). What a job needs -
-/// this library's files and where its connect passwords live - travels with the job because that is all this run ever sends away for. The config does not: a switch
-/// reads `config.yaml` again (see [`local_config`]) because it needs the answer in hand before it can start
-/// an engine on it, and that read happens between two turns of the loop, where nothing is drawing.
+/// this library's files and where its connect passwords live - travels with the job because that is all
+/// this run ever sends away for. The config does not: a switch reads `config.yaml` again (see
+/// [`local_config`]) because it needs the answer in hand before it can start an engine on it, and that
+/// read happens between two turns of the loop, where nothing is drawing.
 ///
 /// The worker thread holds the only sending end of that notice queue, which is what keeps it open for the
 /// run's whole life: a queue with no senders left reads as a closed one, and the loop would be told there is
