@@ -573,6 +573,37 @@ async fn an_unknown_interface_is_refused_locally() {
     shutdown(client, task).await;
 }
 
+/// A privacy save that keeps a bound interface that is away is a save like any other: its answer is
+/// `Saved.`, with no error line before it (the view's `interface_up` says the run is waiting), so a
+/// screen that takes the first error as the save's answer does not read it as refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_with_the_interface_away_answers_saved_only() {
+    let lib = Library::new("privacy_save_away");
+    let config = Config {
+        privacy: privacy(false, false, false, Some(IFACE)),
+        ..lib.config.clone()
+    };
+    let fake = FakeInterfaces::new(Vec::new());
+    let (mut client, task, session) = start(&lib, config, without_watcher(&fake)).await;
+    assert_eq!(
+        error_text(notice(&mut client).await),
+        format!("Waiting for {IFACE}: no traffic until it is back"),
+        "the start says it is waiting"
+    );
+
+    let answer = save_privacy(&mut client, privacy(false, true, false, Some(IFACE))).await;
+    assert_eq!(
+        info_text(answer),
+        "Saved.",
+        "the save's first notice is its answer"
+    );
+    assert_eq!(session.network_settings().bind, Some(vec![]));
+    let view = privacy_view(&mut client, |view| view.pex).await;
+    assert_eq!(view.interface_up, Some(false), "the view says it is waiting");
+
+    shutdown(client, task).await;
+}
+
 /// Binding by a save and unbinding by saving no interface: the engine moves onto the interface's
 /// addresses and back to any address, both without a restart.
 #[tokio::test(flavor = "multi_thread")]

@@ -1528,10 +1528,12 @@ impl Backend {
         }
         let Some(error_line) = error_line else {
             self.base_settings = next;
+            // Logged, not sent: the save stands and its answer is `Saved.`, and the view already says
+            // the run is waiting (`interface_up`). An error notice here would read as the save's answer.
             if let Some(name) = binding.name.as_deref()
                 && !binding.up()
             {
-                self.notify(Notice::Error(waiting_for(name)));
+                tracing::info!("{}", waiting_for(name));
             }
             self.binding = binding;
             if reload {
