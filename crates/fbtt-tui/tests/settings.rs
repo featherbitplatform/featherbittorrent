@@ -3847,10 +3847,314 @@ fn the_footer_names_the_keys_of_the_advanced_rows() {
         "editing the arguments: {line}"
     );
     assert!(line.contains("Esc done"), "editing the arguments: {line}");
+    assert!(
+        line.contains("Up/Down line"),
+        "editing the arguments: {line}"
+    );
     // A one-line field keeps Enter for done.
     press(&mut model, &snap, KeyCode::Esc);
     press(&mut model, &snap, KeyCode::Up);
     press(&mut model, &snap, KeyCode::Enter);
     let line = footer(&model, &snap);
     assert!(line.contains("Enter done"), "editing the program: {line}");
+}
+
+// Fix round 1: the untouched player, the leave question's chain both ways, line moves in the arguments,
+// the saving state on both Save rows, and snapshots and Esc while either half is being edited.
+
+const ARGS_REWRITTEN: &str =
+    "Some arguments hold a line break or only spaces. If you edit them, they are saved one a line.";
+
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn an_untouched_player_form_sends_exactly_what_was_loaded() {
+    let loaded = player("mpv ", &["--title=a\nb", "", "  "]);
+    let snap = with_advanced(advanced_view(), loaded.clone());
+    let mut model = open_player(&snap);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(flat(&text).contains(ARGS_REWRITTEN), "{text}");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(
+        saved_player(&actions),
+        loaded,
+        "an untouched save rewrote it"
+    );
+    let _ = saved(&mut model);
+    // Saved untouched again, after its answer, it is still exactly what was loaded.
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(saved_player(&actions), loaded);
+    let _ = saved(&mut model);
+    // Edited, it is saved one a line, with the program trimmed.
+    replace_field(&mut model, &snap, "vlc ");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(saved_player(&actions), player("vlc", &["--title=a", "b"]));
+
+    // Arguments that show one a line need no such line.
+    let snap = advanced_snap();
+    let model = open_player(&snap);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(!flat(&text).contains(ARGS_REWRITTEN), "{text}");
+}
+
+/// The cache and the program changed, the player saved first with Ctrl+S on its row, then Esc and `s`
+/// while that save is out.
+fn leave_after_a_player_save(snap: &Snapshot) -> Model {
+    let mut model = open_advanced(snap);
+    replace_field(&mut model, snap, "128");
+    down(&mut model, snap, 4);
+    replace_field(&mut model, snap, "vlc");
+    let actions = model.handle_key(ctrl_s(), snap);
+    assert_eq!(saved_player(&actions).program, "vlc");
+    press(&mut model, snap, KeyCode::Esc);
+    assert!(
+        model.handle_key(letter('s'), snap).is_empty(),
+        "a second save went out while the player's was out"
+    );
+    model
+}
+
+#[test]
+fn save_changes_after_a_player_save_sends_the_disk_half() {
+    let snap = advanced_snap();
+    let mut model = leave_after_a_player_save(&snap);
+    let actions = saved(&mut model);
+    assert_eq!(advanced_change(&actions).cache_size_mib, 128);
+    assert!(
+        model.settings.is_some(),
+        "left before the disk half was saved"
+    );
+    assert!(saved(&mut model).is_empty());
+    assert!(
+        model.settings.is_none(),
+        "did not leave once both were saved"
+    );
+}
+
+#[test]
+fn save_changes_stops_when_the_disk_save_is_refused() {
+    let snap = advanced_snap();
+    let line = "the engine did not take it";
+    // The disk half first: refused, the player is not sent.
+    let mut model = open_advanced(&snap);
+    replace_field(&mut model, &snap, "128");
+    down(&mut model, &snap, 4);
+    replace_field(&mut model, &snap, "vlc");
+    press(&mut model, &snap, KeyCode::Esc);
+    let actions = model.handle_key(letter('s'), &snap);
+    assert_eq!(advanced_change(&actions).cache_size_mib, 128);
+    let actions = model.push_notice(Notice::Error(line.to_string()), Instant::now());
+    assert!(actions.is_empty(), "the chain went on: {actions:?}");
+    assert!(model.settings.is_some(), "the screen closed");
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(text.contains(line), "{text}");
+    assert!(text.contains("128") && text.contains("vlc"), "{text}");
+
+    // The player first: the disk half sent after it is refused, and the screen stays.
+    let mut model = leave_after_a_player_save(&snap);
+    advanced_change(&saved(&mut model));
+    let actions = model.push_notice(Notice::Error(line.to_string()), Instant::now());
+    assert!(actions.is_empty(), "{actions:?}");
+    assert!(model.settings.is_some(), "the screen closed");
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(text.contains(line), "{text}");
+    assert!(text.contains("128"), "{text}");
+}
+
+#[test]
+fn save_changes_stops_when_the_disk_save_times_out() {
+    let snap = advanced_snap();
+    let start = Instant::now();
+    let late = start + std::time::Duration::from_secs(11);
+    // The disk half first: no answer, the player is not sent, a late answer sends nothing.
+    let mut model = open_advanced(&snap);
+    replace_field(&mut model, &snap, "128");
+    down(&mut model, &snap, 4);
+    replace_field(&mut model, &snap, "vlc");
+    press(&mut model, &snap, KeyCode::Esc);
+    advanced_change(&model.handle_key(letter('s'), &snap));
+    model.tick(start);
+    model.tick(late);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(text.contains("No answer from the server."), "{text}");
+    let actions = model.push_notice(Notice::Info("Saved.".to_string()), late);
+    assert!(actions.is_empty(), "the chain went on: {actions:?}");
+    assert!(model.settings.is_some(), "the screen closed");
+
+    // The player first: the disk half sent after it times out, and the screen stays.
+    let mut model = leave_after_a_player_save(&snap);
+    advanced_change(&saved(&mut model));
+    model.tick(start);
+    model.tick(late);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(text.contains("No answer from the server."), "{text}");
+    assert!(
+        model
+            .push_notice(Notice::Info("Saved.".to_string()), late)
+            .is_empty()
+    );
+    assert!(model.settings.is_some(), "the screen closed");
+}
+
+#[test]
+fn up_and_down_move_between_the_argument_lines() {
+    let snap = advanced_snap();
+    let mut model = open_player(&snap);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Enter);
+    for _ in 0..10 {
+        press(&mut model, &snap, KeyCode::Backspace);
+    }
+    for c in "日本語".chars() {
+        model.handle_key(letter(c), &snap);
+    }
+    press(&mut model, &snap, KeyCode::Enter);
+    model.handle_key(letter('é'), &snap);
+    press(&mut model, &snap, KeyCode::Enter);
+    for c in "--long".chars() {
+        model.handle_key(letter(c), &snap);
+    }
+    // Up from column 6 lands at the end of the shorter line above.
+    press(&mut model, &snap, KeyCode::Up);
+    model.handle_key(letter('X'), &snap);
+    // Up again keeps the column, 2, inside a line of wide characters.
+    press(&mut model, &snap, KeyCode::Up);
+    model.handle_key(letter('Y'), &snap);
+    // Down twice: the column, 3, is cut to 2 on the shorter line between, and stays 2 below it.
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Down);
+    model.handle_key(letter('Z'), &snap);
+    // Home and End act on the line the caret is on.
+    press(&mut model, &snap, KeyCode::Home);
+    model.handle_key(letter('H'), &snap);
+    press(&mut model, &snap, KeyCode::End);
+    model.handle_key(letter('E'), &snap);
+    press(&mut model, &snap, KeyCode::Esc);
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(
+        saved_player(&actions).args,
+        vec![
+            "日本Y語".to_string(),
+            "éX".to_string(),
+            "H--ZlongE".to_string()
+        ]
+    );
+
+    // Up on the first line leaves the field for the row above, as on any other row.
+    let mut model = open_player(&snap);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Enter);
+    press(&mut model, &snap, KeyCode::Up);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(text.contains("> Player program"), "{text}");
+}
+
+#[test]
+fn both_save_rows_say_saving_while_either_save_is_out() {
+    let snap = advanced_snap();
+    let mut model = open_player(&snap);
+    replace_field(&mut model, &snap, "vlc");
+    saved_player(&model.handle_key(ctrl_s(), &snap));
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert_eq!(text.matches("saving").count(), 2, "{text}");
+    let _ = saved(&mut model);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert_eq!(text.matches("saving").count(), 0, "{text}");
+
+    let mut model = open_advanced(&snap);
+    replace_field(&mut model, &snap, "64");
+    advanced_change(&model.handle_key(ctrl_s(), &snap));
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert_eq!(text.matches("saving").count(), 2, "{text}");
+}
+
+#[test]
+fn a_snapshot_does_not_overwrite_what_is_typed_in_either_half() {
+    let snap = advanced_snap();
+    let mut model = open_player(&snap);
+    replace_field(&mut model, &snap, "vlc");
+    let newer = with_advanced(
+        fbtt_core::AdvancedView {
+            cache_size_mib: 64,
+            ..advanced_view()
+        },
+        player("other", &["--new"]),
+    );
+    model.sync_selection(&newer);
+    let text = Screen::new(&model, &newer, 120, 40).text();
+    assert!(text.contains("vlc") && !text.contains("other"), "{text}");
+    assert_eq!(
+        saved_player(&model.handle_key(ctrl_s(), &newer)),
+        player("vlc", &["--fs"])
+    );
+
+    let mut model = open_advanced(&snap);
+    replace_field(&mut model, &snap, "128");
+    model.sync_selection(&newer);
+    let text = Screen::new(&model, &newer, 120, 40).text();
+    assert!(text.contains("128"), "{text}");
+    assert_eq!(
+        advanced_change(&model.handle_key(ctrl_s(), &newer)).cache_size_mib,
+        128
+    );
+}
+
+#[test]
+fn esc_inside_the_arguments_editor_does_not_ask() {
+    let snap = advanced_snap();
+    let mut model = open_player(&snap);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Enter);
+    model.handle_key(letter('x'), &snap);
+    assert!(press(&mut model, &snap, KeyCode::Esc).is_empty());
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(model.settings.is_some());
+    assert!(!text.contains("You have unsaved changes"), "{text}");
+    // The next Esc is the one that asks.
+    press(&mut model, &snap, KeyCode::Esc);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("You have unsaved changes in Advanced."),
+        "{text}"
+    );
+}
+
+#[test]
+fn wide_arguments_edited_across_line_breaks_draw() {
+    let snap = advanced_snap();
+    let mut model = open_player(&snap);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Enter);
+    for c in "\n日本語の字幕\né\u{301}ü\n\n界".chars() {
+        if c == '\n' {
+            press(&mut model, &snap, KeyCode::Enter);
+        } else {
+            model.handle_key(letter(c), &snap);
+        }
+    }
+    for step in 0..20 {
+        for width in [30, 60] {
+            draw_inside(&model, &snap, width, 10);
+        }
+        let _ = Screen::new(&model, &snap, 120, 40).text();
+        match step % 4 {
+            0 => press(&mut model, &snap, KeyCode::Up),
+            1 => press(&mut model, &snap, KeyCode::Right),
+            2 => press(&mut model, &snap, KeyCode::Down),
+            _ => press(&mut model, &snap, KeyCode::Backspace),
+        };
+        if !footer(&model, &snap).contains("new line") {
+            // Up on the first line left the field: back in.
+            press(&mut model, &snap, KeyCode::Down);
+            press(&mut model, &snap, KeyCode::Enter);
+        }
+    }
+    for _ in 0..40 {
+        press(&mut model, &snap, KeyCode::Backspace);
+        for width in [30, 45] {
+            draw_inside(&model, &snap, width, 10);
+        }
+    }
 }

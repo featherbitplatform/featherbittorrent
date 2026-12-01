@@ -165,8 +165,9 @@ enum SentValues {
     Advanced(AdvancedBase),
     /// The player's program and arguments, as typed. A `Command::SavePlayer` is answered the way a
     /// settings save is (`Saved.` or a refusal), so it goes out as a save of its own and only one
-    /// save is ever out: an answer always belongs to the values this names.
-    Player(PlayerBase),
+    /// save is ever out: an answer always belongs to the values this names. Beside them, the player as it
+    /// went out, which is what the form saves again while it is left untouched.
+    Player(PlayerBase, PlayerConfig),
 }
 
 /// What a notice did to the screen: whether the screen should close, and the command it owes
@@ -1698,8 +1699,73 @@ pub(crate) struct PlayerForm {
     /// The arguments, one a line: the text holds line breaks.
     pub(crate) args: Input,
     base: PlayerBase,
+    /// The player exactly as it was loaded or last saved. An untouched form saves this, not what its
+    /// text reads back as: a hand-edited argument holding a line break, or holding nothing but spaces,
+    /// cannot be shown one a line, and a program with spaces around it would come back trimmed.
+    loaded: PlayerConfig,
     /// The row refused last, drawn red.
     pub(crate) invalid: Option<AdvancedRow>,
+}
+
+/// What the Advanced section says under the arguments when the loaded ones cannot be shown one a line.
+pub(crate) const ARGS_REWRITTEN: &str =
+    "Some arguments hold a line break or only spaces. If you edit them, they are saved one a line.";
+
+/// The text of a field that holds line breaks, as characters, with the caret kept inside it.
+fn caret_chars(input: &Input) -> (Vec<char>, usize) {
+    let chars: Vec<char> = input.text.chars().collect();
+    let at = input.cursor.min(chars.len());
+    (chars, at)
+}
+
+/// Where the caret's line starts and ends, in characters: its first character, and the line break
+/// after it (or the end of the text).
+fn line_bounds(input: &Input) -> (usize, usize) {
+    let (chars, at) = caret_chars(input);
+    let start = chars[..at]
+        .iter()
+        .rposition(|c| *c == '\n')
+        .map_or(0, |n| n + 1);
+    let end = chars[at..]
+        .iter()
+        .position(|c| *c == '\n')
+        .map_or(chars.len(), |n| at + n);
+    (start, end)
+}
+
+/// Moves the caret to the line above, at the same column where that line is long enough and at its
+/// end where it is not. False on the first line, which has none above.
+fn line_up(input: &mut Input) -> bool {
+    let (start, _) = line_bounds(input);
+    if start == 0 {
+        return false;
+    }
+    let column = input.cursor.min(input.text.chars().count()) - start;
+    let (chars, _) = caret_chars(input);
+    let above_end = start - 1;
+    let above_start = chars[..above_end]
+        .iter()
+        .rposition(|c| *c == '\n')
+        .map_or(0, |n| n + 1);
+    input.cursor = above_start + column.min(above_end - above_start);
+    true
+}
+
+/// Moves the caret to the line below, the same way. False on the last line.
+fn line_down(input: &mut Input) -> bool {
+    let (start, end) = line_bounds(input);
+    let (chars, at) = caret_chars(input);
+    if end == chars.len() {
+        return false;
+    }
+    let column = at - start;
+    let below_start = end + 1;
+    let below_end = chars[below_start..]
+        .iter()
+        .position(|c| *c == '\n')
+        .map_or(chars.len(), |n| below_start + n);
+    input.cursor = below_start + column.min(below_end - below_start);
+    true
 }
 
 /// The arguments the text holds: one a line, as typed. A line with nothing on it but spaces is dropped;
@@ -1722,8 +1788,18 @@ impl PlayerForm {
             program: Input::new(base.program.clone()),
             args: Input::new(base.args.clone()),
             base,
+            loaded: player.clone(),
             invalid: None,
         }
+    }
+
+    /// Whether the loaded arguments cannot be shown one a line: one holds a line break, or nothing but
+    /// spaces. Saved untouched they go out as they are; edited, they are saved one a line.
+    pub(crate) fn rewrites_arguments(&self) -> bool {
+        self.loaded
+            .args
+            .iter()
+            .any(|arg| arg.contains('\n') || arg.trim().is_empty())
     }
 
     fn values(&self) -> PlayerBase {
@@ -1744,9 +1820,13 @@ impl PlayerForm {
         self.invalid = None;
     }
 
-    /// The player to save, or the line the core's own check (`player_problem`) refuses it with. The
-    /// program is trimmed; the arguments are [`arguments_of`] the text.
+    /// The player to save, or the line the core's own check (`player_problem`) refuses it with. Left
+    /// untouched, it is the player as it was loaded, exactly. Edited, the program is trimmed and the
+    /// arguments are [`arguments_of`] the text.
     fn change(&mut self) -> Result<PlayerConfig, String> {
+        if !self.dirty() {
+            return Ok(self.loaded.clone());
+        }
         let player = PlayerConfig {
             program: self.program.text.trim().to_string(),
             args: arguments_of(&self.args.text),
@@ -1900,7 +1980,11 @@ impl SettingsScreen {
         self.refresh(&snap.settings);
         // The player is this machine's, so it comes with every snapshot, whatever the server has.
         let fresh = PlayerForm::new(&snap.player);
-        if !self.player.dirty() && (!self.player_loaded || fresh.base != self.player.base) {
+        if !self.player.dirty()
+            && (!self.player_loaded
+                || fresh.base != self.player.base
+                || fresh.loaded != self.player.loaded)
+        {
             self.player = fresh;
         }
         self.player_loaded = true;
@@ -2090,17 +2174,6 @@ impl SettingsScreen {
             FIRST_PLAYER_ROW
         };
         ADVANCED_ROWS[self.advanced.row.clamp(first, ADVANCED_ROWS.len() - 1)]
-    }
-
-    /// Whether the player's save is the one out.
-    pub(crate) fn saving_player(&self) -> bool {
-        matches!(
-            self.in_flight,
-            Some(InFlight {
-                sent: SentValues::Player(_),
-                ..
-            })
-        )
     }
 
     /// Whether the arguments field is being edited: Enter then starts a new line.
@@ -2545,6 +2618,27 @@ impl SettingsScreen {
             self.error = None;
             return ScreenAnswer::Stay;
         }
+        // Up and Down move between the argument lines, and Home and End act on the line the caret is
+        // on. Up on the first line and Down on the last leave the field, as on any other row.
+        if self.editing_arguments() {
+            let args = &mut self.player.args;
+            let moved = match key.code {
+                KeyCode::Up => line_up(args),
+                KeyCode::Down => line_down(args),
+                KeyCode::Home => {
+                    args.cursor = line_bounds(args).0;
+                    true
+                }
+                KeyCode::End => {
+                    args.cursor = line_bounds(args).1;
+                    true
+                }
+                _ => false,
+            };
+            if moved {
+                return ScreenAnswer::Stay;
+            }
+        }
         match key.code {
             KeyCode::Enter | KeyCode::Esc => self.editing = false,
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
@@ -2810,20 +2904,9 @@ impl SettingsScreen {
                         None => return ScreenAnswer::Stay,
                     }
                 } else {
-                    if !self.disk_shown() {
-                        return ScreenAnswer::Stay;
-                    }
-                    match self.advanced.change() {
-                        Ok(change) => (
-                            Command::Settings(SettingsCommand::Save(SettingsChange::Advanced(
-                                change,
-                            ))),
-                            SentValues::Advanced(self.advanced.values()),
-                        ),
-                        Err(refusal) => {
-                            self.error = Some(refusal.to_string());
-                            return ScreenAnswer::Stay;
-                        }
+                    match self.disk_save() {
+                        Some(save) => save,
+                        None => return ScreenAnswer::Stay,
                     }
                 }
             }
@@ -2844,11 +2927,29 @@ impl SettingsScreen {
         }
         match self.player.change() {
             Ok(player) => Some((
-                Command::SavePlayer(player),
-                SentValues::Player(self.player.values()),
+                Command::SavePlayer(player.clone()),
+                SentValues::Player(self.player.values(), player),
             )),
             Err(refusal) => {
                 self.error = Some(refusal);
+                None
+            }
+        }
+    }
+
+    /// The disk half's save, or `None`: the half is not shown, or the form refused it, with the line on
+    /// the error row. It never reads the player.
+    fn disk_save(&mut self) -> Option<(Command, SentValues)> {
+        if !self.disk_shown() {
+            return None;
+        }
+        match self.advanced.change() {
+            Ok(change) => Some((
+                Command::Settings(SettingsCommand::Save(SettingsChange::Advanced(change))),
+                SentValues::Advanced(self.advanced.values()),
+            )),
+            Err(refusal) => {
+                self.error = Some(refusal.to_string());
                 None
             }
         }
@@ -2864,6 +2965,7 @@ impl SettingsScreen {
         let pending = flight.pending;
         let was_speed = matches!(flight.sent, SentValues::Speed(..));
         let was_disk = matches!(flight.sent, SentValues::Advanced(_));
+        let was_player = matches!(flight.sent, SentValues::Player(..));
         match flight.sent {
             SentValues::Speed(values, _) => self.speed.base = values,
             SentValues::AltSpeed(values) => self.speed.alt_base = values,
@@ -2887,12 +2989,25 @@ impl SettingsScreen {
             SentValues::Connection(base) => self.connection.base = base,
             SentValues::Privacy(base) => self.privacy.base = base,
             SentValues::Advanced(base) => self.advanced.base = base,
-            SentValues::Player(base) => self.player.base = base,
+            SentValues::Player(base, player) => {
+                self.player.base = base;
+                self.player.loaded = player;
+            }
         }
-        // The question on the way out saved the disk half first: the player, if it is unsaved, goes
-        // out now, and the screen waits for its answer too.
-        if was_disk && pending.is_some() && self.player.dirty() {
-            let Some((command, sent)) = self.player_save() else {
+        // The question on the way out saves both halves, one after the other, whichever went first:
+        // the other, if it is unsaved, goes out now, and the screen waits for its answer too. A refusal,
+        // in the form or from the backend, or a timeout ends the chain with the line shown.
+        let next = if pending.is_none() {
+            None
+        } else if was_disk && self.player.dirty() {
+            Some(self.player_save())
+        } else if was_player && self.advanced_disk_dirty() {
+            Some(self.disk_save())
+        } else {
+            None
+        };
+        if let Some(next) = next {
+            let Some((command, sent)) = next else {
                 return NoticeAnswer::stay();
             };
             self.in_flight = Some(InFlight {
@@ -3035,7 +3150,7 @@ impl SettingsScreen {
                 if let Some(flight) = flight
                     && text == TOO_OLD
                     && TOO_OLD_ROUTES.contains(&flight.section)
-                    && !matches!(flight.sent, SentValues::Player(_))
+                    && !matches!(flight.sent, SentValues::Player(..))
                 {
                     self.mark_too_old(flight.section);
                     return NoticeAnswer::stay();

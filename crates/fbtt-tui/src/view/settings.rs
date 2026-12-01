@@ -16,10 +16,10 @@ use crate::format;
 use crate::modal::{Input, Masked, keys_hint};
 use crate::model::Model;
 use crate::settings::{
-    AdvancedRow, ConnectionRow, DAY_NAMES, DownloadsRow, Focus, HTTP_HELP, INCOMING_OFF_NOTE,
-    INTERFACE_HELP, NEW_ADDRESS, PLAYER_HELP, PROXY_HELP, PrivacyRow, ProxyRow, SECTIONS,
-    SEEDING_HELP, SET_IN_CONFIG, SeedingRow, SettingsScreen, SpeedRow, TOO_OLD, TuiSection,
-    UDP_LINE, normal_row,
+    ARGS_REWRITTEN, AdvancedRow, ConnectionRow, DAY_NAMES, DownloadsRow, Focus, HTTP_HELP,
+    INCOMING_OFF_NOTE, INTERFACE_HELP, NEW_ADDRESS, PLAYER_HELP, PROXY_HELP, PrivacyRow, ProxyRow,
+    SECTIONS, SEEDING_HELP, SET_IN_CONFIG, SeedingRow, SettingsScreen, SpeedRow, TOO_OLD,
+    TuiSection, UDP_LINE, normal_row,
 };
 use crate::theme;
 
@@ -113,9 +113,12 @@ fn footer_line(screen: &SettingsScreen) -> Line<'static> {
             keys_hint(&[("Up/Down", "section"), ("Tab", "fields"), ("Esc", "back")])
         }
         // The arguments are one a line: Enter starts the next one, so Esc is the way out.
-        (Focus::Fields, true) if screen.editing_arguments() => {
-            keys_hint(&[("Enter", "new line"), ("Esc", "done"), ("Ctrl+S", "save")])
-        }
+        (Focus::Fields, true) if screen.editing_arguments() => keys_hint(&[
+            ("Enter", "new line"),
+            ("Up/Down", "line"),
+            ("Esc", "done"),
+            ("Ctrl+S", "save"),
+        ]),
         (Focus::Fields, true) => keys_hint(&[("Enter", "done"), ("Ctrl+S", "save")]),
         // A choice row goes through its choices with Left and Right; it has no text to edit.
         (Focus::Fields, false) if screen.on_choice() => keys_hint(&[
@@ -921,10 +924,9 @@ fn advanced_lines(
         ));
         lines.push(Line::default());
         mark(lines, AdvancedRow::SaveDisk);
-        lines.push(save_row(
-            on(AdvancedRow::SaveDisk),
-            screen.saving() && !screen.saving_player(),
-        ));
+        // One save is out at a time, whichever half it is: both Save rows say so, since neither sends
+        // until it is answered.
+        lines.push(save_row(on(AdvancedRow::SaveDisk), screen.saving()));
     } else if let Some(error) = &screen.load_error {
         lines.push(Line::from(Span::styled(
             format::safe(error),
@@ -962,14 +964,14 @@ fn advanced_lines(
     if at == AdvancedRow::Arguments {
         *cursor_line = start + caret_line;
     }
+    if form.rewrites_arguments() {
+        lines.extend(wrapped(ARGS_REWRITTEN, width, theme::INK_400));
+    }
     lines.push(Line::default());
     if at == AdvancedRow::SavePlayer {
         *cursor_line = lines.len();
     }
-    lines.push(save_row(
-        on(AdvancedRow::SavePlayer),
-        screen.saving_player(),
-    ));
+    lines.push(save_row(on(AdvancedRow::SavePlayer), screen.saving()));
 }
 
 /// The arguments field: one argument a line, the first beside the label and the rest under it. Each
