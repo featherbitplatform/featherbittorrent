@@ -4,7 +4,7 @@ A BitTorrent client for the terminal, the browser and the desktop, built on
 [fbt-lib](https://github.com/featherbitplatform/fbt-lib), a from-scratch pure-Rust BitTorrent library.
 It keeps the shape people know from uTorrent, Deluge and qBittorrent (a torrent list with a detail
 pane, a daemon and a thin client) and aims to be snappier and lighter: keypresses that feel instant,
-redraws that stay smooth with hundreds of torrents, and a server small enough for a Raspberry Pi 2B.
+redraws that stay smooth with hundreds of torrents, and a server small enough for a Raspberry Pi.
 
 **Documentation:** <https://featherbitplatform.github.io/featherbittorrent/>
 
@@ -37,7 +37,7 @@ laptop over the LAN or through a reverse proxy.
 
 Downloads are on the [releases page](https://github.com/featherbitplatform/featherbittorrent/releases),
 each file beside its own `.sha256`. [Install](docs/install.md) says which file is for your system and
-how to check it. Every release has three packages:
+how to check it. Every release ships three programs:
 
 - `featherbittorrent`: the full build, the terminal client and the server with the web UI.
 - `featherbittorrent-headless`: the same without the web UI.
@@ -84,8 +84,14 @@ cargo build -p featherbittorrent
 npm --prefix web ci && npm --prefix web run build
 cargo build -p featherbittorrent --features web-ui
 
-# The desktop app (on Linux it needs the webview libraries named in CLAUDE.md):
+# The desktop app (Linux needs extra libraries first, see below):
 cargo run -p featherbittorrent-desktop
+```
+
+On Debian and Ubuntu (22.04 or newer) the desktop app builds against these:
+
+```
+sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libayatana-appindicator3-dev librsvg2-dev
 ```
 
 `featherbittorrent --version` says `(full)` or `(headless)`. To try a build without touching your own
@@ -97,7 +103,7 @@ FBTT_CONFIG_DIR=/tmp/fbtt-config FBTT_DATA_DIR=/tmp/fbtt-data cargo run -p feath
 
 ## Contributing
 
-Every change passes the same gates locally and in CI (Linux, macOS and Windows):
+Every change passes the same gates locally and in CI (clippy and tests on Linux, macOS and Windows):
 
 ```
 cargo fmt --all --check
