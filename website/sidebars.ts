@@ -4,6 +4,7 @@ const sidebars: SidebarsConfig = {
   docs: [
     'intro',
     {type: 'doc', id: 'install', label: 'Install'},
+    {type: 'doc', id: 'terminal', label: 'Terminal client'},
     {type: 'doc', id: 'desktop', label: 'Desktop app'},
     {type: 'doc', id: 'web-ui', label: 'Web UI'},
     {type: 'doc', id: 'server', label: 'Server'},
