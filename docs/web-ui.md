@@ -118,6 +118,10 @@ Pressing `Play` also puts that file first: it goes to High priority and its piec
 playback can start sooner, while the torrent's other files keep their priorities; the `Priority` column
 of the Files tab shows it, and changing it there changes it back.
 
+Playing an unfinished file of a paused torrent asks first, because a paused torrent downloads
+nothing and the player can only show the part that is already here. The answers are to resume the
+download and play, to play what is already there, or to cancel.
+
 ### How a file is played
 
 The player tries one of three ways in the order listed below:

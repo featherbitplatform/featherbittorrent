@@ -492,6 +492,7 @@ export default function Torrents({
                 client={client}
                 tick={tick}
                 name={selectedName}
+                paused={selectedRow?.rowState === 'paused'}
                 onDismiss={() => {
                   setSelectedId(null)
                 }}
