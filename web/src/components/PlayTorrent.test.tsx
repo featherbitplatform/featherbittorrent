@@ -46,13 +46,15 @@ function file(index: number, path: string, over: Partial<FileInfo> = {}): FileIn
 function fakeClient(answer: FileInfo[] | (() => Promise<FileInfo[]>)): {
   client: Api
   files: ReturnType<typeof vi.fn>
+  probe: ReturnType<typeof vi.fn>
 } {
   const files = vi.fn(typeof answer === 'function' ? answer : async () => answer)
+  const probe = vi.fn(() => new Promise<never>(() => {}))
   const client = {
     files,
-    probe: () => new Promise<never>(() => {}),
+    probe,
   } as unknown as Api
-  return { client, files }
+  return { client, files, probe }
 }
 
 /** The player's dialog names itself after the file it plays. */
@@ -100,11 +102,13 @@ describe('playing a torrent', () => {
   })
 
   it('several playable files ask which one, in file order, and the chosen one plays', async () => {
-    const { client } = fakeClient([
-      file(0, 'first.mkv'),
-      file(1, 'second.mp4'),
-      file(2, 'pad.mkv', { pad: true }),
-      file(3, 'notes.txt'),
+    // A non-video first, so a chosen file's index is not its position in the playable list: the
+    // player must be opened on the index, not on where the choice sits.
+    const { client, probe } = fakeClient([
+      file(0, 'notes.txt'),
+      file(1, 'first.mkv'),
+      file(2, 'second.mp4'),
+      file(3, 'pad.mkv', { pad: true }),
       file(4, 'third.webm'),
     ])
     render(play(client))
@@ -128,6 +132,10 @@ describe('playing a torrent', () => {
       playerDialog()?.getAttribute('aria-label'),
       'the player did not open on the file that was chosen',
     ).toBe('Play second.mp4')
+    expect(
+      probe.mock.calls,
+      'the player was opened on the choice\'s position rather than on the file\'s index',
+    ).toContainEqual([ID, 2])
   })
 
   it('a paused torrent and an unfinished choice ask before playing', async () => {
@@ -146,6 +154,25 @@ describe('playing a torrent', () => {
       'a paused torrent with an unfinished file played without asking',
     ).toBeTruthy()
     expect(playerDialog(), 'the player opened behind the question').toBeNull()
+  })
+
+  it('a paused torrent and a finished choice play at once', async () => {
+    const { client } = fakeClient([file(0, 'first.mkv'), file(1, 'second.mp4')])
+    render(play(client, { paused: true }))
+    await flush()
+
+    // The chosen file is whole (`downloaded === len`), so a paused torrent has nothing to ask.
+    fireEvent.click(screen.getByRole('button', { name: 'Play second.mp4' }))
+    await flush()
+
+    expect(
+      playerDialog(),
+      'a paused torrent with a whole file still asked before playing it',
+    ).not.toBeNull()
+    expect(
+      screen.queryByRole('heading', { name: 'Torrent is paused' }),
+      'a paused torrent with a whole file showed the question anyway',
+    ).toBeNull()
   })
 
   it('no playable file says so and closes', async () => {
@@ -220,6 +247,60 @@ describe('playing a torrent', () => {
       document.activeElement,
       'the keyboard starts on Cancel instead of on the first file',
     ).toBe(screen.getByRole('button', { name: 'Play first.mkv' }))
+  })
+
+  it('while the file list is on the wire the page is held and Cancel gives up', async () => {
+    vi.useFakeTimers()
+    let answer: (files: FileInfo[]) => void = () => {}
+    const { client, probe } = fakeClient(
+      () =>
+        new Promise<FileInfo[]>((resolve) => {
+          answer = resolve
+        }),
+    )
+    const onClose = vi.fn()
+    const onError = vi.fn()
+    render(play(client, { onClose, onError }))
+
+    // At once: a modal dialog named for what is happening, holding the page behind it, with
+    // nothing drawn yet so a fast server shows no flash.
+    const holding = screen.getByRole('dialog', { name: 'Opening the player' })
+    expect(
+      holding.className.includes('opacity-0'),
+      'the holding dialog showed a flash before the server had a chance to answer',
+    ).toBe(true)
+    expect(screen.queryByText('Reading the file list')).toBeNull()
+
+    // After 400 ms the dialog says what it is waiting for.
+    act(() => {
+      vi.advanceTimersByTime(400)
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(screen.getByText('Reading the file list'), 'a slow read said nothing').toBeTruthy()
+    expect(
+      holding.className.includes('opacity-0'),
+      'the holding dialog stayed invisible after the read became slow',
+    ).toBe(false)
+
+    // Cancel gives up: the late answer opens nothing and calls nothing more.
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(onClose, 'Cancel did not give up the read').toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      answer([file(0, 'first.mkv'), file(1, 'second.mp4')])
+      await Promise.resolve()
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    expect(chooser(), 'a cancelled read still offered the files').toBeNull()
+    expect(playerDialog(), 'a cancelled read still opened the player').toBeNull()
+    expect(onClose, 'a cancelled read called back again').toHaveBeenCalledTimes(1)
+    expect(probe, 'a cancelled read opened the player').not.toHaveBeenCalled()
+    vi.useRealTimers()
   })
 
   it('a request that lands after unmount calls back nothing', async () => {

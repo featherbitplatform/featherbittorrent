@@ -177,17 +177,11 @@ describe('which torrents have something to play', () => {
       .mockRejectedValueOnce(new Error('the server said nothing'))
       .mockResolvedValue(MOVIE)
     const client = { files } as unknown as Api
-    const { rerender } = renderHook(
-      ({ rows }: { rows: TorrentRow[] }) => usePlayableTorrents(client, rows, true),
-      { initialProps: { rows: [row('a')] } },
-    )
+    // Nothing rerenders the hook after the failure: the failure itself has to hold the retry back
+    // and then let it through, rather than waiting for the screen's next second to do it.
+    renderHook(() => usePlayableTorrents(client, [row('a')], true))
     await drain()
     expect(files.mock.calls.length, 'the torrent was not asked about its files').toBe(1)
-
-    // The live loop's next second is not a reason to ask again: the failure gets its pause.
-    rerender({ rows: [row('a')] })
-    await drain()
-    expect(files.mock.calls.length, 'a failed request was retried on the next render').toBe(1)
 
     act(() => {
       vi.advanceTimersByTime(29_000)
@@ -200,6 +194,159 @@ describe('which torrents have something to play', () => {
     })
     await drain()
     expect(files.mock.calls.length, 'a failed request was never tried again').toBe(2)
+  })
+
+  it('a failure frees its slot for the next torrent without a new list', async () => {
+    const pending: { id: string; resolve: (files: FileInfo[]) => void }[] = []
+    const files = vi.fn((id: string) => {
+      if (id === 'a') return Promise.reject(new Error('the server said nothing'))
+      return new Promise<FileInfo[]>((resolve) => {
+        pending.push({ id, resolve })
+      })
+    })
+    const client = { files } as unknown as Api
+    // No rerender: the failure alone has to free the slot and ask the next torrent in order.
+    renderHook(() => usePlayableTorrents(client, [row('a'), row('b'), row('c')], true))
+    await drain()
+    expect(asked(files), 'a failure did not free its slot for the next torrent').toEqual([
+      'a',
+      'b',
+      'c',
+    ])
+  })
+
+  it('a torrent that leaves with its request pending keeps its slot until it answers', async () => {
+    const pending: { id: string; resolve: (files: FileInfo[]) => void }[] = []
+    const files = vi.fn(
+      (id: string) =>
+        new Promise<FileInfo[]>((resolve) => {
+          pending.push({ id, resolve })
+        }),
+    )
+    const client = { files } as unknown as Api
+    const { rerender } = renderHook(
+      ({ rows }: { rows: TorrentRow[] }) => usePlayableTorrents(client, rows, true),
+      { initialProps: { rows: [row('a'), row('b')] } },
+    )
+    await drain()
+    expect(asked(files), 'the first two torrents were not asked').toEqual(['a', 'b'])
+
+    // Both leave while their requests are still out, and two others arrive: the slots belong to
+    // the requests on the wire, not to the rows, so nothing more may be sent.
+    rerender({ rows: [row('c'), row('d')] })
+    await drain()
+    expect(
+      files.mock.calls.length,
+      'the slots of pending requests were reused after their torrents left',
+    ).toBe(2)
+
+    // The first answer releases its slot, and the next torrent in order takes it.
+    await act(async () => {
+      pending[0]?.resolve(MOVIE)
+    })
+    await drain()
+    expect(files.mock.calls.length, 'a freed slot was never filled').toBe(3)
+    expect(asked(files)[2], 'the freed slot did not go to the next torrent in order').toBe('c')
+  })
+
+  it('a due retry that cannot be sent yet does not re-render in a loop', async () => {
+    vi.useFakeTimers()
+    const pending: { id: string; resolve: (files: FileInfo[]) => void }[] = []
+    const files = vi.fn((id: string) => {
+      if (id === 'a') return Promise.reject(new Error('the server said nothing'))
+      return new Promise<FileInfo[]>((resolve) => {
+        pending.push({ id, resolve })
+      })
+    })
+    const client = { files } as unknown as Api
+    let renders = 0
+    renderHook(() => {
+      renders += 1
+      return usePlayableTorrents(client, [row('a'), row('b'), row('c')], true)
+    })
+    await drain()
+    // a failed, b and c are on the wire, and a's retry is thirty seconds away.
+    expect(asked(files), 'the first torrents were not asked in order').toEqual(['a', 'b', 'c'])
+
+    act(() => {
+      vi.advanceTimersByTime(30_000)
+    })
+    await drain()
+    // a is due, but both slots are busy: it has to wait for one of them rather than spin.
+    const before = renders
+    for (let step = 0; step < 100; step += 1) {
+      act(() => {
+        vi.advanceTimersByTime(1)
+      })
+      await drain()
+    }
+    expect(
+      renders - before,
+      'a due retry that could not be sent re-rendered in a loop',
+    ).toBeLessThanOrEqual(2)
+  })
+
+  it('a late failure of a superseded request changes nothing', async () => {
+    vi.useFakeTimers()
+    const pending: { resolve: (files: FileInfo[]) => void; reject: (cause: unknown) => void }[] = []
+    const files = vi.fn(
+      () =>
+        new Promise<FileInfo[]>((resolve, reject) => {
+          pending.push({ resolve, reject })
+        }),
+    )
+    const client = { files } as unknown as Api
+    let renders = 0
+    const { rerender, result } = renderHook(
+      ({ rows }: { rows: TorrentRow[] }) => {
+        renders += 1
+        return usePlayableTorrents(client, rows, true)
+      },
+      { initialProps: { rows: [row('a')] } },
+    )
+    await drain()
+    expect(files.mock.calls.length, 'the torrent was not asked').toBe(1)
+
+    // It leaves while its request is out, then comes back: the old request keeps its slot, but it
+    // is no longer the question being asked, so the torrent is asked again.
+    rerender({ rows: [] })
+    await drain()
+    rerender({ rows: [row('a')] })
+    await drain()
+    expect(files.mock.calls.length, 'the returned torrent was not asked again').toBe(2)
+
+    // The newer request answers; the older one then fails.
+    await act(async () => {
+      pending[1]?.resolve(MOVIE)
+    })
+    await drain()
+    expect([...result.current], 'the answered torrent is not in the set').toEqual(['a'])
+
+    await act(async () => {
+      pending[0]?.reject(new Error('the old request gave up'))
+    })
+    await drain()
+
+    expect([...result.current], 'a late failure took the torrent out of the set').toEqual(['a'])
+    // The screen's next second, which is what used to pick the recorded failure up.
+    rerender({ rows: [row('a')] })
+    await drain()
+    const before = renders
+    act(() => {
+      vi.advanceTimersByTime(60_000)
+    })
+    await drain()
+    expect(
+      files.mock.calls.length,
+      'a late failure of a superseded request asked the torrent again',
+    ).toBe(2)
+    for (let step = 0; step < 100; step += 1) {
+      act(() => {
+        vi.advanceTimersByTime(1)
+      })
+      await drain()
+    }
+    expect(renders - before, 'a late failure re-rendered in a loop').toBeLessThanOrEqual(2)
   })
 
   it('a torrent that left the list is forgotten', async () => {

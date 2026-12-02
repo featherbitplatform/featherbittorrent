@@ -345,12 +345,13 @@ export default function Torrents({
    */
   const playTorrent = useCallback(
     (id: string): void => {
-      if (playingTorrent !== null) return
       const target = rows.find((torrent) => torrent.id === id)
       if (target === undefined) return
-      setPlayingTorrent({ id: target.id, name: target.name })
+      // The updater form, not the state read through the closure: two presses in one tick both
+      // see `null` otherwise, and the second would replace the first player.
+      setPlayingTorrent((current) => current ?? { id: target.id, name: target.name })
     },
-    [playingTorrent, rows],
+    [rows],
   )
 
   // Settings covering the screen is a hidden page to the loop; coming back reads at once, the way
