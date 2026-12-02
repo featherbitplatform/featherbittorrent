@@ -10,6 +10,7 @@ import type { EngineProbe } from './engine'
 import { toSource } from './time'
 import { positionKey } from './positions'
 import { installDialogShim } from '../dialog-shim'
+import { ConnectionContext, createConnection } from '../connection'
 import Player from './Player'
 import { createDownloads, DesktopDownloadContext } from '../desktopDownload'
 import type { DesktopDownload, DownloadProgress } from '../desktopDownload'
@@ -199,6 +200,7 @@ function probeClient(probe: MediaProbe = PROBE, cues: import('../api/client').Cu
       return '/api/v1/stream/t?token=abc'
     },
     mediaStreamUrl: () => '/api/v1/media/x',
+    mediaStreamHeaders: () => ({}),
     torrents: async () => [],
     torrent: async () => ({}),
     files: async () => [],
@@ -4186,5 +4188,44 @@ describe('open in player', () => {
     } finally {
       native.restore()
     }
+  })
+})
+
+describe('the desktop remux stream', () => {
+  it('the_desktop_remux_request_carries_the_bearer_header_and_no_token_in_its_url', async () => {
+    // The desktop engine lives at another address, and the media track stream reads no query
+    // token: the remux fetch must carry the bearer token as a header, and the URL must not
+    // smuggle it into the query where the server would ignore it.
+    const recorder = fakeFetch()
+    recorder.answer('/tracks/1/stream', () => ({ startMs: 0, body: () => new FakeBody() }))
+    vi.stubGlobal('fetch', recorder.fetch)
+    const connection = createConnection(
+      { kind: 'bearer', base: 'http://127.0.0.1:5', token: 'desk' },
+      recorder.fetch,
+    )
+    const { client } = probeClient()
+    const desktop = {
+      ...client,
+      mediaStreamUrl: () => 'http://127.0.0.1:5/api/v1/media/x/0/tracks/1/stream?start_ms=0',
+      mediaStreamHeaders: () => ({ authorization: 'Bearer desk' }),
+    } as unknown as Api
+    render(
+      <ConnectionContext.Provider value={connection}>
+        <Player id="a" file={0} name="movie.mkv" client={desktop} onClose={() => {}} />
+      </ConnectionContext.Provider>,
+    )
+    await settle()
+    const calls = recorder.callsFor('/tracks/1/stream')
+    expect(calls.length, 'the desktop remux playback fetched no stream body').toBeGreaterThan(0)
+    const first = calls[0]
+    expect(
+      first?.headers.get('authorization'),
+      'the desktop remux fetch went out without its bearer header',
+    ).toBe('Bearer desk')
+    expect(first?.credentials, 'the desktop remux fetch rode cookies along').toBe('omit')
+    expect(
+      calls.some((call) => call.url.includes('token=')),
+      'the desktop remux URL carried the token in its query',
+    ).toBe(false)
   })
 })

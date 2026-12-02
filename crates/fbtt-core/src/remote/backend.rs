@@ -130,6 +130,11 @@ impl Backend {
                     // upgraded since, so it is asked again.
                     self.proxy_old = false;
                     self.proxy_polled = None;
+                    // The same for the settings: the read made on connecting is made again on this
+                    // connection, so a server upgraded in between says whether it has the
+                    // alternative pair now (see [`Self::poll_alt_speed`]). The view kept meanwhile
+                    // is the last one this server answered.
+                    self.settings_asked = false;
                 }
                 self.state = LinkState::Connected;
                 self.backoff = 0;
@@ -199,8 +204,9 @@ impl Backend {
             // server's own add route follows too.
             self.default_dir = self.roots.first().cloned().unwrap_or_default();
         }
-        // Once, on connecting: the server's current default folder, so a screen that did not change it
-        // still adds to the right one. An old server, or any error, leaves the roots' first as it was.
+        // Once per connection: the server's current default folder, so a screen that did not change
+        // it still adds to the right one. An old server, or any error, leaves the roots' first as
+        // it was.
         if !self.settings_asked {
             self.settings_asked = true;
             self.settings_round(SettingsCommand::Load, true).await;
@@ -520,10 +526,12 @@ mod tests {
     }
 
     /// What the stand-in server answers the proxy state route with: a status and a body, or `None` to
-    /// drop the connection, and how many times it was asked.
+    /// drop the connection, and how many times it was asked. The settings route answers from
+    /// `settings`, or with the `404` of a server older than those routes when it is `None`.
     #[derive(Default)]
     struct Answer {
         reply: std::sync::Mutex<Option<(u16, String)>>,
+        settings: std::sync::Mutex<Option<(u16, String)>>,
         asked: std::sync::atomic::AtomicUsize,
     }
 
@@ -555,7 +563,9 @@ mod tests {
                         .next()
                         .unwrap_or_default()
                         .to_string();
-                    // The routes a round reads besides the proxy state get plain answers.
+                    // The routes a round reads besides the proxy state get plain answers; the
+                    // settings answer from `answer` so a test can upgrade the server between
+                    // rounds, and `None` there keeps the `404` of a server older than those routes.
                     let other = match first.split(' ').nth(1).unwrap_or_default() {
                         "/api/v1/torrents" => Some((200, "[]".to_string())),
                         "/api/v1/session" => Some((
@@ -563,7 +573,14 @@ mod tests {
                             r#"{"dht_nodes":null,"download_limit":0,"upload_limit":0}"#.to_string(),
                         )),
                         "/api/v1/fs/roots" => Some((200, r#"["/d"]"#.to_string())),
-                        "/api/v1/settings" => Some((404, "{}".to_string())),
+                        "/api/v1/settings" => Some(
+                            answer
+                                .settings
+                                .lock()
+                                .expect("the settings reply")
+                                .clone()
+                                .unwrap_or((404, "{}".to_string())),
+                        ),
                         _ => None,
                     };
                     let reply = match other {
@@ -722,6 +739,54 @@ mod tests {
             .await;
         assert_eq!(asked(&answer), 2, "asked again after the reconnect");
         assert_eq!(backend.proxy, ProxyHealth::LoginRefused);
+    }
+
+    /// The settings read made on connecting is made again on the next connection, the way the proxy
+    /// state is asked again: a server too old to carry the alternative pair may have been upgraded
+    /// while the link was down, and then the round after the reconnect reads the view again and the
+    /// server says whether it has the switch. Until that read the switch stays unknown.
+    #[tokio::test]
+    async fn an_upgraded_server_says_its_alternative_limits_after_a_reconnect() {
+        let answer = Arc::new(Answer::default());
+        // The settings answer of a server from before the alternative pair: the whole view of that
+        // release, with no `alt_speed` key at all.
+        let old_view = r#"{"speed":{"download_kib":0,"upload_kib":0,"active_downloads":null,"active_seeds":null,"active_total":null},"downloads":{"default_dir":"/d","unfinished_dir":null,"start_paused":false,"watch_dir":null,"on_complete":{"program":null,"editable":false},"watch_problem":null,"on_complete_problem":null}}"#.to_string();
+        *answer.settings.lock().expect("reply") = Some((200, old_view.clone()));
+        *answer.reply.lock().expect("reply") = Some((404, "{}".to_string()));
+        let mut backend = backend_against(Arc::clone(&answer)).await;
+        backend.refresh().await;
+
+        assert!(
+            matches!(backend.settings, SettingsState::Loaded(_)),
+            "the read made on connecting loads the view: {:?}",
+            backend.settings
+        );
+        assert!(
+            !backend.alt_speed_known,
+            "a view with no `alt_speed` key leaves the switch unknown"
+        );
+
+        // The server is upgraded while the link is down: the same view, now with the section.
+        let upgraded = format!(
+            r#"{},"alt_speed":{{"download_kib":0,"upload_kib":0,"active":true}}}}"#,
+            &old_view[..old_view.len() - 1],
+        );
+        *answer.settings.lock().expect("reply") = Some((200, upgraded));
+        backend.state = LinkState::Lost { retry_in_secs: 1 };
+        backend.refresh().await;
+        assert!(matches!(backend.state, LinkState::Connected));
+
+        // The next round is the one that reads the settings again on this connection.
+        backend.refresh().await;
+        assert!(
+            backend.alt_speed_known,
+            "the reconnect made the read again: {:?}",
+            backend.settings
+        );
+        assert!(
+            matches!(&backend.settings, SettingsState::Loaded(view) if view.alt_speed.active),
+            "the view the upgraded server answered is the stored one"
+        );
     }
 
     /// A `404` is an older server: `Off`, and this connection never asks again.

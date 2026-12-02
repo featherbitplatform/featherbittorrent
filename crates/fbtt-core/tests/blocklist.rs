@@ -644,6 +644,184 @@ async fn blocklist_fetch_goes_through_an_http_proxy() {
     assert_eq!(server.accepted(), 0);
 }
 
+/// What a SOCKS5 stand-in read from one connection.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SocksSeen {
+    /// The user name and password of the login, when the client offered one.
+    login: Option<(String, String)>,
+    /// The request's address type: 1 an IPv4 address, 3 a name, 4 an IPv6 address.
+    address_type: u8,
+    host: String,
+    port: u16,
+}
+
+/// The server side of one SOCKS5 handshake (RFC 1928, with the login of RFC 1929 when it is offered):
+/// every connect request is granted, and nothing is connected anywhere.
+fn socks5_handshake(stream: &mut TcpStream) -> Option<SocksSeen> {
+    use std::io::Read;
+    let mut seen = SocksSeen::default();
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).ok()?;
+    if head[0] != 5 {
+        return None;
+    }
+    let mut methods = vec![0u8; usize::from(head[1])];
+    stream.read_exact(&mut methods).ok()?;
+    if methods.contains(&2) {
+        stream.write_all(&[5, 2]).ok()?;
+        let mut start = [0u8; 2];
+        stream.read_exact(&mut start).ok()?;
+        let mut user = vec![0u8; usize::from(start[1])];
+        stream.read_exact(&mut user).ok()?;
+        let mut length = [0u8; 1];
+        stream.read_exact(&mut length).ok()?;
+        let mut password = vec![0u8; usize::from(length[0])];
+        stream.read_exact(&mut password).ok()?;
+        seen.login = Some((
+            String::from_utf8_lossy(&user).into_owned(),
+            String::from_utf8_lossy(&password).into_owned(),
+        ));
+        stream.write_all(&[1, 0]).ok()?;
+    } else {
+        stream.write_all(&[5, 0]).ok()?;
+    }
+    let mut request = [0u8; 4];
+    stream.read_exact(&mut request).ok()?;
+    seen.address_type = request[3];
+    seen.host = match request[3] {
+        1 => {
+            let mut address = [0u8; 4];
+            stream.read_exact(&mut address).ok()?;
+            std::net::Ipv4Addr::from(address).to_string()
+        }
+        3 => {
+            let mut length = [0u8; 1];
+            stream.read_exact(&mut length).ok()?;
+            let mut name = vec![0u8; usize::from(length[0])];
+            stream.read_exact(&mut name).ok()?;
+            String::from_utf8_lossy(&name).into_owned()
+        }
+        4 => {
+            let mut address = [0u8; 16];
+            stream.read_exact(&mut address).ok()?;
+            std::net::Ipv6Addr::from(address).to_string()
+        }
+        _ => return None,
+    };
+    let mut port = [0u8; 2];
+    stream.read_exact(&mut port).ok()?;
+    seen.port = u16::from_be_bytes(port);
+    // Granted, bound to 0.0.0.0:0.
+    stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).ok()?;
+    Some(seen)
+}
+
+/// A SOCKS5 proxy on loopback: it answers every handshake and grants every request, then answers the
+/// request on the same connection with `answer`, so the "destination" is the stand-in itself.
+struct SocksProxy {
+    addr: SocketAddr,
+    accepted: Arc<AtomicUsize>,
+    /// The request lines it read after the handshakes, in order.
+    requests: Arc<Mutex<Vec<String>>>,
+    /// What every handshake that completed read, in order.
+    handshakes: Arc<Mutex<Vec<SocksSeen>>>,
+}
+
+impl SocksProxy {
+    fn start(answer: Answer) -> SocksProxy {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let addr = listener.local_addr().expect("its address");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let handshakes = Arc::new(Mutex::new(Vec::new()));
+        let (count, seen, done) = (
+            Arc::clone(&accepted),
+            Arc::clone(&requests),
+            Arc::clone(&handshakes),
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                count.fetch_add(1, Ordering::SeqCst);
+                let answer = answer.clone();
+                let seen = Arc::clone(&seen);
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    if let Some(read) = socks5_handshake(&mut stream) {
+                        done.lock().expect("the handshake log").push(read);
+                    }
+                    serve_one(stream, &answer, &seen);
+                });
+            }
+        });
+        SocksProxy {
+            addr,
+            accepted,
+            requests,
+            handshakes,
+        }
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().expect("the request log").clone()
+    }
+
+    fn handshakes(&self) -> Vec<SocksSeen> {
+        self.handshakes.lock().expect("the handshake log").clone()
+    }
+}
+
+/// With a SOCKS5 proxy that works, the request goes through it and nothing goes direct: the name
+/// reaches the proxy unresolved (address type 3, never looked up here), the request line is
+/// origin-form, so it went through the tunnel and not to the proxy as an HTTP proxy request, and the
+/// server named in the address hears nothing from this client. Proves the `socks` feature of reqwest
+/// is really in the build: without it the client talks HTTP to the SOCKS port and the fetch fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn blocklist_fetch_goes_through_a_socks5_proxy() {
+    let server = WebServer::start(Answer::Body(Arc::new(b"never fetched\n".to_vec())));
+    let proxy = SocksProxy::start(Answer::Body(Arc::new(b"10.0.0.1\n".to_vec())));
+    let network = Network {
+        proxy: Some(ProxySetting {
+            kind: ProxyType::Socks5,
+            host: "127.0.0.1".to_string(),
+            port: proxy.addr.port(),
+            username: Some("user".to_string()),
+            password: Some("proxy-secret".to_string()),
+        }),
+        ..Network::default()
+    };
+    // A host that exists nowhere, so only the proxy could reach it and no lookup leaves the machine
+    // (the destination name goes to the proxy; `.invalid` is reserved by RFC 2606).
+    let url = format!("http://{}:{}/list.p2p", "lists.invalid", 8080);
+    let fetched = Fetcher::new(network)
+        .allowing(server.addr)
+        .fetch(&url.parse().expect("a url"))
+        .await;
+    assert_eq!(fetched, Ok(b"10.0.0.1\n".to_vec()));
+    assert_eq!(
+        proxy.handshakes(),
+        vec![SocksSeen {
+            login: Some(("user".to_string(), "proxy-secret".to_string())),
+            address_type: 3,
+            host: "lists.invalid".to_string(),
+            port: 8080,
+        }],
+        "the name was resolved by the proxy, never here"
+    );
+    assert_eq!(proxy.accepted(), 1, "the proxy was contacted once");
+    assert_eq!(
+        proxy.requests(),
+        vec!["GET /list.p2p HTTP/1.1".to_string()],
+        "the request went through the tunnel, not to the proxy as an HTTP proxy request"
+    );
+    assert_eq!(server.accepted(), 0);
+}
+
 /// With an interface set, the fetch is bound to its address: bound to an address this machine does
 /// not have, the connection cannot be made and nothing reaches the server; bound to loopback it works.
 #[tokio::test(flavor = "multi_thread")]

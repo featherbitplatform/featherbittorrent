@@ -155,6 +155,19 @@ async fn get(client: &reqwest::Client, url: &str, token: Option<&str>) -> Respon
     within(request.send()).await.expect("the server answered")
 }
 
+/// The `access-control-expose-headers` list of a response, lowercased and split on `,` with spaces
+/// trimmed. These are exactly the response headers a page on another origin may read.
+fn exposed_headers(response: &Response) -> Vec<String> {
+    response
+        .headers()
+        .get_all(reqwest::header::ACCESS_CONTROL_EXPOSE_HEADERS)
+        .iter()
+        .flat_map(|value| value.to_str().unwrap_or_default().split(','))
+        .map(|entry| entry.trim().to_lowercase())
+        .filter(|entry| !entry.is_empty())
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn desktop_mode_binds_loopback_only() {
     let served = Served::start("desktop-bind", false, |scratch| {
@@ -263,6 +276,38 @@ async fn desktop_mode_accepts_the_secret_as_bearer_and_query_token() {
     served.stop().await;
 }
 
+/// The media track stream is the playback route the webview opens with a `fetch` rather than a
+/// `<video src>`, so it takes the secret as a bearer header alone. The query token is fbt-api's own
+/// offer to its file streams and the event stream, and this is neither: the desktop player sends
+/// the header and keeps the URL token-free, and this test is what pins the rule that fix leans on.
+#[tokio::test(flavor = "multi_thread")]
+async fn desktop_media_stream_takes_the_secret_as_a_header_only() {
+    let served = Served::start("desktop-media-auth", false, plain).await;
+    let client = http();
+    let path = "/api/v1/media/x/0/tracks/0/stream";
+    // The secret as a bearer header opens the route: what answers is the route's own line about the
+    // torrent `x`, which is not in this library, never a refusal of the credential.
+    let response = get(&client, &served.url(path), Some(LAUNCH_SECRET)).await;
+    assert_ne!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "the secret was refused as a header on the media stream",
+    );
+    // The same secret in the query is no credential here: the media stream reads no `token`.
+    let response = get(
+        &client,
+        &served.url(&format!("{path}?token={LAUNCH_SECRET}")),
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "the query token opened the media stream",
+    );
+    served.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn desktop_mode_has_no_login_routes() {
     // Even a config with an account and logins on: the launch secret is the only credential here.
@@ -358,6 +403,54 @@ async fn desktop_mode_answers_the_desktop_origin_preflight() {
             .get(reqwest::header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none(),
         "a stranger's origin was allowed",
+    );
+    served.stop().await;
+}
+
+/// The desktop webview is on another origin than this engine, so it can read a response header only
+/// when the server lists it in `Access-Control-Expose-Headers`. The built-in player reads
+/// `X-Fbtt-Start-Ms` to learn where a remux stream really starts and `Retry-After` to retry a busy
+/// answer when the server says; both must be on that list, on the answer the secret opens and on the
+/// `401` it does not (fbt-api adds the CORS headers before auth decides, so a refused request is as
+/// readable as an accepted one).
+#[tokio::test(flavor = "multi_thread")]
+async fn desktop_answers_expose_the_stream_headers_to_the_webview() {
+    let served = Served::start("desktop-expose", false, plain).await;
+    let client = http();
+    // The request as the webview makes it: the launch secret as bearer, the webview's own origin.
+    let response = within(
+        client
+            .get(served.url("/api/v1/torrents"))
+            .bearer_auth(LAUNCH_SECRET)
+            .header(reqwest::header::ORIGIN, DESKTOP_ORIGIN)
+            .send(),
+    )
+    .await
+    .expect("the server answered");
+    assert_eq!(response.status(), StatusCode::OK);
+    let exposed = exposed_headers(&response);
+    assert!(
+        exposed.contains(&"x-fbtt-start-ms".to_string()),
+        "a 200 from the desktop engine exposed {exposed:?}, which does not name x-fbtt-start-ms",
+    );
+    assert!(
+        exposed.contains(&"retry-after".to_string()),
+        "a 200 from the desktop engine exposed {exposed:?}, which does not name retry-after",
+    );
+    // The same request without the secret: still answered, still CORS-headed, still readable.
+    let response = within(
+        client
+            .get(served.url("/api/v1/torrents"))
+            .header(reqwest::header::ORIGIN, DESKTOP_ORIGIN)
+            .send(),
+    )
+    .await
+    .expect("the server answered");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let exposed = exposed_headers(&response);
+    assert!(
+        exposed.contains(&"retry-after".to_string()),
+        "a 401 from the desktop engine exposed {exposed:?}, which does not name retry-after",
     );
     served.stop().await;
 }
@@ -749,6 +842,21 @@ async fn settings_text(served: &Served) -> String {
 
 fn file_text(paths: &Paths) -> String {
     std::fs::read_to_string(paths.config_file()).expect("the config file")
+}
+
+/// Asserts the file was rewritten by a save and holds the proxy login without any password.
+fn assert_no_password_in_file(paths: &Paths, passwords: &[&str]) {
+    let written = file_text(paths);
+    assert!(!written.contains("password:"), "{written}");
+    for password in passwords {
+        assert!(!written.contains(password), "{written}");
+    }
+    let config = Config::load_for_edit_keychained(&paths.config_file())
+        .expect("the config reads")
+        .expect("it is there");
+    let proxy = config.proxy.expect("the proxy is still in the file");
+    assert_eq!(proxy.username.as_deref(), Some("bob"));
+    assert_eq!(proxy.password, None);
 }
 
 /// On the desktop app's engine with a keychain, a new proxy password goes to the keychain and never into
@@ -1446,7 +1554,7 @@ async fn connection_save(served: &Served, max_connections: usize) -> (StatusCode
 #[tokio::test(flavor = "multi_thread")]
 async fn desktop_connection_save_keeps_the_keychain_proxy_password() {
     let store = MemoryStore::holding(Some(PROXY_PASSWORD));
-    let (served, _paths) = start_keychained(
+    let (served, paths) = start_keychained(
         "desktop-connection-keeps-password",
         proxy_at(ProxyType::Socks5, closed_port(), None),
         Some(store),
@@ -1463,6 +1571,14 @@ async fn desktop_connection_save_keeps_the_keychain_proxy_password() {
         before,
         "the engine keeps its proxy, password and all"
     );
+    assert_no_password_in_file(&paths, &[PROXY_PASSWORD]);
+    let saved = Config::load_for_edit_keychained(&paths.config_file())
+        .expect("the config reads")
+        .expect("it is there");
+    assert_eq!(
+        saved.connection.max_connections, 123,
+        "the save rewrote the file"
+    );
     served.stop().await;
 }
 
@@ -1470,7 +1586,7 @@ async fn desktop_connection_save_keeps_the_keychain_proxy_password() {
 #[tokio::test(flavor = "multi_thread")]
 async fn desktop_privacy_save_keeps_the_keychain_proxy_password() {
     let store = MemoryStore::holding(Some(PROXY_PASSWORD));
-    let (served, _paths) = start_keychained(
+    let (served, paths) = start_keychained(
         "desktop-privacy-keeps-password",
         proxy_at(ProxyType::Socks5, closed_port(), None),
         Some(store),
@@ -1492,6 +1608,14 @@ async fn desktop_privacy_save_keeps_the_keychain_proxy_password() {
         before,
         "the engine keeps its proxy, password and all"
     );
+    assert_no_password_in_file(&paths, &[PROXY_PASSWORD]);
+    let saved = Config::load_for_edit_keychained(&paths.config_file())
+        .expect("the config reads")
+        .expect("it is there");
+    assert!(
+        !saved.privacy.dht && !saved.privacy.pex,
+        "the save rewrote the file"
+    );
     served.stop().await;
 }
 
@@ -1502,7 +1626,7 @@ async fn desktop_connection_save_after_a_proxy_save_carries_the_new_password() {
     const NEW_PASSWORD: &str = "proxy-pass-new-hunter3";
     let store = MemoryStore::holding(Some(PROXY_PASSWORD));
     let port = closed_port();
-    let (served, _paths) = start_keychained(
+    let (served, paths) = start_keychained(
         "desktop-connection-after-proxy",
         proxy_at(ProxyType::Socks5, port, None),
         Some(store.clone()),
@@ -1524,5 +1648,6 @@ async fn desktop_connection_save_after_a_proxy_save_carries_the_new_password() {
     let proxy = served.server.network_settings().proxy;
     assert_eq!(proxy.password.as_deref(), Some(NEW_PASSWORD));
     assert_eq!(proxy.username.as_deref(), Some("bob"));
+    assert_no_password_in_file(&paths, &[PROXY_PASSWORD, NEW_PASSWORD]);
     served.stop().await;
 }

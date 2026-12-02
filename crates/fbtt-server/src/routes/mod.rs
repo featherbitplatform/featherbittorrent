@@ -17,7 +17,9 @@ mod devices;
 // [`Root`]s before fbt-api is handed any of them, and it has to name the type to do that.
 pub(crate) mod fs;
 mod login;
-mod media;
+// `pub(crate)` rather than private because the server names `X_FBTT_START_MS` when it tells fbt-api
+// which response headers a cross-origin page may read, and it has to name it to do that.
+pub(crate) mod media;
 mod settings;
 mod stream;
 mod web_session;
@@ -1813,7 +1815,7 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
         // source, saved and applied without a restart; and the interfaces a name may be chosen from.
         .route(
             "/api/v1/settings/privacy",
-            put(settings::put_privacy).layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
+            put(settings::put_privacy).layer(DefaultBodyLimit::max(settings::MAX_PRIVACY_BODY)),
         )
         .route("/api/v1/settings/interfaces", get(settings::get_interfaces))
         // The Advanced section: the disk cache size, the recheck on completion and pre-allocation, saved

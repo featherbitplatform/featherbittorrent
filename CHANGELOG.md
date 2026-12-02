@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-02
+
+### Changed
+
+- The engine is fbt-lib 0.15.0. ([#86](https://github.com/featherbitplatform/featherbittorrent/pull/86))
+
+### Fixed
+
+- Terminal client: a save is waited for 35 seconds, up from 10, so a slow server is no longer reported as `No answer from the server.` for a save that went through. ([#78](https://github.com/featherbitplatform/featherbittorrent/pull/78))
+- Terminal client: a save that was kept but not applied, or applied only in part, counts as saved and its line stays on screen; it was shown as a refused save and left the form unsaved. ([#78](https://github.com/featherbitplatform/featherbittorrent/pull/78))
+- Terminal client: a failed `Update now` that arrives while a save is out is shown as the update's failure (`The blocklist could not be updated: ...`), no longer as the save's refusal. ([#78](https://github.com/featherbitplatform/featherbittorrent/pull/78))
+- Terminal client: on the unsaved-changes question, discarding one section no longer drops the answer to another section's save, and the question says when `Save changes` must wait for that save. ([#78](https://github.com/featherbitplatform/featherbittorrent/pull/78))
+- Terminal client: a key pressed right after `Saved.` no longer puts the previous player back in the form, and a player program with spaces around it says that saving removes them. ([#78](https://github.com/featherbitplatform/featherbittorrent/pull/78))
+- A Connection save on a server no longer applies a hand-edited `privacy.pex` from `config.yaml` to the running engine; like the rest of that section it takes effect at the next start. ([#79](https://github.com/featherbitplatform/featherbittorrent/pull/79))
+- `PUT /api/v1/settings/privacy` accepts a blocklist source of the full 4096 characters when they are not ASCII; such a body was answered `413`. ([#79](https://github.com/featherbitplatform/featherbittorrent/pull/79))
+- A client that stays open while its server is upgraded reads the settings again when the connection comes back, so the alternative limits appear without a restart. ([#80](https://github.com/featherbitplatform/featherbittorrent/pull/80))
+- P2P blocklists: a line whose name holds colons and hex digits, such as `123:2001:db8::1-2001:db8::ff`, is read as that name and that range; it was read as one wide range and blocked far more of IPv6 than the list said. ([#81](https://github.com/featherbitplatform/featherbittorrent/pull/81))
+- A blocklist file that is swapped for a pipe or a link while it is being opened is refused; a pipe no longer holds the blocklist loader until restart, and a link's target is not read. ([#81](https://github.com/featherbitplatform/featherbittorrent/pull/81))
+- Desktop app: videos that are not WebM (such as MKV or MP4) now play in the built-in player instead of failing with "the server answered 401". ([#83](https://github.com/featherbitplatform/featherbittorrent/pull/83))
+- Desktop app: the built-in player can read where a stream starts and how long a busy server asks it to wait, so a seek lands on the data and a busy server is retried when it says. ([#86](https://github.com/featherbitplatform/featherbittorrent/pull/86))
+
 ## [0.5.0] - 2026-12-01
 
 ### Added
@@ -151,6 +172,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docs/reverse-proxy.md` covers running the server behind the featherbit gateway or another reverse proxy, three ways to combine gateway logins with featherbittorrent's own (TLS and rate limits only; gateway OIDC first; gateway only with auth off), the TUI's private-key and gateway-password methods, and why `/api/v1/events` and file streams must never be buffered; `docs/examples/gateway-oidc/` is a runnable stack of gateway, Authelia and server. ([#2](https://github.com/featherbitplatform/featherbittorrent/pull/2))
 - The release workflow publishes archives on a `v*` tag (and refuses any other tag): a universal macOS `.tar.gz`, Linux `.tar.gz` for x86_64 and aarch64 built inside Debian 12 so they run on Raspberry Pi OS 12, Windows `.zip` for x86_64 and aarch64, each holding the binary beside `LICENSE`, `NOTICE` and `README.md`, plus a CycloneDX SBOM and release notes taken from this file. ([#2](https://github.com/featherbitplatform/featherbittorrent/pull/2))
 
+[0.5.1]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.1
 [0.5.0]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.0
 [0.4.1]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.4.1
 [0.4.0]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.4.0

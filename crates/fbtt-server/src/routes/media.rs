@@ -100,8 +100,9 @@ const FRAGMENTS_QUEUED: usize = 4;
 /// A seek lands where the container can land, which is not where the viewer asked to go - the rules are in
 /// [`media::open_track`]'s own words - so a player that asked for 2000 ms can be handed a keyframe from
 /// 1801 ms. This header is the answer to "where did it really start", which a page needs before it draws a
-/// subtitle or a seek bar against the same clock.
-const X_FBTT_START_MS: HeaderName = HeaderName::from_static("x-fbtt-start-ms");
+/// subtitle or a seek bar against the same clock. `pub(crate)` because the server builds the API
+/// config with this very name in the list fbt-api exposes to cross-origin pages.
+pub(crate) const X_FBTT_START_MS: HeaderName = HeaderName::from_static("x-fbtt-start-ms");
 
 /// The two path segments of the routes that name one file: `/{torrent}/{file}`.
 #[derive(Debug, Deserialize)]
