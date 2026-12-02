@@ -155,6 +155,19 @@ async fn get(client: &reqwest::Client, url: &str, token: Option<&str>) -> Respon
     within(request.send()).await.expect("the server answered")
 }
 
+/// The `access-control-expose-headers` list of a response, lowercased and split on `,` with spaces
+/// trimmed. These are exactly the response headers a page on another origin may read.
+fn exposed_headers(response: &Response) -> Vec<String> {
+    response
+        .headers()
+        .get_all(reqwest::header::ACCESS_CONTROL_EXPOSE_HEADERS)
+        .iter()
+        .flat_map(|value| value.to_str().unwrap_or_default().split(','))
+        .map(|entry| entry.trim().to_lowercase())
+        .filter(|entry| !entry.is_empty())
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn desktop_mode_binds_loopback_only() {
     let served = Served::start("desktop-bind", false, |scratch| {
@@ -390,6 +403,54 @@ async fn desktop_mode_answers_the_desktop_origin_preflight() {
             .get(reqwest::header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none(),
         "a stranger's origin was allowed",
+    );
+    served.stop().await;
+}
+
+/// The desktop webview is on another origin than this engine, so it can read a response header only
+/// when the server lists it in `Access-Control-Expose-Headers`. The built-in player reads
+/// `X-Fbtt-Start-Ms` to learn where a remux stream really starts and `Retry-After` to retry a busy
+/// answer when the server says; both must be on that list, on the answer the secret opens and on the
+/// `401` it does not (fbt-api adds the CORS headers before auth decides, so a refused request is as
+/// readable as an accepted one).
+#[tokio::test(flavor = "multi_thread")]
+async fn desktop_answers_expose_the_stream_headers_to_the_webview() {
+    let served = Served::start("desktop-expose", false, plain).await;
+    let client = http();
+    // The request as the webview makes it: the launch secret as bearer, the webview's own origin.
+    let response = within(
+        client
+            .get(served.url("/api/v1/torrents"))
+            .bearer_auth(LAUNCH_SECRET)
+            .header(reqwest::header::ORIGIN, DESKTOP_ORIGIN)
+            .send(),
+    )
+    .await
+    .expect("the server answered");
+    assert_eq!(response.status(), StatusCode::OK);
+    let exposed = exposed_headers(&response);
+    assert!(
+        exposed.contains(&"x-fbtt-start-ms".to_string()),
+        "a 200 from the desktop engine exposed {exposed:?}, which does not name x-fbtt-start-ms",
+    );
+    assert!(
+        exposed.contains(&"retry-after".to_string()),
+        "a 200 from the desktop engine exposed {exposed:?}, which does not name retry-after",
+    );
+    // The same request without the secret: still answered, still CORS-headed, still readable.
+    let response = within(
+        client
+            .get(served.url("/api/v1/torrents"))
+            .header(reqwest::header::ORIGIN, DESKTOP_ORIGIN)
+            .send(),
+    )
+    .await
+    .expect("the server answered");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let exposed = exposed_headers(&response);
+    assert!(
+        exposed.contains(&"retry-after".to_string()),
+        "a 401 from the desktop engine exposed {exposed:?}, which does not name retry-after",
     );
     served.stop().await;
 }
