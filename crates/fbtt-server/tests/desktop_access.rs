@@ -263,6 +263,38 @@ async fn desktop_mode_accepts_the_secret_as_bearer_and_query_token() {
     served.stop().await;
 }
 
+/// The media track stream is the playback route the webview opens with a `fetch` rather than a
+/// `<video src>`, so it takes the secret as a bearer header alone. The query token is fbt-api's own
+/// offer to its file streams and the event stream, and this is neither: the desktop player sends
+/// the header and keeps the URL token-free, and this test is what pins the rule that fix leans on.
+#[tokio::test(flavor = "multi_thread")]
+async fn desktop_media_stream_takes_the_secret_as_a_header_only() {
+    let served = Served::start("desktop-media-auth", false, plain).await;
+    let client = http();
+    let path = "/api/v1/media/x/0/tracks/0/stream";
+    // The secret as a bearer header opens the route: what answers is the route's own line about the
+    // torrent `x`, which is not in this library, never a refusal of the credential.
+    let response = get(&client, &served.url(path), Some(LAUNCH_SECRET)).await;
+    assert_ne!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "the secret was refused as a header on the media stream",
+    );
+    // The same secret in the query is no credential here: the media stream reads no `token`.
+    let response = get(
+        &client,
+        &served.url(&format!("{path}?token={LAUNCH_SECRET}")),
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "the query token opened the media stream",
+    );
+    served.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn desktop_mode_has_no_login_routes() {
     // Even a config with an account and logins on: the launch secret is the only credential here.

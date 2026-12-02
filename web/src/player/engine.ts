@@ -37,9 +37,14 @@ export interface EngineDeps {
   /**
    * The address of one track's body from a point of source time. Unset, it is the route on the
    * page's own origin; the player hands in the client's `mediaStreamUrl`, which for the desktop is
-   * absolute and carries the token.
+   * absolute and carries no token (the credential comes from `streamHeaders`).
    */
   streamUrl?: (trackId: number, startMs: number) => string
+  /**
+   * The headers each body request carries; unset means none. The player hands in the client's
+   * `mediaStreamHeaders`, which for the desktop is the bearer header.
+   */
+  streamHeaders?: () => Record<string, string>
 }
 
 /**
@@ -651,9 +656,11 @@ export function createEngine(video: VideoLike, target: Target, probe: EngineProb
       let response: Response
       try {
         // A body on the page's own origin rides the cookie; one at another address (the desktop's
-        // engine) has its token in the URL and no cookie of this page's to send.
+        // engine) has no cookie of this page's to send and carries its token in the header from
+        // `streamHeaders`.
         response = await full.fetch(url, {
           signal: abort.signal,
+          headers: full.streamHeaders?.() ?? {},
           credentials: isAbsolute(url) ? 'omit' : 'same-origin',
         })
       } catch (cause) {

@@ -693,8 +693,15 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
         mimeFor: audioMimeOf,
       },
       // The browser keeps the engine's own route on the page's origin; the desktop's engine lives at
-      // another address, so the body comes from the client's absolute URL with the token in it.
-      bearer ? { streamUrl: (track, ms) => client.mediaStreamUrl(id, file, track, ms) } : undefined,
+      // another address, so the body comes from the client's absolute URL and carries its bearer
+      // token in the headers, where that route reads it (the query token is for streams a header
+      // cannot reach).
+      bearer
+        ? {
+            streamUrl: (track, ms) => client.mediaStreamUrl(id, file, track, ms),
+            streamHeaders: () => client.mediaStreamHeaders(),
+          }
+        : undefined,
     )
     engineRef.current = engine
     engine.onState((next: EngineState): void => {

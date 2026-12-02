@@ -28,8 +28,10 @@
  * All of that is the browser's `sameOrigin` endpoint. The desktop app hands in a `bearer` endpoint
  * instead, and the three rules change with it: every path is prefixed with the engine's base, every
  * call carries `Authorization: Bearer <token>` with `credentials: 'omit'` (there is no cookie to ride
- * along, so there is nothing for a CSRF header to prove), and the stream URLs come back absolute with
- * the token in the query, because a `<video src>` cannot send a header. The `401` path is the same.
+ * along, so there is nothing for a CSRF header to prove), and the stream URLs come back absolute. The
+ * file-stream URL carries the token in the query, because a `<video src>` cannot send a header; the
+ * media track stream is a `fetch`, and its token travels in the `mediaStreamHeaders` header instead.
+ * The `401` path is the same.
  *
  * @module api/client
  */
@@ -414,6 +416,7 @@ export interface Api {
   subtitleFile(id: string, file: number, sub: number): Promise<{ cues: Cue[] }>
   streamToken(id: string, file: number): Promise<string>
   mediaStreamUrl(id: string, file: number, track: number, startMs: number): string
+  mediaStreamHeaders(): Record<string, string>
   setFilePriorities(id: string, priorities: Array<components['schemas']['PriorityDto']>): Promise<void>
   setQueuePosition(id: string, position: number): Promise<void>
   recheck(id: string): Promise<void>
@@ -478,7 +481,7 @@ export function createClient(
 ): Api {
   const bearer = endpoint.kind === 'bearer'
 
-  /** A stream address the browser opens on its own (a `<video src>`, a download): absolute and carrying the token for the desktop. The token goes only to this connection's own server: an answer that names somebody else's keeps it to itself. */
+  /** A stream address the browser opens on its own (a `<video src>`, a download): absolute and carrying the token for the desktop. The token goes only to this connection's own server: an answer that names somebody else's keeps it to itself. The media track stream is not one of these; its fetch sends `mediaStreamHeaders` in place of a query token. */
   function streamAddress(path: string): string {
     if (!bearer) return path
     const url = resolve(endpoint, path)
@@ -611,10 +614,22 @@ export function createClient(
       }
       return streamAddress(answer.path)
     },
-    mediaStreamUrl: (id, file, track, startMs) =>
-      streamAddress(
-        `${MEDIA}/${encodeURIComponent(id)}/${encodeURIComponent(file)}/tracks/${encodeURIComponent(track)}/stream?start_ms=${encodeURIComponent(wholeMs(startMs))}`,
-      ),
+    // The remux stream is fetched, not opened by a `<video src>`, so the desktop's URL stays free of
+    // the token: the route behind it reads a query token on nobody's authority but its own, and its
+    // credential goes out in `mediaStreamHeaders` below. The browser keeps the relative path.
+    mediaStreamUrl: (id, file, track, startMs) => {
+      const path =
+        `${MEDIA}/${encodeURIComponent(id)}/${encodeURIComponent(file)}/tracks/${encodeURIComponent(track)}/stream` +
+        `?start_ms=${encodeURIComponent(wholeMs(startMs))}`
+      return bearer ? resolve(endpoint, path) : path
+    },
+    // Read at call time, the way `request` reads the token: a desktop that signs in gets its token
+    // after this client was built. No bearer, or none yet, means no header.
+    mediaStreamHeaders: (): Record<string, string> => {
+      if (!bearer) return {}
+      const token = getToken()
+      return token === null ? {} : { authorization: `Bearer ${token}` }
+    },
     setFilePriorities: (id, priorities) =>
       sendJson(torrentPath(id, '/file-priorities'), 'PUT', { priorities } satisfies components['schemas']['FilePrioritiesRequest']),
     setQueuePosition: (id, position) =>
