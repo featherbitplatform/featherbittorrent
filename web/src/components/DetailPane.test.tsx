@@ -4,10 +4,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import DetailPane from './DetailPane'
 import Torrents from '../screens/Torrents'
 import { ApiError } from '../api/client'
+import { installDialogShim } from '../dialog-shim'
 import { KEY_BINDINGS } from '../keys'
 import type { Api, FileInfo, PeerInfo, PiecesInfo, TorrentInfo, TrackerInfo } from '../api/client'
 
 afterEach(cleanup)
+installDialogShim()
 
 function file(index: number, over: Partial<FileInfo> = {}): FileInfo {
   return {
@@ -632,6 +634,51 @@ describe('the files tab', () => {
         container.querySelector('[data-row="2999"]') === null,
       'the files window showed the whole list instead of the top of it',
     ).toBe(true)
+  })
+})
+
+describe('playing a file', () => {
+  it('Play on an unfinished file of a paused torrent asks first; a finished file plays', async () => {
+    const resume = vi.fn(async () => {})
+    const client = {
+      files: vi.fn(async () => [
+        file(0, { path: 'unfinished.mkv', len: 1_048_576, downloaded: 524_288 }),
+        file(1, { path: 'finished.mkv', len: 1_048_576, downloaded: 1_048_576 }),
+      ]),
+      peers: vi.fn(async () => []),
+      trackers: vi.fn(async () => []),
+      pieces: vi.fn(async () => PIECES_10),
+      resume,
+      // The player asks for the probe as soon as it opens; a probe that never answers leaves it on
+      // its dialog with no engine behind it, which is all this test needs of it.
+      probe: () => new Promise<never>(() => {}),
+    } as unknown as Api
+    render(<DetailPane id="a" client={client} tick={0} paused />)
+    await flush()
+
+    // The unfinished file asks, because the torrent is paused and the file is not all here.
+    fireEvent.click(screen.getByRole('button', { name: 'Play unfinished.mkv' }))
+    await flush()
+    expect(
+      screen.getByRole('heading', { name: 'Torrent is paused' }),
+      'the pane played an unfinished file of a paused torrent without asking',
+    ).toBeTruthy()
+    expect(
+      screen.queryByRole('dialog', { name: /^Play / }),
+      'the player opened while the question was still up',
+    ).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    await flush()
+    expect(resume.mock.calls.length, 'Cancel resumed the torrent').toBe(0)
+
+    // The finished file has nothing left to wait for, so it plays at once.
+    fireEvent.click(screen.getByRole('button', { name: 'Play finished.mkv' }))
+    await flush()
+    expect(
+      screen.getByRole('dialog', { name: /^Play / }),
+      'a finished file of a paused torrent did not open the player',
+    ).toBeTruthy()
+    expect(screen.queryByRole('heading', { name: 'Torrent is paused' })).toBeNull()
   })
 })
 

@@ -39,7 +39,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import Files from './detail/Files'
-import Player from '../player/Player'
+import PlayGate from './PlayGate'
 import Pieces from './detail/Pieces'
 import Trackers from './detail/Trackers'
 import Peers from './detail/Peers'
@@ -66,6 +66,8 @@ export interface DetailPaneProps {
   onNotice?: (message: string) => void
   /** Fill the space it is given instead of sitting at the bottom as a 40% pane, with 44 px tap targets: the phone's full-screen torrent. */
   fullScreen?: boolean
+  /** The torrent is paused: playing an unfinished file asks first. */
+  paused?: boolean
   /** The lists' scroll-box height, for the tests: jsdom lays nothing out. */
   viewportHeight?: number
 }
@@ -119,6 +121,7 @@ export default function DetailPane({
   onNotice,
   viewportHeight,
   fullScreen = false,
+  paused = false,
 }: DetailPaneProps) {
   const [tab, setTab] = useState<Tab>('files')
   const [payload, setPayload] = useState<Payload | null>(null)
@@ -128,8 +131,14 @@ export default function DetailPane({
   // because a torrent that is gone does not un-remove itself between one second and the next.
   const [closedId, setClosedId] = useState<string | null>(null)
   // The file the player is open on, or nothing. The player is mounted only while it is open, the
-  // way every dialog here is, and it unmounts itself through `onClose` the way they do.
-  const [playing, setPlaying] = useState<{ file: number; name: string } | null>(null)
+  // way every dialog here is, and it unmounts itself through `onClose` the way they do. Whether the
+  // file is complete is decided here, when Play is pressed: the gate in front of the player asks
+  // once, and a list that refreshes while it is up must not change the answer under it.
+  const [playing, setPlaying] = useState<{
+    file: number
+    name: string
+    incomplete: boolean
+  } | null>(null)
 
   // Which request is still current. The counter moves only when a genuinely new question is
   // asked - a new torrent, a new tab, or a new poll of a question already answered. A tick while
@@ -319,7 +328,12 @@ export default function DetailPane({
             client={client}
             onPlay={(index) => {
               const file = (live.data as FileInfo[]).find((entry) => entry.index === index)
-              if (file !== undefined) setPlaying({ file: index, name: file.path })
+              if (file !== undefined)
+                setPlaying({
+                  file: index,
+                  name: file.path,
+                  incomplete: file.downloaded < file.len,
+                })
             }}
           />
         )}
@@ -333,12 +347,14 @@ export default function DetailPane({
       </div>
 
       {playing !== null && (
-        <Player
+        <PlayGate
           key={`${id}:${playing.file}`}
           id={id}
           file={playing.file}
           name={playing.name}
           client={client}
+          paused={paused}
+          incomplete={playing.incomplete}
           onClose={() => {
             setPlaying(null)
           }}

@@ -20,7 +20,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import Torrents from './Torrents'
 import { ApiError } from '../api/client'
-import type { Api, PiecesInfo, SessionInfo, TorrentInfo } from '../api/client'
+import type { Api, FileInfo, MediaProbe, PiecesInfo, SessionInfo, TorrentInfo } from '../api/client'
 import { installDialogShim } from '../dialog-shim'
 
 afterEach(cleanup)
@@ -76,19 +76,22 @@ interface Calls {
   pause: string[]
   resume: string[]
   remove: string[]
+  probes: Array<[string, number]>
 }
 
 /** A client that counts what the screen asks it to do. Every read answers at once; the actions answer however the test says. */
 function fakeClient(options: {
   rows?: TorrentInfo[]
   roots?: string[]
+  files?: (id: string) => Promise<FileInfo[]>
   pause?: (id: string) => Promise<void>
   resume?: (id: string) => Promise<void>
   remove?: (id: string, deleteFiles: boolean) => Promise<void>
   moveStorage?: (id: string, path: string) => Promise<void>
+  probe?: (id: string, file: number) => Promise<MediaProbe>
 }): { client: Api; calls: Calls } {
   const rows = options.rows ?? []
-  const calls: Calls = { torrents: 0, pause: [], resume: [], remove: [] }
+  const calls: Calls = { torrents: 0, pause: [], resume: [], remove: [], probes: [] }
   const client = {
     torrents: async (): Promise<TorrentInfo[]> => {
       calls.torrents += 1
@@ -96,7 +99,14 @@ function fakeClient(options: {
     },
     torrent: async (id: string): Promise<TorrentInfo> =>
       rows.find((row) => row.id === id) as TorrentInfo,
-    files: async () => [],
+    files: (id: string): Promise<FileInfo[]> => options.files?.(id) ?? Promise.resolve([]),
+    // The player's probe never answers by default: the player stays on its dialog with no engine
+    // behind it. The test may hand in its own, and every call is recorded with the file it asked
+    // about.
+    probe: (id: string, file: number): Promise<MediaProbe> => {
+      calls.probes.push([id, file])
+      return options.probe?.(id, file) ?? new Promise<never>(() => {})
+    },
     peers: async () => [],
     trackers: async () => [],
     pieces: async (): Promise<PiecesInfo> => PIECES,
@@ -329,11 +339,11 @@ describe('the dialogs the screen opens', () => {
     fireEvent.click(button('Remove'))
     await drain()
     expect(
-      screen.getByRole('button', { name: 'Remove and delete files' }) !== null,
+      screen.getByRole('button', { name: 'Delete files' }) !== null,
       'the Remove button removed the torrent without asking how',
     ).toBe(true)
 
-    fireEvent.click(button('Remove and delete files'))
+    fireEvent.click(button('Delete files'))
     await flush()
     expect(
       calls.remove.join(',') === 'a:true' &&
@@ -381,6 +391,84 @@ describe('the dialogs the screen opens', () => {
     })
     await flush()
     expect(screen.queryByText('Moving...') === null, 'the indicator outlived the request').toBe(true)
+  })
+})
+
+describe('playing a torrent from its row', () => {
+  /** One file of a torrent, whole unless the case says otherwise. */
+  const file = (index: number, path: string, over: Partial<FileInfo> = {}): FileInfo => ({
+    index,
+    path,
+    len: 1_000,
+    downloaded: 1_000,
+    pad: false,
+    priority: 'normal',
+    ...over,
+  })
+
+  it('Play on a torrent with two videos asks which and opens the player', async () => {
+    // A non-video first, so the chosen file's index is not its position in the playable list.
+    const { client, calls } = fakeClient({
+      rows: [torrentInfo('a', { name: 'Sintel' })],
+      files: async () => [
+        file(0, 'notes.txt'),
+        file(1, 'first.mkv'),
+        file(2, 'second.mp4'),
+      ],
+    })
+    const { container } = openScreen(client)
+    // The file list is read once for the button and once more when Play asks for fresh numbers.
+    await flush()
+
+    const play = container.querySelector('tbody tr[data-row="a"] button[aria-label="Play Sintel"]')
+    expect(play, 'a torrent with videos has no Play button on its row').not.toBeNull()
+    fireEvent.click(play as HTMLElement)
+    await flush()
+
+    expect(
+      screen.getByRole('heading', { name: 'Choose a file to play' }),
+      'Play on a torrent with several videos did not ask which one',
+    ).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Play second.mp4' }))
+    await flush()
+
+    expect(
+      screen.queryByRole('dialog', { name: /^Play / })?.getAttribute('aria-label'),
+      'the player did not open on the file that was chosen',
+    ).toBe('Play second.mp4')
+    expect(
+      calls.probes,
+      "the player was opened on the choice's position rather than on the file's index",
+    ).toContainEqual(['a', 2])
+    // The player opened from the row is not the detail pane's: nothing was selected on the way.
+    expect(container.querySelector('[aria-selected="true"]'), 'playing a torrent selected its row').toBeNull()
+  })
+
+  it('two Play presses in one tick keep the first torrent', async () => {
+    const { client } = fakeClient({
+      rows: [torrentInfo('a', { name: 'Alpha' }), torrentInfo('b', { name: 'Beta' })],
+      files: async () => [file(0, 'notes.txt'), file(1, 'first.mkv'), file(2, 'second.mp4')],
+    })
+    const { container } = openScreen(client)
+    await flush()
+
+    const alpha = container.querySelector(
+      'tbody tr[data-row="a"] button[aria-label="Play Alpha"]',
+    ) as HTMLElement
+    const beta = container.querySelector(
+      'tbody tr[data-row="b"] button[aria-label="Play Beta"]',
+    ) as HTMLElement
+    // One tick: no render in between, so both presses read the same `playingTorrent`.
+    act(() => {
+      alpha.click()
+      beta.click()
+    })
+    await flush()
+
+    expect(
+      screen.getByRole('dialog').textContent,
+      'a second Play press in the same tick replaced the first torrent',
+    ).toContain('Alpha')
   })
 })
 
@@ -591,7 +679,7 @@ describe('the phone layout', () => {
     await flush()
     expect(calls.pause, 'Pause did not reach the torrent').toEqual(['a'])
     fireEvent.click(button('Remove'))
-    fireEvent.click(button('Remove and delete files'))
+    fireEvent.click(button('Delete files'))
     await flush()
     expect(calls.remove, 'Remove did not go through the confirm flow').toEqual(['a:true'])
   })

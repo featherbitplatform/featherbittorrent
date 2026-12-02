@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { useState } from 'react'
 import TorrentTable from './TorrentTable'
 import Torrents from '../screens/Torrents'
@@ -371,6 +371,53 @@ describe('the keyboard', () => {
         ?.className.includes('shadow-[inset_0_-1px_0_var(--color-ink-750)') === true,
       'the selected row lost the rule between its other cells',
     ).toBe(true)
+  })
+})
+
+describe('a row with something to play', () => {
+  it('a row with playable media has a Play button that plays without selecting the row', () => {
+    const onPick = vi.fn()
+    const onPlay = vi.fn()
+    const { container } = render(
+      <TorrentTable
+        rows={[
+          row('a', 'downloading', { name: 'alpha' }),
+          row('b', 'seeding', { name: 'beta' }),
+        ]}
+        selectedId={null}
+        onPick={onPick}
+        playable={new Set(['a'])}
+        onPlay={onPlay}
+        viewportHeight={900}
+      />,
+    )
+
+    // The row with a video carries a button of its own, named after the torrent so a person
+    // hearing the row hears which torrent it plays.
+    const button = screen.getByRole('button', { name: 'Play alpha' })
+    fireEvent.click(button)
+    expect(onPlay.mock.calls, 'the row Play button did not play its own torrent').toEqual([['a']])
+    expect(onPick, 'pressing Play also selected the row underneath it').not.toHaveBeenCalled()
+
+    // A browser turns Enter and Space on a focused button into a click; what the button owes the
+    // row is that the key never reaches the row's own handler, which would select it.
+    fireEvent.keyDown(button, { key: 'Enter' })
+    fireEvent.keyDown(button, { key: ' ' })
+    expect(onPick, 'a key on the Play button reached the row and selected it').not.toHaveBeenCalled()
+
+    // A row without anything to play has no button and no placeholder: the names still start at
+    // the cell's own left padding, and the row is still exactly 40 px.
+    expect(screen.queryByRole('button', { name: 'Play beta' }), 'a row without a video has a Play button').toBeNull()
+    const plain = container.querySelector('[data-row="b"] td:nth-child(1)') as HTMLElement
+    expect(plain.textContent, 'the row without a video lost its name').toBe('beta')
+    for (const id of ['a', 'b']) {
+      const tr = container.querySelector(`[data-row="${id}"]`) as HTMLElement
+      expect(tr.getAttribute('style'), `row ${id} is no longer exactly 40 px`).toBe('height: 40px;')
+    }
+    // The cell's whole text is still in its title, the Play button included in the row.
+    expect((container.querySelector('[data-row="a"] td:nth-child(1)') as HTMLElement).title).toBe(
+      'alpha',
+    )
   })
 })
 

@@ -535,6 +535,11 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const engineRef = useRef<Engine | null>(null)
   const dialogRef = useRef<HTMLDialogElement | null>(null)
+  // Everything the player draws sits inside this one div, the dialog's only child, and it is the
+  // element fullscreen is asked of: the Fullscreen specification refuses a `<dialog>`, so a browser
+  // rejects a request made to the dialog itself. It carries the player's own background so the
+  // fullscreen screen is the player's canvas, not the browser's black.
+  const frameRef = useRef<HTMLDivElement | null>(null)
   // The cues each track has already been given: a window fetched again for the same second must
   // not double the cues the `TextTrack` already shows.
   const cueKeysRef = useRef<Map<string, Set<string>>>(new Map())
@@ -983,7 +988,9 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
   }
 
   function toggleFullscreen(): void {
-    const root = dialogRef.current
+    // The frame the dialog wraps, not the dialog: a `<dialog>` is refused fullscreen, and a request
+    // made to it comes back rejected, which is the button doing nothing.
+    const root = frameRef.current
     if (root === null) return
     // `!= null`, not `!== null`: a browser without the Fullscreen API (iPhone Safari) has no
     // `fullscreenElement` at all, and reads it as `undefined`.
@@ -1326,208 +1333,210 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
       }}
       className={`${MODAL_CENTRED} flex h-[min(700px,calc(100dvh-48px))] w-[min(960px,calc(100vw-48px))] flex-col overflow-hidden rounded-overlay border border-rule bg-canvas text-body max-[640px]:h-dvh max-[640px]:w-full max-[640px]:rounded-none max-[640px]:border-0 max-[640px]:max-w-none max-[640px]:max-h-none max-[640px]:m-0`}
     >
-      <div className="flex items-center justify-between gap-3 border-b border-ink-700 px-4 py-2.5">
-        <span className="min-w-0 truncate text-[13px] text-strong">{displaySafe(name)}</span>
-        <button
-          type="button"
-          aria-label="Close player"
-          onClick={onClose}
-          className="flex h-8 w-8 flex-none cursor-pointer items-center justify-center rounded-control text-muted hover:bg-ink-700 hover:text-strong"
-        >
-          <X className="h-4 w-4" aria-hidden="true" />
-        </button>
-      </div>
-
-      {probeError !== null && (
-        <div className="flex flex-1 items-center justify-center px-6 text-center">
-          <p className="text-[13px] text-error">{probeError}</p>
+      <div ref={frameRef} data-player-frame className="flex min-h-0 flex-1 flex-col bg-canvas">
+        <div className="flex items-center justify-between gap-3 border-b border-ink-700 px-4 py-2.5">
+          <span className="min-w-0 truncate text-[13px] text-strong">{displaySafe(name)}</span>
+          <button
+            type="button"
+            aria-label="Close player"
+            onClick={onClose}
+            className="flex h-8 w-8 flex-none cursor-pointer items-center justify-center rounded-control text-muted hover:bg-ink-700 hover:text-strong"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
         </div>
-      )}
 
-      {probeError === null && probe === null && (
-        <div className="flex flex-1 items-center justify-center text-[13px] text-muted">Loading...</div>
-      )}
-
-      {probe !== null && choice?.kind === 'unplayable' && (
-        <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
-          <p className="max-w-sm text-[14px] text-strong">
-            {probe.tracks.some((entry) => entry.kind === 'video')
-              ? unplayableCopy(displaySafe(choice.codec))
-              : NO_VIDEO_COPY}
-          </p>
-          <DownloadOffer
-            download={fileDownload}
-            disabled={downloading}
-            onDownload={() => {
-              void download()
-            }}
-            onCancel={cancelFileDownload}
-          />
-          {openInPlayerControl()}
-          {alertLine !== null && (
-            <>
-              <p role="alert" className="max-w-sm text-[13px] text-error">
-                {displaySafe(alertLine)}
-              </p>
-              <Button variant="secondary" size="sm" aria-label="Dismiss" onClick={dismissDownloadProblem}>
-                Dismiss
-              </Button>
-            </>
-          )}
-        </div>
-      )}
-
-      {probe !== null && choice?.kind === 'native' && (
-        <>
-          <div className="flex min-h-0 flex-1 items-center justify-center bg-black">
-            {/* `playsInline`: without it iPhone Safari takes the video into its own fullscreen
-                player on `play()`. */}
-            <video ref={videoRef} src={nativeSrc ?? undefined} controls playsInline className="max-h-full max-w-full" />
+        {probeError !== null && (
+          <div className="flex flex-1 items-center justify-center px-6 text-center">
+            <p className="text-[13px] text-error">{probeError}</p>
           </div>
-          {openInPlayer !== null && (
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-ink-700 px-3 py-2.5">
-              {openInPlayerControl()}
-            </div>
-          )}
-        </>
-      )}
+        )}
 
-      {probe !== null && choice?.kind === 'remux' && (
-        <>
-          <div className="relative flex min-h-0 flex-1 items-center justify-center bg-black">
-            {/* `playsInline`: without it iPhone Safari takes the video into its own fullscreen
-                player on `play()`, past the controls, the menus and the subtitles drawn here. */}
-            <video ref={videoRef} playsInline className="h-full w-full max-h-full max-w-full object-contain" />
-            {(waiting || reopening) && (
-              <div className="absolute inset-0 flex items-center justify-center">
-                <span className="rounded-card bg-canvas/80 px-4 py-2 text-[13px] text-strong">{WAITING_COPY}</span>
-              </div>
+        {probeError === null && probe === null && (
+          <div className="flex flex-1 items-center justify-center text-[13px] text-muted">Loading...</div>
+        )}
+
+        {probe !== null && choice?.kind === 'unplayable' && (
+          <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
+            <p className="max-w-sm text-[14px] text-strong">
+              {probe.tracks.some((entry) => entry.kind === 'video')
+                ? unplayableCopy(displaySafe(choice.codec))
+                : NO_VIDEO_COPY}
+            </p>
+            <DownloadOffer
+              download={fileDownload}
+              disabled={downloading}
+              onDownload={() => {
+                void download()
+              }}
+              onCancel={cancelFileDownload}
+            />
+            {openInPlayerControl()}
+            {alertLine !== null && (
+              <>
+                <p role="alert" className="max-w-sm text-[13px] text-error">
+                  {displaySafe(alertLine)}
+                </p>
+                <Button variant="secondary" size="sm" aria-label="Dismiss" onClick={dismissDownloadProblem}>
+                  Dismiss
+                </Button>
+              </>
             )}
-            {failed && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
-                <span className="max-w-md rounded-card bg-canvas/80 px-4 py-2 text-[13px] text-strong">
-                  {errorCopy}
-                </span>
-                {errorDetail !== null && <span className="max-w-md text-[12px] text-muted">{errorDetail}</span>}
-                {showHevcHint && <span className="max-w-md text-[12px] text-muted">{HEVC_WINDOWS_COPY}</span>}
-                {/* A video that will not play here is still the person's file: the Download offer
-                    the unplayable screen gives stays reachable from the failure. */}
-                <DownloadOffer
-                  download={fileDownload}
-                  disabled={downloading}
-                  onDownload={() => {
-                    void download()
-                  }}
-                  onCancel={cancelFileDownload}
-                />
-                {alertLine !== null && (
-                  <>
-                    <p role="alert" className="max-w-sm text-[13px] text-error">
-                      {displaySafe(alertLine)}
-                    </p>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      aria-label="Dismiss"
-                      onClick={dismissDownloadProblem}
-                    >
-                      Dismiss
-                    </Button>
-                  </>
-                )}
+          </div>
+        )}
+
+        {probe !== null && choice?.kind === 'native' && (
+          <>
+            <div className="flex min-h-0 flex-1 items-center justify-center bg-black">
+              {/* `playsInline`: without it iPhone Safari takes the video into its own fullscreen
+                  player on `play()`. */}
+              <video ref={videoRef} src={nativeSrc ?? undefined} controls playsInline className="max-h-full max-w-full" />
+            </div>
+            {openInPlayer !== null && (
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-ink-700 px-3 py-2.5">
                 {openInPlayerControl()}
               </div>
             )}
-          </div>
-          {audioNotice && (
-            <div role="status" aria-live="polite" className="border-t border-ink-700 px-4 py-2 text-[13px] text-muted">
-              {AUDIO_RETRY_COPY}
+          </>
+        )}
+
+        {probe !== null && choice?.kind === 'remux' && (
+          <>
+            <div className="relative flex min-h-0 flex-1 items-center justify-center bg-black">
+              {/* `playsInline`: without it iPhone Safari takes the video into its own fullscreen
+                  player on `play()`, past the controls, the menus and the subtitles drawn here. */}
+              <video ref={videoRef} playsInline className="h-full w-full max-h-full max-w-full object-contain" />
+              {(waiting || reopening) && (
+                <div className="absolute inset-0 flex items-center justify-center">
+                  <span className="rounded-card bg-canvas/80 px-4 py-2 text-[13px] text-strong">{WAITING_COPY}</span>
+                </div>
+              )}
+              {failed && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
+                  <span className="max-w-md rounded-card bg-canvas/80 px-4 py-2 text-[13px] text-strong">
+                    {errorCopy}
+                  </span>
+                  {errorDetail !== null && <span className="max-w-md text-[12px] text-muted">{errorDetail}</span>}
+                  {showHevcHint && <span className="max-w-md text-[12px] text-muted">{HEVC_WINDOWS_COPY}</span>}
+                  {/* A video that will not play here is still the person's file: the Download offer
+                      the unplayable screen gives stays reachable from the failure. */}
+                  <DownloadOffer
+                    download={fileDownload}
+                    disabled={downloading}
+                    onDownload={() => {
+                      void download()
+                    }}
+                    onCancel={cancelFileDownload}
+                  />
+                  {alertLine !== null && (
+                    <>
+                      <p role="alert" className="max-w-sm text-[13px] text-error">
+                        {displaySafe(alertLine)}
+                      </p>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        aria-label="Dismiss"
+                        onClick={dismissDownloadProblem}
+                      >
+                        Dismiss
+                      </Button>
+                    </>
+                  )}
+                  {openInPlayerControl()}
+                </div>
+              )}
             </div>
-          )}
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-2 border-t border-ink-700 px-3 py-2.5">
-            {/* The Seek bar gets its own full-width row on a phone, above the other controls:
-                sharing the row with the buttons and the volume slider squeezed it to ~30 px, so
-                it could not be used. The time text and the buttons stay on the controls row. */}
-            <input
-              type="range"
-              aria-label="Seek"
-              min={0}
-              max={durationSourceSec}
-              step={0.1}
-              value={shownSec}
-              aria-valuetext={`${clock(shownSec)} of ${clock(durationSourceSec)}`}
-              onPointerDown={(event) => startDrag(event.currentTarget)}
-              onChange={(event) => {
-                const value = Number(event.target.value)
-                // A drag shows the value and seeks on release; a key step seeks at once.
-                if (draggingRef.current) setScrub(value)
-                else commitSeek(value)
-              }}
-              className="h-1.5 w-full shrink-0 min-[641px]:w-auto min-[641px]:min-w-0 min-[641px]:shrink flex-1 cursor-pointer appearance-none rounded-full bg-ink-600 accent-accent max-[640px]:order-first max-[640px]:flex-none"
-            />
-            <span className="font-mono text-[12px] text-strong">
-              {clock(shownSec)} / {clock(durationSourceSec)}
-            </span>
-            <IconButton label={paused ? 'Play' : 'Pause'} onClick={togglePlay}>
-              {paused ? <Play className="h-4 w-4" aria-hidden="true" /> : <Pause className="h-4 w-4" aria-hidden="true" />}
-            </IconButton>
-            <IconButton label="Back 5 seconds" onClick={() => nudge(-SEEK_STEP)}>
-              <RotateCcw className="h-4 w-4" aria-hidden="true" />
-            </IconButton>
-            <IconButton label="Forward 5 seconds" onClick={() => nudge(SEEK_STEP)}>
-              <RotateCw className="h-4 w-4" aria-hidden="true" />
-            </IconButton>
-            <IconButton
-              label={muted ? 'Unmute' : 'Mute'}
-              onClick={() => {
-                const video = videoRef.current
-                if (video !== null) video.muted = !video.muted
-              }}
-            >
-              {muted ? <VolumeX className="h-4 w-4" aria-hidden="true" /> : <Volume2 className="h-4 w-4" aria-hidden="true" />}
-            </IconButton>
-            <input
-              type="range"
-              aria-label="Volume"
-              min={0}
-              max={1}
-              step={0.05}
-              value={muted ? 0 : volume}
-              onChange={(event) => {
-                const video = videoRef.current
-                if (video === null) return
-                video.volume = Number(event.target.value)
-                if (video.volume > 0 && video.muted) video.muted = false
-              }}
-              className="h-1.5 w-20 min-[420px]:w-24 max-[640px]:hidden cursor-pointer appearance-none rounded-full bg-ink-600 accent-accent"
-            />
-            {audioOptions.length > 0 && (
-              <ChoiceMenu
-                label="Audio"
-                options={audioOptions}
-                selected={playingAudioKey ?? ''}
-                onChoose={chooseAudio}
-                onMenuChange={setAudioMenuOpen}
-              />
+            {audioNotice && (
+              <div role="status" aria-live="polite" className="border-t border-ink-700 px-4 py-2 text-[13px] text-muted">
+                {AUDIO_RETRY_COPY}
+              </div>
             )}
-            {subtitleChoices.length > 0 && (
-              <ChoiceMenu
-                label="Subtitles"
-                options={subtitleChoices}
-                selected={subtitleKey}
-                onChoose={setSubtitleKey}
-                onMenuChange={setSubtitleMenuOpen}
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-2 border-t border-ink-700 px-3 py-2.5">
+              {/* The Seek bar gets its own full-width row on a phone, above the other controls:
+                  sharing the row with the buttons and the volume slider squeezed it to ~30 px, so
+                  it could not be used. The time text and the buttons stay on the controls row. */}
+              <input
+                type="range"
+                aria-label="Seek"
+                min={0}
+                max={durationSourceSec}
+                step={0.1}
+                value={shownSec}
+                aria-valuetext={`${clock(shownSec)} of ${clock(durationSourceSec)}`}
+                onPointerDown={(event) => startDrag(event.currentTarget)}
+                onChange={(event) => {
+                  const value = Number(event.target.value)
+                  // A drag shows the value and seeks on release; a key step seeks at once.
+                  if (draggingRef.current) setScrub(value)
+                  else commitSeek(value)
+                }}
+                className="h-1.5 w-full shrink-0 min-[641px]:w-auto min-[641px]:min-w-0 min-[641px]:shrink flex-1 cursor-pointer appearance-none rounded-full bg-ink-600 accent-accent max-[640px]:order-first max-[640px]:flex-none"
               />
-            )}
-            <IconButton label="Fullscreen" onClick={toggleFullscreen}>
-              <Maximize className="h-4 w-4" aria-hidden="true" />
-            </IconButton>
-            {/* When the file is playing, the way out to VLC or mpv sits with the other controls; when
-                playback failed, the failure's own overlay offers it, so it is not drawn twice. */}
-            {!failed && openInPlayerControl()}
-          </div>
-        </>
-      )}
+              <span className="font-mono text-[12px] text-strong">
+                {clock(shownSec)} / {clock(durationSourceSec)}
+              </span>
+              <IconButton label={paused ? 'Play' : 'Pause'} onClick={togglePlay}>
+                {paused ? <Play className="h-4 w-4" aria-hidden="true" /> : <Pause className="h-4 w-4" aria-hidden="true" />}
+              </IconButton>
+              <IconButton label="Back 5 seconds" onClick={() => nudge(-SEEK_STEP)}>
+                <RotateCcw className="h-4 w-4" aria-hidden="true" />
+              </IconButton>
+              <IconButton label="Forward 5 seconds" onClick={() => nudge(SEEK_STEP)}>
+                <RotateCw className="h-4 w-4" aria-hidden="true" />
+              </IconButton>
+              <IconButton
+                label={muted ? 'Unmute' : 'Mute'}
+                onClick={() => {
+                  const video = videoRef.current
+                  if (video !== null) video.muted = !video.muted
+                }}
+              >
+                {muted ? <VolumeX className="h-4 w-4" aria-hidden="true" /> : <Volume2 className="h-4 w-4" aria-hidden="true" />}
+              </IconButton>
+              <input
+                type="range"
+                aria-label="Volume"
+                min={0}
+                max={1}
+                step={0.05}
+                value={muted ? 0 : volume}
+                onChange={(event) => {
+                  const video = videoRef.current
+                  if (video === null) return
+                  video.volume = Number(event.target.value)
+                  if (video.volume > 0 && video.muted) video.muted = false
+                }}
+                className="h-1.5 w-20 min-[420px]:w-24 max-[640px]:hidden cursor-pointer appearance-none rounded-full bg-ink-600 accent-accent"
+              />
+              {audioOptions.length > 0 && (
+                <ChoiceMenu
+                  label="Audio"
+                  options={audioOptions}
+                  selected={playingAudioKey ?? ''}
+                  onChoose={chooseAudio}
+                  onMenuChange={setAudioMenuOpen}
+                />
+              )}
+              {subtitleChoices.length > 0 && (
+                <ChoiceMenu
+                  label="Subtitles"
+                  options={subtitleChoices}
+                  selected={subtitleKey}
+                  onChoose={setSubtitleKey}
+                  onMenuChange={setSubtitleMenuOpen}
+                />
+              )}
+              <IconButton label="Fullscreen" onClick={toggleFullscreen}>
+                <Maximize className="h-4 w-4" aria-hidden="true" />
+              </IconButton>
+              {/* When the file is playing, the way out to VLC or mpv sits with the other controls; when
+                  playback failed, the failure's own overlay offers it, so it is not drawn twice. */}
+              {!failed && openInPlayerControl()}
+            </div>
+          </>
+        )}
+      </div>
     </dialog>
   )
 }

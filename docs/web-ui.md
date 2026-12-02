@@ -118,6 +118,18 @@ Pressing `Play` also puts that file first: it goes to High priority and its piec
 playback can start sooner, while the torrent's other files keep their priorities; the `Priority` column
 of the Files tab shows it, and changing it there changes it back.
 
+Playing an unfinished file of a paused torrent asks first, because a paused torrent downloads
+nothing and the player can only show the part that is already here. The answers are to resume the
+download and play, to play what is already there, or to cancel.
+
+A torrent that holds at least one file the player can open also has a `Play` button on its own row
+in the list, before its name; on a phone, it is the first button in the toolbar of the torrent's
+own view. Pressing it plays that torrent without selecting it, so the detail pane stays where it
+was. A torrent with several playable files asks which one first, in a `Choose a file to play`
+dialog that lists them in file order with each file's size and how much of it is done; choosing one
+opens the player on it. The button appears once the torrent has its metadata, because until then
+the server has no file list to read.
+
 ### How a file is played
 
 The player tries one of three ways in the order listed below:

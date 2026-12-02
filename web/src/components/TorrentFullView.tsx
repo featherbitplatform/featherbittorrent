@@ -11,10 +11,14 @@
  * An action's refusal is drawn here, under the action row, because the screen's own banner is
  * behind this overlay where nobody can see it.
  *
+ * The card in the list is itself a button, so it carries no Play button of its own; the torrent's
+ * own view does, as the first action in the toolbar and only when the screen says this torrent has
+ * something to play (`onPlay` is given only then).
+ *
  * @module components/TorrentFullView
  */
 import { useEffect, useRef } from 'react'
-import { ArrowLeft } from 'lucide-react'
+import { ArrowLeft, Play } from 'lucide-react'
 import Banner from './Banner'
 import Button from './Button'
 import DetailPane from './DetailPane'
@@ -42,6 +46,8 @@ export interface TorrentFullViewProps {
   error: string | null
   /** The pane closed itself over a 404. */
   onRemoved(id: string): void
+  /** Play this torrent. Given only when the screen knows it holds something the player can open. */
+  onPlay?: () => void
 }
 
 export default function TorrentFullView({
@@ -58,6 +64,7 @@ export default function TorrentFullView({
   onDone,
   error,
   onRemoved,
+  onPlay,
 }: TorrentFullViewProps) {
   const paused = torrent.rowState === 'paused'
   const backRef = useRef<HTMLButtonElement>(null)
@@ -87,6 +94,12 @@ export default function TorrentFullView({
         </span>
       </div>
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-rule px-3 py-2 [&_button]:min-h-11">
+        {onPlay !== undefined && (
+          <Button variant="secondary" onClick={onPlay}>
+            <Play className="h-4 w-4" aria-hidden="true" />
+            Play
+          </Button>
+        )}
         <Button
           variant="secondary"
           disabled={paused || busy}
@@ -130,6 +143,7 @@ export default function TorrentFullView({
           tick={tick}
           name={torrent.name}
           fullScreen
+          paused={paused}
           onDismiss={onBack}
           onRemoved={onRemoved}
         />
