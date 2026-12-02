@@ -132,11 +132,11 @@ function deleteFilesSent(seen: Seen[]): string | null {
 
 describe('what the remove dialog sends', () => {
   it('delete_asks_whether_to_keep_the_files', async () => {
-    // "Remove and keep files" asks for the files to stay.
+    // "Keep files" asks for the files to stay.
     const keep = server()
     const keepDialog = openConfirm(keep.client)
     await flush()
-    fireEvent.click(screen.getByRole('button', { name: 'Remove and keep files' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Keep files' }))
     await flush()
     expect(
       deleteFilesSent(keep.seen) === 'false' && removeRequests(keep.seen).length === 1,
@@ -150,11 +150,11 @@ describe('what the remove dialog sends', () => {
     ).toBe(true)
     cleanup()
 
-    // "Remove and delete files" asks for them to go, and that is the only difference.
+    // "Delete files" asks for them to go, and that is the only difference.
     const gone = server()
     openConfirm(gone.client)
     await flush()
-    fireEvent.click(screen.getByRole('button', { name: 'Remove and delete files' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Delete files' }))
     await flush()
     expect(
       deleteFilesSent(gone.seen) === 'true' && removeRequests(gone.seen).length === 1,
@@ -183,7 +183,7 @@ describe('what the remove dialog sends', () => {
     )
     const { polite, events } = openConfirm(client)
     await flush()
-    fireEvent.click(screen.getByRole('button', { name: 'Remove and delete files' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Delete files' }))
     await flush()
 
     const open = screen.queryByRole('dialog')
@@ -204,8 +204,8 @@ describe('what the remove dialog sends', () => {
 
     // Two presses inside one commit, one on each removal button: the second arrives before the first
     // has painted itself as busy, and a torrent should only ever be asked about once.
-    const del = screen.getByRole('button', { name: 'Remove and delete files' })
-    const keep = screen.getByRole('button', { name: 'Remove and keep files' })
+    const del = screen.getByRole('button', { name: 'Delete files' })
+    const keep = screen.getByRole('button', { name: 'Keep files' })
     act(() => {
       fireEvent.click(del)
       fireEvent.click(keep)
@@ -229,10 +229,64 @@ describe('the remove dialog in words', () => {
         (container.textContent ?? '').includes(NAME),
       'the remove dialog did not say what it removes or name the torrent it is about',
     ).toBe(true)
-    for (const label of ['Cancel', 'Remove and keep files', 'Remove and delete files', 'Close']) {
+    for (const label of ['Cancel', 'Keep files', 'Delete files', 'Close']) {
       expect(
         screen.getByRole('button', { name: label }) !== null,
         `the remove dialog has no ${label} button`,
+      ).toBe(true)
+    }
+  })
+})
+
+describe('the answer row', () => {
+  it('the three answers sit on one line and the two removals are the same size', async () => {
+    const { client } = server()
+    openConfirm(client)
+    await flush()
+
+    // The row is where the three answers sit; `data-actions` is the handle these layout checks
+    // hang from.
+    const row = document.querySelector('[data-actions]') as HTMLElement
+    expect(row !== null, 'the remove dialog has no [data-actions] button row').toBe(true)
+
+    const answers = Array.from(row.querySelectorAll('button'))
+    expect(
+      answers.length === 3 &&
+        answers[0].textContent === 'Cancel' &&
+        answers[1].textContent === 'Keep files' &&
+        answers[2].textContent === 'Delete files',
+      'the answer row does not hold exactly Cancel, Keep files and Delete files in that order',
+    ).toBe(true)
+
+    expect(
+      row.classList.contains('flex-nowrap') && !row.classList.contains('flex-wrap'),
+      'the answer row does not keep its three buttons on one line',
+    ).toBe(true)
+
+    // Cancel keeps its own width; the two removals flex beside it.
+    expect(
+      answers[0].classList.contains('flex-none') &&
+        answers[0].classList.contains('whitespace-nowrap'),
+      'Cancel does not carry flex-none and whitespace-nowrap, so the row does not read as one set',
+    ).toBe(true)
+
+    // The two removals carry the same layout classes, so they come out the same width at every
+    // size. Their variants differ, which is why only these classes are compared.
+    for (const layout of ['min-w-0', 'flex-1', 'whitespace-nowrap', 'sm:min-w-28', 'sm:flex-none']) {
+      expect(
+        answers[1].classList.contains(layout) && answers[2].classList.contains(layout),
+        `Keep files and Delete files do not both carry ${layout}, so they are not the same size`,
+      ).toBe(true)
+    }
+
+    // The dialog has already named the torrent and asked what happens to the files; the buttons
+    // name only the answers.
+    const dialog = screen.getByRole('dialog')
+    for (const control of dialog.querySelectorAll('button')) {
+      const text = control.textContent ?? ''
+      expect(
+        !text.includes('Remove and keep files') && !text.includes('Remove and delete files'),
+        'a button in the remove dialog still says Remove and keep files or Remove and delete files',
       ).toBe(true)
     }
   })
@@ -251,7 +305,7 @@ describe('the keyboard', () => {
     ).toBe(true)
 
     const close = screen.getByRole('button', { name: 'Close' })
-    const del = screen.getByRole('button', { name: 'Remove and delete files' })
+    const del = screen.getByRole('button', { name: 'Delete files' })
     del.focus()
     const taken = fireEvent.keyDown(dialog, { key: 'Tab' })
     expect(
