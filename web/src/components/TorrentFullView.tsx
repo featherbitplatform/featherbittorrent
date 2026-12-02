@@ -130,6 +130,7 @@ export default function TorrentFullView({
           tick={tick}
           name={torrent.name}
           fullScreen
+          paused={paused}
           onDismiss={onBack}
           onRemoved={onRemoved}
         />
