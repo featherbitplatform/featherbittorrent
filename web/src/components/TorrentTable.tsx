@@ -45,11 +45,17 @@
  * server order, and the toolbar says which of those the rows are in. Sorting and filtering both
  * read the same display-safe names the rows show.
  *
+ * A row whose torrent holds at least one playable file (`playable`, from `usePlayableTorrents`)
+ * carries a small Play button before its name when the screen gives it `onPlay`: the row itself
+ * plays its torrent without selecting it, so the button stops its own click and its own Enter and
+ * Space from reaching the row's handlers. Rows without one draw no placeholder, so every name
+ * starts at the same left padding whether or not there is a button to its left.
+ *
  * @module components/TorrentTable
  */
 import { useId, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { ArrowDown, ArrowUp } from 'lucide-react'
+import { ArrowDown, ArrowUp, Play } from 'lucide-react'
 import { displaySafe, filledPercent, formatPercent, formatRate } from '../format'
 import type { RowState, TorrentRow } from '../live'
 import { matches } from '../keys'
@@ -71,6 +77,10 @@ export interface TorrentTableProps {
   onSortChange?: (sort: TorrentSort) => void
   /** The scroll box's height in pixels. Given by tests because jsdom lays nothing out; measured from the box otherwise. */
   viewportHeight?: number
+  /** The torrents known to hold at least one playable file: only their rows carry the Play button. */
+  playable?: ReadonlySet<string>
+  /** Play a torrent: called with the row's id. Without it no row carries a Play button, whatever `playable` says. */
+  onPlay?: (id: string) => void
 }
 
 /** The height every row is drawn at and every window calculation counts in. `40px` is the prototype's row: 13px text with 10px above and below, rounded up to a whole that fits a 36px control. */
@@ -161,6 +171,8 @@ export default function TorrentTable({
   sort: sortProp,
   onSortChange,
   viewportHeight,
+  playable,
+  onPlay,
 }: TorrentTableProps) {
   const filterId = useId()
   const [ownQuery, setOwnQuery] = useState('')
@@ -425,10 +437,34 @@ export default function TorrentTable({
                   style={{ height: ROW_HEIGHT }}
                 >
                   <td
-                    className={`box-border h-10 leading-5 max-w-[420px] truncate px-5 py-2.5 text-body ${ruleFor(0)}`}
+                    className={`box-border h-10 leading-5 max-w-[420px] truncate px-5 text-body ${ruleFor(0)}`}
                     title={name}
                   >
-                    {name}
+                    {/* A block-level flex row, not inline: the same reason the state cell's dot-and-word span is one. It fills the cell's 40 px, so a 24 px button and one line of text both sit inside the row rather than pushing it taller. A row with nothing to play draws no button and no placeholder, so its name still starts at the cell's own left padding. */}
+                    <span className="flex h-10 items-center gap-2">
+                      {onPlay !== undefined && playable?.has(row.id) === true && (
+                        <button
+                          type="button"
+                          aria-label={`Play ${name}`}
+                          title="Play"
+                          onClick={(event) => {
+                            // The button is inside the row's own click target: playing must not
+                            // also select the torrent and open its detail pane.
+                            event.stopPropagation()
+                            onPlay(row.id)
+                          }}
+                          onKeyDown={(event) => {
+                            // A browser turns Enter and Space on a focused button into a click;
+                            // what must not happen is the key reaching the row's own handler.
+                            if (event.key === 'Enter' || event.key === ' ') event.stopPropagation()
+                          }}
+                          className="flex h-6 w-6 flex-none cursor-pointer items-center justify-center rounded-control text-muted outline-none hover:bg-ink-600 hover:text-strong focus-visible:ring-2 focus-visible:ring-accent-soft"
+                        >
+                          <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                      <span className="min-w-0 truncate">{name}</span>
+                    </span>
                   </td>
                   <td
                     className={`box-border h-10 leading-5 overflow-hidden px-3 py-2.5 ${ruleFor(1)}`}

@@ -45,6 +45,12 @@
  * the desktop title bar, where no screen covers it, so pressing it here asks for the screen back
  * through `onShowTorrents` and opens the dialog on the screen that is actually shown.
  *
+ * A torrent that holds at least one file the player can open gets a Play button on its row (in the
+ * torrent's own view on a phone), and pressing it opens the player for that torrent: `PlayTorrent`
+ * reads the file list and either plays the only video or asks which one. It is independent of the
+ * detail pane and of which row is selected, so playing never changes the selection, and a torrent
+ * with nothing to play says so in the banner above the filters and through the polite region.
+ *
  * @module screens/Torrents
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -55,6 +61,7 @@ import TorrentActions from '../components/TorrentActions'
 import ConfirmDelete from '../components/ConfirmDelete'
 import DetailPane from '../components/DetailPane'
 import Header from '../components/Header'
+import PlayTorrent from '../components/PlayTorrent'
 import ProxyBanner from '../components/ProxyBanner'
 import StateFilters from '../components/StateFilters'
 import TorrentCards from '../components/TorrentCards'
@@ -67,6 +74,7 @@ import { announcePolite, startLive } from '../live'
 import type { LinkState, LiveHandle, TorrentRow } from '../live'
 import { filterCounts, matchesFilter } from '../filters'
 import type { FilterKey, TorrentSort } from '../filters'
+import { usePlayableTorrents } from '../usePlayableTorrents'
 
 export interface TorrentsProps {
   /** Whether there is a session to end: a server with logins off has none. */
@@ -148,8 +156,15 @@ export default function Torrents({
   const [busy, setBusy] = useState(false)
   // The torrents whose files are being moved: kept here, not in the menu, so the indicator survives choosing another row.
   const [movingIds, setMovingIds] = useState<ReadonlySet<string>>(new Set())
+  // The torrent whose Play button was pressed, and the name the chooser shows.
+  // The player it opens is independent of the selection and of the detail pane.
+  const [playingTorrent, setPlayingTorrent] = useState<{ id: string; name: string } | null>(null)
   const liveRef = useRef<LiveHandle | null>(null)
   const phone = usePhone()
+  // Which torrents hold at least one file the player can open. The list carries no file names, so
+  // this asks each torrent once, in the background, and only while the screen is shown - the same
+  // `!hidden` that tells the live loop the page is not being looked at.
+  const playable = usePlayableTorrents(client, rows, !hidden)
   // Whether the full-screen torrent owns a history entry: opened once with `pushState`, closed by
   // the browser's back (a `popstate`) or by `history.back()`, so the history stays balanced and
   // neither path ever leaves the page.
@@ -303,6 +318,12 @@ export default function Torrents({
     [rows, selectedId],
   )
   const selectedName = selectedRow?.name ?? null
+  // The row of the torrent being played, read from the live rows: it is where the gate's `paused`
+  // comes from, and it is null once the torrent is gone from the list.
+  const playingRow =
+    playingTorrent === null
+      ? null
+      : (rows.find((torrent) => torrent.id === playingTorrent.id) ?? null)
 
   // The chosen torrent left the list while the full view owned a history entry.
   useEffect(() => {
@@ -316,6 +337,22 @@ export default function Torrents({
   const wake = useCallback((): void => {
     liveRef.current?.wake()
   }, [])
+
+  /**
+   * Play a torrent, from its row on the table or from the toolbar of its full view on a phone.
+   * The name is looked up here, because the button only knows the id; a press while a player is
+   * already being opened is ignored, since one torrent is played at a time.
+   */
+  const playTorrent = useCallback(
+    (id: string): void => {
+      const target = rows.find((torrent) => torrent.id === id)
+      if (target === undefined) return
+      // The updater form, not the state read through the closure: two presses in one tick both
+      // see `null` otherwise, and the second would replace the first player.
+      setPlayingTorrent((current) => current ?? { id: target.id, name: target.name })
+    },
+    [rows],
+  )
 
   // Settings covering the screen is a hidden page to the loop; coming back reads at once, the way
   // a tab coming back into view does.
@@ -486,6 +523,8 @@ export default function Torrents({
                 onQueryChange={setQuery}
                 sort={sort}
                 onSortChange={setSort}
+                playable={playable}
+                onPlay={playTorrent}
               />
               <DetailPane
                 id={selectedId}
@@ -532,6 +571,7 @@ export default function Torrents({
           onDone={clearError}
           error={actionError}
           onRemoved={goneFull}
+          onPlay={playable.has(selectedRow.id) ? () => playTorrent(selectedRow.id) : undefined}
         />
       )}
       {addOpen && !hidden && (
@@ -561,6 +601,24 @@ export default function Torrents({
             setActionError(null)
             goneFull(goneId)
             wake()
+          }}
+        />
+      )}
+      {playingTorrent !== null && (
+        <PlayTorrent
+          key={playingTorrent.id}
+          id={playingTorrent.id}
+          name={playingTorrent.name}
+          client={client}
+          // The row may have left the list while its file list was read: a torrent nobody can
+          // find is not paused, and the gate then has nothing to ask.
+          paused={playingRow?.rowState === 'paused'}
+          onClose={() => {
+            setPlayingTorrent(null)
+          }}
+          onError={(why) => {
+            setActionError(why)
+            announcePolite(why)
           }}
         />
       )}

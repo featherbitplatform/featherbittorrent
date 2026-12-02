@@ -27,6 +27,7 @@ import { errorMessage } from "../../api/client";
 import type { Api, FileInfo } from "../../api/client";
 import Banner from "../Banner";
 import { displaySafe, formatBytes, formatPercent } from "../../format";
+import { isPlayablePath } from "../../playable";
 import { DETAIL_ROW_HEIGHT, DETAIL_ROW_RULE, useRowWindow } from "./window";
 
 export interface FilesProps {
@@ -44,15 +45,6 @@ export interface FilesProps {
 /** The priorities a file can be given. `unknown` is only ever reported, never requested. */
 const CHOICES = ["skip", "low", "normal", "high"] as const;
 type Choice = (typeof CHOICES)[number];
-
-/** The path endings the player offers to play, matched case-insensitively. */
-const PLAYABLE_SUFFIXES = [".mkv", ".mp4", ".m4v", ".webm", ".mov"];
-
-/** Whether a path is one the player opens, the way the Files tab offers to play it. */
-function isPlayablePath(path: string): boolean {
-  const lower = path.toLowerCase();
-  return PLAYABLE_SUFFIXES.some((suffix) => lower.endsWith(suffix));
-}
 
 export default function Files({
   files,
