@@ -31,5 +31,14 @@ export function isPlayablePath(path: string): boolean {
  * server sent.
  */
 export function playableFiles(files: FileInfo[]): FileInfo[] {
-  return files.filter((file) => !file.pad && isPlayablePath(file.path))
+  // The answer is remote input, and a build that sends something other than a file list is no
+  // reason to take the page down: anything that is not an array reads as no files, and an entry
+  // that is not an object with a string path is not a file. The array itself is still walked as
+  // the server sent it, so a value that throws while being read is the caller's failure to handle.
+  if (!Array.isArray(files)) return []
+  return files.filter((file) => {
+    if (typeof file !== 'object' || file === null) return false
+    if (typeof file.path !== 'string') return false
+    return !file.pad && isPlayablePath(file.path)
+  })
 }

@@ -84,27 +84,32 @@ export default function PlayTorrent({ id, name, client, paused, onClose, onError
     // Unmounting must not call back: a screen that closed this while the file list was on the wire
     // would otherwise get a banner about a torrent nobody is playing.
     let live = true
-    void client.files(id).then(
-      (files) => {
-        if (!live || abandoned.current) return
-        const playable = playableFiles(files)
-        if (playable.length === 0) {
-          onErrorRef.current(NOTHING_TO_PLAY_COPY)
+    // Reading the answer is part of the request: a value the server should not have sent, one that
+    // throws while it is read, ends the dialog with the reason like a refusal does rather than
+    // leaving the pending dialog up over nothing.
+    void client
+      .files(id)
+      .then((files) => playableFiles(files))
+      .then(
+        (playable) => {
+          if (!live || abandoned.current) return
+          if (playable.length === 0) {
+            onErrorRef.current(NOTHING_TO_PLAY_COPY)
+            onCloseRef.current()
+            return
+          }
+          if (playable.length === 1) {
+            setStage({ phase: 'playing', file: playable[0] })
+            return
+          }
+          setStage({ phase: 'choosing', files: playable })
+        },
+        (cause: unknown) => {
+          if (!live || abandoned.current) return
+          onErrorRef.current(errorMessage(cause))
           onCloseRef.current()
-          return
-        }
-        if (playable.length === 1) {
-          setStage({ phase: 'playing', file: playable[0] })
-          return
-        }
-        setStage({ phase: 'choosing', files: playable })
-      },
-      (cause: unknown) => {
-        if (!live || abandoned.current) return
-        onErrorRef.current(errorMessage(cause))
-        onCloseRef.current()
-      },
-    )
+        },
+      )
     return () => {
       live = false
     }
@@ -155,6 +160,8 @@ export default function PlayTorrent({ id, name, client, paused, onClose, onError
  */
 function Loading({ onClose }: { onClose(): void }) {
   const [slow, setSlow] = useState(false)
+  const cancelRef = useRef<HTMLButtonElement>(null)
+  const { ref, onKeyDown } = useModalDialog(onClose)
   useEffect(() => {
     const timer = setTimeout(() => {
       setSlow(true)
@@ -163,19 +170,29 @@ function Loading({ onClose }: { onClose(): void }) {
       clearTimeout(timer)
     }
   }, [])
-  const { ref, onKeyDown } = useModalDialog(onClose)
+  // The dialog opens with nothing to focus, so the focus stays on the page (the dialog itself in a
+  // browser, `body` in a test). When Cancel appears, take it from there: a keyboard left on an
+  // inert page cannot reach the one control the dialog has.
+  useEffect(() => {
+    if (!slow) return
+    const active = document.activeElement
+    if (active === null || active === document.body || active === ref.current) {
+      cancelRef.current?.focus()
+    }
+  }, [slow, ref])
 
   return (
     <dialog
       ref={ref}
       onKeyDown={onKeyDown}
       aria-label="Opening the player"
+      aria-busy="true"
       className={`w-[min(360px,calc(100vw-32px))] rounded-overlay border border-rule bg-raised text-body shadow-[0_24px_64px_rgba(0,0,0,0.5)] ${slow ? '' : 'opacity-0 backdrop:bg-transparent'} ${MODAL_DIALOG}`}
     >
       {slow && (
         <div className="flex items-center justify-between gap-4 px-5 py-4">
           <span className="text-[13px]">Reading the file list</span>
-          <Button data-cancel variant="secondary" onClick={onClose}>
+          <Button ref={cancelRef} data-cancel variant="secondary" onClick={onClose}>
             Cancel
           </Button>
         </div>

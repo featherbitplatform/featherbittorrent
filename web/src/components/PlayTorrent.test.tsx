@@ -283,6 +283,16 @@ describe('playing a torrent', () => {
       holding.className.includes('opacity-0'),
       'the holding dialog stayed invisible after the read became slow',
     ).toBe(false)
+    expect(
+      holding.getAttribute('aria-busy'),
+      'the holding dialog did not say it was busy',
+    ).toBe('true')
+    // The focus was on the page (the dialog itself or `body`) while it waited, so the control that
+    // appeared takes it rather than leaving the keyboard behind an inert page.
+    expect(
+      document.activeElement,
+      'Cancel did not take the focus once it appeared',
+    ).toBe(screen.getByRole('button', { name: 'Cancel' }))
 
     // Cancel gives up: the late answer opens nothing and calls nothing more.
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
@@ -301,6 +311,29 @@ describe('playing a torrent', () => {
     expect(onClose, 'a cancelled read called back again').toHaveBeenCalledTimes(1)
     expect(probe, 'a cancelled read opened the player').not.toHaveBeenCalled()
     vi.useRealTimers()
+  })
+
+  it('an answer that cannot be read reports it and closes', async () => {
+    // An array whose first element cannot be read: the reading throws even after `playableFiles`
+    // has its own guard. The pending dialog must end, not stay up over nothing.
+    const unreadable = [file(0, 'movie.mkv')]
+    Object.defineProperty(unreadable, 0, {
+      get() {
+        throw new ApiError(500, 'bad_answer', 'the file list could not be read')
+      },
+    })
+    const onError = vi.fn()
+    const onClose = vi.fn()
+    const { client } = fakeClient(async () => unreadable)
+    render(play(client, { onError, onClose }))
+    await flush()
+
+    expect(onError.mock.calls, 'an unreadable answer did not say why').toEqual([
+      ['the file list could not be read'],
+    ])
+    expect(onClose.mock.calls.length, 'an unreadable answer left the dialog up').toBe(1)
+    expect(chooser(), 'an unreadable answer opened the chooser').toBeNull()
+    expect(playerDialog(), 'an unreadable answer opened the player').toBeNull()
   })
 
   it('a request that lands after unmount calls back nothing', async () => {

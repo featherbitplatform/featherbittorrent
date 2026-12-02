@@ -53,3 +53,30 @@ it('playable files are the video suffixes, case-insensitive, without pad files',
   )
   expect(isPlayablePath('folder'), 'a folder was taken for a video').toBe(false)
 })
+
+it('an answer that is not a file list has no playable files', () => {
+  // The server's answer is remote input, and a build that does not send what the document says is
+  // not a reason to take the page down: anything that is not a file list reads as no files.
+  const malformed = [
+    null,
+    {},
+    'not a file',
+    42,
+    { path: 7 },
+    { path: 'movie.mkv' },
+    file(1, 'trailer.mp4'),
+  ]
+  expect(
+    playableFiles(malformed as unknown as FileInfo[]).map((entry) => entry.path),
+    'a malformed answer was not read as the files that are really files',
+  ).toEqual(['movie.mkv', 'trailer.mp4'])
+
+  expect(playableFiles(null as unknown as FileInfo[]), 'null was not an empty file list').toEqual([])
+  expect(playableFiles({} as unknown as FileInfo[]), 'an object was not an empty file list').toEqual(
+    [],
+  )
+  expect(
+    playableFiles('nope' as unknown as FileInfo[]),
+    'a string was not an empty file list',
+  ).toEqual([])
+})

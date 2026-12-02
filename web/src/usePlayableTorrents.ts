@@ -211,14 +211,21 @@ export function usePlayableTorrents(
       latest.current.set(row.id, token)
       // The attempt is the answer to the failure: if this one fails too, `fail` records it again.
       failedAt.current.delete(row.id)
-      void client.files(row.id).then(
-        (files) => {
-          settle(token, playableFiles(files).length > 0)
-        },
-        () => {
-          fail(token)
-        },
-      )
+      // Reading the answer is part of the request: a value the server should not have sent, one
+      // that throws while it is read, fails the request like a refusal does. A throw left inside
+      // the success handler would neither settle nor fail, and the slot would be held for the
+      // page's life.
+      void client
+        .files(row.id)
+        .then((files) => playableFiles(files).length > 0)
+        .then(
+          (ok) => {
+            settle(token, ok)
+          },
+          () => {
+            fail(token)
+          },
+        )
     }
     // Any failure that is still inside its pause keeps its retry armed, even if nothing else in
     // this pass changed.

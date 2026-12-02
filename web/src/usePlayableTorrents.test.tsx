@@ -349,6 +349,72 @@ describe('which torrents have something to play', () => {
     expect(renders - before, 'a late failure re-rendered in a loop').toBeLessThanOrEqual(2)
   })
 
+  it('a malformed answer frees its slot and is retried like a failure', async () => {
+    // An array whose first element cannot be read: the reading throws even after `playableFiles`
+    // has its own guard, which is what a value the server should never have sent does.
+    const unreadable = [file(0, 'movie.mkv')]
+    Object.defineProperty(unreadable, 0, {
+      get() {
+        throw new Error('the answer cannot be read')
+      },
+    })
+    const files = vi.fn((id: string) => {
+      if (id === 'a') return Promise.resolve(unreadable)
+      if (id === 'b') return Promise.resolve({} as unknown as FileInfo[])
+      return Promise.resolve(MOVIE)
+    })
+    const client = { files } as unknown as Api
+    const { result } = renderHook(
+      () => usePlayableTorrents(client, [row('a'), row('b'), row('c'), row('d')], true),
+    )
+    await drain()
+
+    expect(asked(files), 'a malformed answer stalled the pump').toEqual(['a', 'b', 'c', 'd'])
+    expect(
+      [...result.current].sort(),
+      'the torrents after the malformed answer were never read',
+    ).toEqual(['c', 'd'])
+  })
+
+  it('an old request failing does not discard the newer answer', async () => {
+    const pending: { resolve: (files: FileInfo[]) => void; reject: (cause: unknown) => void }[] = []
+    const files = vi.fn(
+      () =>
+        new Promise<FileInfo[]>((resolve, reject) => {
+          pending.push({ resolve, reject })
+        }),
+    )
+    const client = { files } as unknown as Api
+    const { rerender, result } = renderHook(
+      ({ rows }: { rows: TorrentRow[] }) => usePlayableTorrents(client, rows, true),
+      { initialProps: { rows: [row('a')] } },
+    )
+    await drain()
+    expect(files.mock.calls.length, 'the torrent was not asked').toBe(1)
+
+    // It leaves while its request is out, then comes back and is asked again: two requests for the
+    // same torrent are on the wire, and the newer one is the question being asked.
+    rerender({ rows: [] })
+    await drain()
+    rerender({ rows: [row('a')] })
+    await drain()
+    expect(files.mock.calls.length, 'the returned torrent was not asked again').toBe(2)
+
+    // The older request fails while the newer one is still out.
+    await act(async () => {
+      pending[0]?.reject(new Error('the old request gave up'))
+    })
+    await drain()
+
+    // The newer request then answers: the old failure must not have forgotten it.
+    await act(async () => {
+      pending[1]?.resolve(MOVIE)
+    })
+    await drain()
+
+    expect([...result.current], 'an old failure discarded the newer answer').toEqual(['a'])
+  })
+
   it('a torrent that left the list is forgotten', async () => {
     const { client, files } = fakeFiles(async () => MOVIE)
     const { result, rerender } = renderHook(
