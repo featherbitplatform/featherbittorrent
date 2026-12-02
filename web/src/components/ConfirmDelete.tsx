@@ -2,10 +2,13 @@
  * The dialog that asks *how* a torrent is removed.
  *
  * Removal means two different things and the server will not guess which one was meant: the files
- * stay, or the files go with the torrent. So the dialog is the choice, spelled as three buttons that
- * say what they do, and the only thing that decides which request leaves the page is which one was
- * pressed. Escape and Cancel are the third answer, the one that sends nothing at all: the torrent is
- * still in the list when the dialog goes away and the page never spoke to the server about it.
+ * stay, or the files go with the torrent. So the dialog is the choice, spelled as three buttons on
+ * one line that say what they do - the title already names the torrent and the text already asks
+ * what happens to the files, so each button only has to name its answer, and the two removals share
+ * their layout classes so they come out the same width at every size, the row reading as one set -
+ * and the only thing that decides which request leaves the page is which one was pressed. Escape and
+ * Cancel are the third answer, the one that sends nothing at all: the torrent is still in the list
+ * when the dialog goes away and the page never spoke to the server about it.
  *
  * It makes the removal itself, through the same client the screen reads with, because a refusal is
  * worth showing where the question was asked: a `torrent_not_found` that closed the dialog would read
@@ -112,8 +115,17 @@ export default function ConfirmDelete({ id, name, client, onClose, onRemoved }: 
         {error !== null && <Banner tone="danger">{error}</Banner>}
       </div>
 
-      <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-ink-700 px-5.5 py-4">
-        <Button data-cancel variant="secondary" onClick={requestClose} disabled={busy}>
+      <div
+        data-actions
+        className="flex flex-nowrap items-center justify-end gap-2.5 border-t border-ink-700 px-5.5 py-4"
+      >
+        <Button
+          data-cancel
+          variant="secondary"
+          onClick={requestClose}
+          disabled={busy}
+          className="flex-none whitespace-nowrap"
+        >
           Cancel
         </Button>
         <Button
@@ -122,8 +134,9 @@ export default function ConfirmDelete({ id, name, client, onClose, onRemoved }: 
           onClick={() => {
             void remove(false)
           }}
+          className="min-w-0 flex-1 whitespace-nowrap sm:min-w-28 sm:flex-none"
         >
-          Remove and keep files
+          Keep files
         </Button>
         <Button
           variant="danger"
@@ -131,8 +144,9 @@ export default function ConfirmDelete({ id, name, client, onClose, onRemoved }: 
           onClick={() => {
             void remove(true)
           }}
+          className="min-w-0 flex-1 whitespace-nowrap sm:min-w-28 sm:flex-none"
         >
-          Remove and delete files
+          Delete files
         </Button>
       </div>
     </dialog>
