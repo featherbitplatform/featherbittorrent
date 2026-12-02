@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-02
+
+### Added
+
+- Web UI and desktop app: a torrent that holds a playable video has a `Play` button of its own, before its name in the list and first in the toolbar of the torrent's view on a phone. A torrent with several playable files asks which one in a `Choose a file to play` dialog. ([#92](https://github.com/featherbitplatform/featherbittorrent/pull/92))
+- Web UI and desktop app: playing an unfinished file of a paused torrent asks first, with `Resume and play`, `Play anyway` and `Cancel`. ([#90](https://github.com/featherbitplatform/featherbittorrent/pull/90))
+
+### Changed
+
+- Web UI and desktop app: the Remove torrent dialog's buttons are `Cancel`, `Keep files` and `Delete files`, on one line, the two removals the same width. ([#91](https://github.com/featherbitplatform/featherbittorrent/pull/91))
+
+### Fixed
+
+- Web UI and desktop app: the player's `Fullscreen` button and the `f` key did nothing in the desktop app on Windows and in Chromium browsers. ([#89](https://github.com/featherbitplatform/featherbittorrent/pull/89))
+
 ## [0.5.1] - 2026-12-02
 
 ### Changed
@@ -172,6 +187,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docs/reverse-proxy.md` covers running the server behind the featherbit gateway or another reverse proxy, three ways to combine gateway logins with featherbittorrent's own (TLS and rate limits only; gateway OIDC first; gateway only with auth off), the TUI's private-key and gateway-password methods, and why `/api/v1/events` and file streams must never be buffered; `docs/examples/gateway-oidc/` is a runnable stack of gateway, Authelia and server. ([#2](https://github.com/featherbitplatform/featherbittorrent/pull/2))
 - The release workflow publishes archives on a `v*` tag (and refuses any other tag): a universal macOS `.tar.gz`, Linux `.tar.gz` for x86_64 and aarch64 built inside Debian 12 so they run on Raspberry Pi OS 12, Windows `.zip` for x86_64 and aarch64, each holding the binary beside `LICENSE`, `NOTICE` and `README.md`, plus a CycloneDX SBOM and release notes taken from this file. ([#2](https://github.com/featherbitplatform/featherbittorrent/pull/2))
 
+[0.5.2]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.2
 [0.5.1]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.1
 [0.5.0]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.0
 [0.4.1]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.4.1
