@@ -263,6 +263,13 @@ describe('the answer row', () => {
       'the answer row does not keep its three buttons on one line',
     ).toBe(true)
 
+    // Cancel keeps its own width; the two removals flex beside it.
+    expect(
+      answers[0].classList.contains('flex-none') &&
+        answers[0].classList.contains('whitespace-nowrap'),
+      'Cancel does not carry flex-none and whitespace-nowrap, so the row does not read as one set',
+    ).toBe(true)
+
     // The two removals carry the same layout classes, so they come out the same width at every
     // size. Their variants differ, which is why only these classes are compared.
     for (const layout of ['min-w-0', 'flex-1', 'whitespace-nowrap', 'sm:min-w-28', 'sm:flex-none']) {
@@ -272,7 +279,8 @@ describe('the answer row', () => {
       ).toBe(true)
     }
 
-    // The title and the text already asked the questions; the buttons name only the answers.
+    // The dialog has already named the torrent and asked what happens to the files; the buttons
+    // name only the answers.
     const dialog = screen.getByRole('dialog')
     for (const control of dialog.querySelectorAll('button')) {
       const text = control.textContent ?? ''

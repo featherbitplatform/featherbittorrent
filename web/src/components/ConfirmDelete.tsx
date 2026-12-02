@@ -3,12 +3,12 @@
  *
  * Removal means two different things and the server will not guess which one was meant: the files
  * stay, or the files go with the torrent. So the dialog is the choice, spelled as three buttons on
- * one line that say what they do - the title already names the torrent and the text already asks
- * what happens to the files, so each button only has to name its answer, and the two removals share
- * their layout classes so they come out the same width at every size, the row reading as one set -
- * and the only thing that decides which request leaves the page is which one was pressed. Escape and
- * Cancel are the third answer, the one that sends nothing at all: the torrent is still in the list
- * when the dialog goes away and the page never spoke to the server about it.
+ * one line that say what they do, the row reading as one set. The dialog already shows the torrent's
+ * name, and the text already asks what happens to the files, so each button only has to name its
+ * answer. The two removals share their layout classes, so they come out the same width at every
+ * size. The only thing that decides which request leaves the page is which one was pressed. Escape
+ * and Cancel are the third answer, the one that sends nothing at all: the torrent is still in the
+ * list when the dialog goes away and the page never spoke to the server about it.
  *
  * It makes the removal itself, through the same client the screen reads with, because a refusal is
  * worth showing where the question was asked: a `torrent_not_found` that closed the dialog would read
