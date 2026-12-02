@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The engine is fbt-lib 0.15.0. ([#85](https://github.com/featherbitplatform/featherbittorrent/pull/85))
+
 ### Fixed
 
 - Terminal client: a save is waited for 35 seconds, up from 10, so a slow server is no longer reported as `No answer from the server.` for a save that went through. ([#78](https://github.com/featherbitplatform/featherbittorrent/pull/78))
@@ -19,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A client that stays open while its server is upgraded reads the settings again when the connection comes back, so the alternative limits appear without a restart. ([#80](https://github.com/featherbitplatform/featherbittorrent/pull/80))
 - P2P blocklists: a line whose name holds colons and hex digits, such as `123:2001:db8::1-2001:db8::ff`, is read as that name and that range; it was read as one wide range and blocked far more of IPv6 than the list said. ([#81](https://github.com/featherbitplatform/featherbittorrent/pull/81))
 - A blocklist file that is swapped for a pipe or a link while it is being opened is refused; a pipe no longer holds the blocklist loader until restart, and a link's target is not read. ([#81](https://github.com/featherbitplatform/featherbittorrent/pull/81))
+- Desktop app: the built-in player can read where a stream starts and how long a busy server asks it to wait, so a seek lands on the data and a busy server is retried when it says. ([#85](https://github.com/featherbitplatform/featherbittorrent/pull/85))
 
 ## [0.5.0] - 2026-12-01
 

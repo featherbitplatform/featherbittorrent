@@ -140,3 +140,67 @@ async fn configured_cors_origin_can_sign_in_with_a_password() {
     within(server.shutdown()).await.expect("the last save ran");
     drop(dir);
 }
+
+/// The `access-control-expose-headers` list of a response, lowercased and split on `,` with spaces
+/// trimmed. These are exactly the response headers a page on this origin may read.
+fn exposed_headers(response: &reqwest::Response) -> Vec<String> {
+    response
+        .headers()
+        .get_all(reqwest::header::ACCESS_CONTROL_EXPOSE_HEADERS)
+        .iter()
+        .flat_map(|value| value.to_str().unwrap_or_default().split(','))
+        .map(|entry| entry.trim().to_lowercase())
+        .filter(|entry| !entry.is_empty())
+        .collect()
+}
+
+/// The same list on an ordinary server: a page from an origin on `server.cors_origins` must be able to
+/// read `X-Fbtt-Start-Ms`, where a remux stream really starts, and `Retry-After`, when a busy answer
+/// asks to come back. A `401` with no credential is an answered request like any other, so it carries
+/// the CORS headers too; that is the cheapest one to ask for here, logins being on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configured_origin_can_read_the_stream_headers() {
+    let dir = ScratchDir::new("cors-expose-headers");
+    let paths = Paths {
+        config_dir: dir.path().join("config"),
+        data_dir: dir.path().join("data"),
+    };
+    let config = config(dir.path()).resolve(&paths);
+    let lock = LibraryLock::acquire(&paths.lock_file()).expect("lock the library");
+    let server = within(Server::start_with_settings(
+        loopback(&config),
+        config,
+        &paths,
+        lock,
+    ))
+    .await
+    .expect("start the server");
+    let base = format!("http://{}", server.local_addr());
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .expect("an http client");
+
+    let response = within(
+        client
+            .get(format!("{base}/api/v1/torrents"))
+            .header(reqwest::header::ORIGIN, DESKTOP_ORIGIN)
+            .send(),
+    )
+    .await
+    .expect("the server answered");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let exposed = exposed_headers(&response);
+    assert!(
+        exposed.contains(&"x-fbtt-start-ms".to_string()),
+        "an answer to {DESKTOP_ORIGIN} exposed {exposed:?}, which does not name x-fbtt-start-ms",
+    );
+    assert!(
+        exposed.contains(&"retry-after".to_string()),
+        "an answer to {DESKTOP_ORIGIN} exposed {exposed:?}, which does not name retry-after",
+    );
+
+    within(server.shutdown()).await.expect("the last save ran");
+    drop(dir);
+}

@@ -662,6 +662,11 @@ impl Server {
         // when the app started this engine. fbt-api answers their preflights before auth and adds the CORS
         // headers to every answer; who may do what is still decided by the authenticator above.
         api_config.cors_origins = cors_origins;
+        // A page on another origin (the desktop app's webview, or any origin in `server.cors_origins`)
+        // reads from `X-Fbtt-Start-Ms` where a remux stream really starts, and fbt-api exposes only the
+        // headers it is told about; `Retry-After` it always exposes itself.
+        api_config.cors_expose_headers =
+            vec![crate::routes::media::X_FBTT_START_MS.as_str().to_owned()];
 
         // The routes fbt-api is handed, which are featherbittorrent's own: the logins, the devices, the
         // folder browsing, the stream token.
