@@ -329,6 +329,10 @@ export interface FetchCall {
   url: string
   signal: AbortSignal
   method?: string
+  /** The request's headers, normalized to `Headers` so a test can read a bearer header back. */
+  headers: Headers
+  /** The request's `credentials`, or null when the call named none. */
+  credentials: string | null
   /** The body the call was given, when the answer had one. */
   body: FakeBody | null
   /** The response the call was answered with, once built. */
@@ -595,7 +599,14 @@ export function fakeFetch(): FetchRecorder {
     for (const [name, value] of Object.entries(answer.headers ?? {})) headers.set(name, value)
 
     const body = status === 200 && answer.body !== undefined ? answer.body() : null
-    const call: FetchCall = { url, signal, method: init?.method, body }
+    const call: FetchCall = {
+      url,
+      signal,
+      method: init?.method,
+      headers: new Headers(init?.headers),
+      credentials: init?.credentials ?? null,
+      body,
+    }
     calls.push(call)
 
     // A 504 or 503 answers with the body its route names, not a stream.

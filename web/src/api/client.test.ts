@@ -491,6 +491,10 @@ it('same_origin_client_is_unchanged', async () => {
     client.mediaStreamUrl(ID, 0, 1, 1500),
     'the browser stream path changed',
   ).toBe(`/api/v1/media/${ID}/0/tracks/1/stream?start_ms=1500`)
+  expect(
+    client.mediaStreamHeaders(),
+    'the browser media stream grew a header the cookie makes unnecessary',
+  ).toEqual({})
 })
 
 it('bearer_stream_paths_are_absolute', async () => {
@@ -508,8 +512,33 @@ it('bearer_stream_paths_are_absolute', async () => {
     `${BASE}/api/v1/stream/abc?token=desk%20token`,
   )
   expect(client.mediaStreamUrl(ID, 0, 1, 1500), 'the remux stream URL is not absolute and authorized').toBe(
-    `${BASE}/api/v1/media/${ID}/0/tracks/1/stream?start_ms=1500&token=desk%20token`,
+    `${BASE}/api/v1/media/${ID}/0/tracks/1/stream?start_ms=1500`,
   )
+  expect(client.mediaStreamHeaders(), 'the desktop remux stream did not get its bearer header').toEqual({
+    authorization: 'Bearer desk token',
+  })
+})
+
+it('bearer_media_stream_headers_follow_the_token_of_the_moment', async () => {
+  // A desktop that has to sign in gets its token after the client was built. The header is read at
+  // call time, the way `request` reads it, so a client built signed-out is not stuck headerless
+  // once the person has signed in.
+  const { fetchFn } = record(() => json(200, '[]'))
+  let token: string | null = null
+  const client = createClient(
+    fetchFn,
+    () => null,
+    () => 0,
+    () => {},
+    { kind: 'bearer', base: BASE, token: 'desk-token' },
+    () => token,
+  )
+  expect(client.mediaStreamHeaders(), 'a header went out for a token this client does not have').toEqual({})
+  token = 'later'
+  expect(
+    client.mediaStreamHeaders(),
+    'the media stream headers did not follow the token of the moment',
+  ).toEqual({ authorization: 'Bearer later' })
 })
 
 it('bearer_token_is_not_added_to_a_foreign_absolute_stream_url', async () => {
