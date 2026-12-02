@@ -1174,8 +1174,10 @@ describe('the player', () => {
     const video = container.querySelector('video') as HTMLVideoElement
     makeVideoPlayable(video)
     makeVideoSeekable(video)
+    // Fullscreen is asked of the frame the dialog wraps, never of the dialog itself.
+    const frame = container.querySelector('[data-player-frame]') as HTMLElement
     let fullscreenCalls = 0
-    Object.defineProperty(dialog, 'requestFullscreen', {
+    Object.defineProperty(frame, 'requestFullscreen', {
       value: () => {
         fullscreenCalls += 1
         return Promise.resolve()
@@ -3046,11 +3048,56 @@ describe('the final review fixes', () => {
     }
   })
 
+  it('fullscreen is asked of the frame inside the dialog, never of the dialog', async () => {
+    // The Fullscreen specification refuses a `<dialog>`: Chromium rejects `requestFullscreen()` on
+    // one with a `TypeError`, so asking the dialog is what makes the button do nothing. The frame
+    // the dialog wraps is the element that gets it, and everything the player shows has to sit
+    // inside it or it is invisible in fullscreen.
+    const { container } = await renderRemux()
+    const dialog = container.querySelector('dialog') as HTMLDialogElement
+    const frame = container.querySelector('[data-player-frame]') as HTMLElement
+    expect(frame, 'the dialog renders no [data-player-frame] element to ask for fullscreen').not.toBeNull()
+    let dialogCalls = 0
+    let frameCalls = 0
+    Object.defineProperty(dialog, 'requestFullscreen', {
+      value: () => {
+        dialogCalls += 1
+        // The rejection Chromium answers a dialog that asks for fullscreen.
+        return Promise.reject(new TypeError('dialog'))
+      },
+      configurable: true,
+    })
+    Object.defineProperty(frame, 'requestFullscreen', {
+      value: () => {
+        frameCalls += 1
+        return Promise.resolve()
+      },
+      configurable: true,
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Fullscreen' }))
+    await settle()
+    expect(frameCalls, 'the Fullscreen button did not ask the frame for fullscreen').toBe(1)
+    expect(dialogCalls, 'the Fullscreen button asked the dialog for fullscreen').toBe(0)
+    expect(frame.tagName, 'the element asked for fullscreen is not a div').toBe('DIV')
+    expect(frame.parentElement, 'the frame is not the dialog\'s child').toBe(dialog)
+    expect(dialog.children.length, 'the dialog renders something outside the frame').toBe(1)
+    expect(frame.contains(container.querySelector('video')), 'the video sits outside the frame').toBe(true)
+    expect(
+      frame.contains(screen.getByRole('button', { name: 'Fullscreen' })),
+      'the Fullscreen control sits outside the frame',
+    ).toBe(true)
+    expect(
+      frame.contains(screen.getByRole('button', { name: 'Close player' })),
+      'the Close player control sits outside the frame',
+    ).toBe(true)
+  })
+
   it('fullscreen falls back to the video on iPhone', async () => {
     // iPhone Safari has no `requestFullscreen` on elements and no `document.fullscreenElement`;
     // the video's own `webkitEnterFullscreen` is the fullscreen there is.
-    const { video, dialog } = await renderRemux()
-    Object.defineProperty(dialog, 'requestFullscreen', { value: undefined, configurable: true })
+    const { video, container } = await renderRemux()
+    const frame = container.querySelector('[data-player-frame]') as HTMLElement
+    Object.defineProperty(frame, 'requestFullscreen', { value: undefined, configurable: true })
     Object.defineProperty(document, 'fullscreenElement', { value: undefined, configurable: true })
     let entered = 0
     ;(video as HTMLVideoElement & { webkitEnterFullscreen(): void }).webkitEnterFullscreen = () => {
