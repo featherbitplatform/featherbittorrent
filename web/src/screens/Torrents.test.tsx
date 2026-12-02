@@ -339,11 +339,11 @@ describe('the dialogs the screen opens', () => {
     fireEvent.click(button('Remove'))
     await drain()
     expect(
-      screen.getByRole('button', { name: 'Remove and delete files' }) !== null,
+      screen.getByRole('button', { name: 'Delete files' }) !== null,
       'the Remove button removed the torrent without asking how',
     ).toBe(true)
 
-    fireEvent.click(button('Remove and delete files'))
+    fireEvent.click(button('Delete files'))
     await flush()
     expect(
       calls.remove.join(',') === 'a:true' &&
@@ -679,7 +679,7 @@ describe('the phone layout', () => {
     await flush()
     expect(calls.pause, 'Pause did not reach the torrent').toEqual(['a'])
     fireEvent.click(button('Remove'))
-    fireEvent.click(button('Remove and delete files'))
+    fireEvent.click(button('Delete files'))
     await flush()
     expect(calls.remove, 'Remove did not go through the confirm flow').toEqual(['a:true'])
   })
