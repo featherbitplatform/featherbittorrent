@@ -188,6 +188,44 @@ describe('the question', () => {
     expect(resume.mock.calls.length, 'a refused resume was sent twice by itself').toBe(1)
   })
 
+  it('while the resume is on the wire the question cannot be closed', async () => {
+    // A resume the test holds open: the question must not be answerable while it is unanswered.
+    let release: () => void = () => {}
+    const wire = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const closed = vi.fn()
+    const { client } = fakeClient(() => wire)
+    render(gate(client, { onClose: closed }))
+    await flush()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Resume and play' }))
+    await flush()
+
+    // Every way out goes quiet together: the three buttons, the close X, and Escape, which is the
+    // browser's own close request and is refused for the same reason.
+    for (const label of ['Cancel', 'Play anyway', 'Resume and play', 'Close']) {
+      expect(
+        (screen.getByRole('button', { name: label }) as HTMLButtonElement).disabled,
+        `${label} stayed live while the resume was on the wire`,
+      ).toBe(true)
+    }
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+    await flush()
+    expect(
+      closed.mock.calls.length,
+      'Escape closed the question while the resume was on the wire',
+    ).toBe(0)
+    expect(playerDialog(), 'the player opened before the resume was answered').toBeNull()
+
+    // Answered: the question goes and the player opens.
+    await act(async () => {
+      release()
+    })
+    await flush()
+    expect(playerDialog(), 'the player did not open once the resume was answered').not.toBeNull()
+  })
+
   it('a torrent that is not paused, or a finished file, plays at once', async () => {
     // Not paused: the question has nothing to ask, even with bytes still missing.
     const running = fakeClient()

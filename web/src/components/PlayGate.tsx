@@ -143,7 +143,10 @@ function Ask({
       setBusy(false)
       return
     }
-    // The resume landed: the question goes and the player opens in its place.
+    // The resume landed: the question goes and the player opens in its place. A gate the parent
+    // unmounted while the resume was on the wire still sent it, and this late call does nothing:
+    // that is intended, because the person asked for the resume and there is no longer a place to
+    // open the player.
     onPlay()
   }
 
@@ -175,11 +178,13 @@ function Ask({
         {error !== null && <Banner tone="danger">{error}</Banner>}
       </div>
 
-      <div className="flex flex-nowrap items-center justify-end gap-2.5 border-t border-ink-700 px-5.5 py-4">
+      {/* Three answers on one line down to a 320 px phone: below 400 px the row and the buttons
+          tighten so the last one is not clipped by the dialog's own edge. */}
+      <div className="flex flex-nowrap items-center justify-end gap-2.5 max-[400px]:gap-1.5 border-t border-ink-700 px-5.5 py-4">
         <Button
           data-cancel
           variant="secondary"
-          className="whitespace-nowrap"
+          className="whitespace-nowrap max-[400px]:px-2"
           onClick={requestClose}
           disabled={busy}
         >
@@ -187,7 +192,7 @@ function Ask({
         </Button>
         <Button
           variant="secondary"
-          className="whitespace-nowrap"
+          className="whitespace-nowrap max-[400px]:px-2"
           disabled={busy}
           onClick={onPlay}
         >
@@ -195,7 +200,7 @@ function Ask({
         </Button>
         <Button
           variant="primary"
-          className="whitespace-nowrap"
+          className="whitespace-nowrap max-[400px]:px-2"
           disabled={busy}
           onClick={() => {
             void resumeAndPlay()
