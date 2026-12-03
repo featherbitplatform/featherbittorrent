@@ -4,7 +4,7 @@ A BitTorrent client for the terminal, the browser and the desktop, built on
 [fbt-lib](https://github.com/featherbitplatform/fbt-lib), a from-scratch pure-Rust BitTorrent library.
 It keeps the shape people know from uTorrent, Deluge and qBittorrent (a torrent list with a detail
 pane, a daemon and a thin client) and aims to be snappier and lighter: keypresses that feel instant,
-redraws that stay smooth with hundreds of torrents, and a server small enough for a Raspberry Pi.
+redraws that stay smooth with hundreds of torrents, and a server small enough for a Raspberry Pi 2B.
 
 **Documentation:** <https://featherbitplatform.github.io/featherbittorrent/>
 

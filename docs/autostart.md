@@ -179,10 +179,11 @@ library runs one engine at a time (exit 3 otherwise).
 
 ## The Raspberry Pi and the NAS
 
-The reference host for this project is a **Raspberry Pi 2 Model B v1.2** running 64-bit Raspberry Pi OS:
-1 GB of RAM, and 100 Mbit Ethernet on a bus shared with USB (spec section 4). Downloads usually live on
-the NAS. This section is the system service above with the three things a NAS adds: mount it first, give
-the service permission to write there, and keep the cache small.
+The example here is a **Raspberry Pi 2 Model B v1.2** running 64-bit Raspberry Pi OS: 1 GB of RAM, and
+100 Mbit Ethernet on a bus shared with USB. It stands for the small end of what the server is meant to
+run on, not for an officially supported configuration; any 64-bit Pi follows the same steps. Downloads
+usually live on the NAS. This section is the system service above with the three things a NAS adds:
+mount it first, give the service permission to write there, and keep the cache small.
 
 **Install:**
 
