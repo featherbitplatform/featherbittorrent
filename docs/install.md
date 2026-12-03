@@ -24,7 +24,7 @@ after `featherbittorrent`.
 
 | System | The full build's file | The headless build's file |
 | --- | --- | --- |
-| Debian, Ubuntu or Raspberry Pi OS 64-bit | `featherbittorrent-<version>-linux-x86_64.deb`, or `-linux-aarch64.deb` for a 64-bit ARM machine (a Pi 3, 4, 5 or Zero 2 W on 64-bit Raspberry Pi OS) | `featherbittorrent-headless-<version>-linux-x86_64.deb`, or `-linux-aarch64.deb` |
+| Debian, Ubuntu or Raspberry Pi OS 64-bit | `featherbittorrent-<version>-linux-x86_64.deb`, or `-linux-aarch64.deb` for a 64-bit ARM machine (a Pi 2 Model B v1.2, 3, 4, 5 or Zero 2 W on 64-bit Raspberry Pi OS) | `featherbittorrent-headless-<version>-linux-x86_64.deb`, or `-linux-aarch64.deb` |
 | Fedora, RHEL, Rocky Linux or AlmaLinux 9 | `featherbittorrent-<version>-linux-x86_64.rpm`, or `-linux-aarch64.rpm` | `featherbittorrent-headless-<version>-linux-x86_64.rpm`, or `-linux-aarch64.rpm` |
 | Any other Linux with glibc 2.34 or newer | `featherbittorrent-<version>-x86_64-unknown-linux-gnu.tar.gz`, or the `aarch64-unknown-linux-gnu` one | `featherbittorrent-headless-<version>-x86_64-unknown-linux-gnu.tar.gz`, or the `aarch64-unknown-linux-gnu` one |
 | macOS, Apple Silicon or Intel | `featherbittorrent-<version>-universal-apple-darwin.tar.gz`: one binary with both architectures in it | `featherbittorrent-headless-<version>-universal-apple-darwin.tar.gz` |

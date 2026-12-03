@@ -7,7 +7,7 @@
  *
  * @module components/settings/useSectionDirty
  */
-import { createContext, useContext, useEffect, useRef } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useRef } from 'react'
 
 /** What the open section registers: its dirty flag and a way to save. */
 export interface DirtyEntry {
@@ -26,8 +26,10 @@ export const SectionDirtyContext = createContext<SectionDirtyRegistry | null>(nu
 export function useSectionDirty(dirty: boolean, save: () => Promise<boolean>): void {
   const registry = useContext(SectionDirtyContext)
   // Read at asking time, so the page always sees the latest values without re-registering each render.
+  // A layout effect, not a passive one: it writes the ref inside the commit that shows the new state,
+  // so the page never shows a state the registry does not yet report.
   const latest = useRef<DirtyEntry>({ dirty, save })
-  useEffect(() => {
+  useLayoutEffect(() => {
     latest.current = { dirty, save }
   })
   useEffect(() => {

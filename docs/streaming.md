@@ -12,6 +12,12 @@ machine is doing the downloading.
 - Nothing selected sends nothing. A torrent still fetching its metadata gets one line on the footer,
   `the torrent has no metadata yet`, and nothing else happens.
 
+If the torrent is paused and the file `s` would play is not whole, a `Torrent is paused` box asks
+first: `r` resumes the torrent and plays, `p` plays what is already on disk, `Esc` cancels. A whole
+file, or a torrent that is not paused, plays at once. In the table, when the file list is not on
+screen (another tab than Files), the torrent as a whole decides: the box asks if the torrent is not
+whole.
+
 Pressing `s` also puts the file it plays first: that file goes to High priority and its pieces download
 in order, so playback can start sooner, while the torrent's other files keep their priorities; the
 priority shows in the file list, where it can be changed back.
