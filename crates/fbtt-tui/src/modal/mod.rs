@@ -17,6 +17,7 @@ mod devices;
 mod folders;
 mod help;
 mod input;
+mod play_gate;
 
 pub use add::AddForm;
 pub use connect::{ConnectForm, ConnectRequest, ConnectTarget, SecretInput};
@@ -58,6 +59,15 @@ pub enum Modal {
         /// Its name, so the question can say which one it means.
         name: String,
     },
+    /// Whether to resume a paused torrent before playing an unfinished file of it.
+    PlayGate {
+        /// The torrent the question is about.
+        id: TorrentId,
+        /// The file `s` would have played, or `None` when the torrent as a whole was named.
+        file: Option<usize>,
+        /// Its path, or the torrent's name in the table: what the question says it is about.
+        name: String,
+    },
     /// Every key and what pressing it does.
     Help,
     /// A name fragment typed along the bottom, which filters the table as it is typed.
@@ -90,6 +100,12 @@ impl Modal {
         }
     }
 
+    /// The question in front of the player, about one file of one torrent: `file` is what `s` would
+    /// have played, and `name` is the file's path or the torrent's name.
+    pub fn play_gate(id: TorrentId, file: Option<usize>, name: String) -> Modal {
+        Modal::PlayGate { id, file, name }
+    }
+
     /// Applies one press to the dialog. `model` is here for the filter, whose text *is* the
     /// model's filter so that the table changes while it is typed; the rest answer themselves.
     fn on_key(&mut self, key: KeyEvent, model: &mut Model, snap: &Snapshot) -> Answer {
@@ -98,6 +114,7 @@ impl Modal {
             Modal::Connect(form) => form.on_key(key),
             Modal::Devices(form) => form.on_key(key, snap),
             Modal::Delete { id, .. } => delete::on_key(key, id),
+            Modal::PlayGate { id, file, .. } => play_gate::on_key(key, id, *file),
             Modal::Help => help::on_key(key),
             Modal::Filter => filter_on_key(model, key, snap),
         }
@@ -182,6 +199,9 @@ pub(crate) fn draw(
         Some(Modal::Devices(form)) => draw_box(frame, area, "Devices", devices::lines(form, snap)),
         Some(Modal::Delete { name, .. }) => {
             draw_box(frame, area, "Delete torrent", delete::lines(name))
+        }
+        Some(Modal::PlayGate { name, .. }) => {
+            draw_box(frame, area, "Torrent is paused", play_gate::lines(name))
         }
         Some(Modal::Help) => {
             // The mark the box has room for, when it does: it stands at the top of the box, above

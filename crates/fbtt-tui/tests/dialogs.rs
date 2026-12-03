@@ -9,7 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fbtt_core::{
-    AddSource, Command, Detail, DetailTab, DeviceCommand, FilePriority, Notice, RowState, Snapshot,
+    AddSource, Command, Detail, DetailTab, DeviceCommand, FilePriority, FileRow, Notice, RowState,
+    Snapshot, TorrentId,
 };
 use fbtt_tui::keys::KEYS;
 use fbtt_tui::{Action, AddForm, Modal, Model};
@@ -1103,4 +1104,468 @@ fn devices_add_and_remove_send_commands() {
         "closing the device list sent something"
     );
     assert!(model.modal.is_none(), "the device list stayed up after Esc");
+}
+
+/// The question in front of the player, word for word: it is the web UI's copy, and the terminal
+/// asks the same thing in the same words.
+const ASK_COPY: &str = "This file has not finished downloading and the torrent is paused, so the player can only show the part that is already here. Resume the download so the rest arrives while it plays?";
+
+/// The library with its first torrent paused and its first file at `done` bytes of its size: the
+/// pair the question is about.
+fn paused_library(done: u64) -> Snapshot {
+    let mut snap = library();
+    snap.torrents[0].state = RowState::Paused;
+    if let Some((_, Detail::Files(files))) = &mut snap.detail {
+        files[0].done = done;
+    }
+    snap
+}
+
+/// A file row with everything a test does not care about set to something sane.
+fn file_row(index: usize, path: &str, size: u64, done: u64) -> FileRow {
+    FileRow {
+        index,
+        path: path.to_string(),
+        size,
+        done,
+        priority: FilePriority::Normal,
+    }
+}
+
+/// The command `s` sends to play `file` of a torrent.
+fn stream_cmd(id: &TorrentId, file: Option<usize>) -> Action {
+    Action::Command(Command::Stream {
+        id: id.clone(),
+        file,
+    })
+}
+
+#[test]
+fn s_in_table_on_paused_unfinished_asks() {
+    let snap = paused_library(1_924_187_115);
+    let mut model = model_of(&snap);
+
+    let actions = model.handle_key(letter('s'), &snap);
+    assert!(
+        actions.is_empty(),
+        "the box asked and a stream went out with it"
+    );
+    assert!(
+        matches!(model.modal, Some(Modal::PlayGate { file: None, .. })),
+        "s did not ask before playing an unfinished file of a paused torrent: {:?}",
+        model.modal
+    );
+
+    let body = Screen::new(&model, &snap, 100, 30).text();
+    assert!(
+        body.contains("Torrent is paused"),
+        "the box has no title:\n{body}"
+    );
+    assert!(
+        body.contains("This file has not finished downloading"),
+        "the box does not say why it is asking:\n{body}"
+    );
+    assert!(
+        body.contains("r Resume and play   p Play anyway   Esc Cancel"),
+        "the box does not list its keys:\n{body}"
+    );
+    // The whole sentence is there, wrapped and not cut: the box does not wrap on its own, so the
+    // module has to have done it, and every word has to have survived it.
+    let flat: String = body
+        .chars()
+        .map(|c| {
+            if "│─┌┐└┘".contains(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains(ASK_COPY),
+        "the copy is not the web's, wrapped:\n{flat}"
+    );
+}
+
+#[test]
+fn s_in_file_list_on_paused_unfinished_asks_with_the_index() {
+    let snap = paused_library(1_924_187_115);
+    let buck = snap.torrents[0].id.clone();
+    let mut model = model_of(&snap);
+    model.handle_key(key(KeyCode::Enter), &snap);
+    assert!(model.files_focused, "Enter did not focus the file list");
+
+    let actions = model.handle_key(letter('s'), &snap);
+    assert!(
+        actions.is_empty(),
+        "the box asked and a stream went out with it"
+    );
+    match &model.modal {
+        Some(Modal::PlayGate { file, .. }) => {
+            assert_eq!(*file, Some(0), "the box is about another file");
+        }
+        other => panic!("s did not ask about the file under the cursor: {other:?}"),
+    }
+
+    // The subtitle is whole, so it plays at once, and it is the file under the cursor that is named.
+    model.handle_key(key(KeyCode::Esc), &snap);
+    model.handle_key(letter('j'), &snap);
+    assert_eq!(
+        model.file_cursor, 1,
+        "the cursor did not move to the subtitle"
+    );
+    assert_eq!(
+        model.handle_key(letter('s'), &snap),
+        vec![stream_cmd(&buck, Some(1))]
+    );
+    assert!(model.modal.is_none(), "a whole file was asked about");
+}
+
+#[test]
+fn s_on_paused_finished_file_plays_at_once() {
+    // `done == size`: the file is whole, so there is nothing the player would have to wait for.
+    let snap = paused_library(3_006_542_368);
+    let buck = snap.torrents[0].id.clone();
+
+    let mut model = model_of(&snap);
+    assert_eq!(
+        model.handle_key(letter('s'), &snap),
+        vec![stream_cmd(&buck, None)],
+        "a whole file in a paused torrent was not played at once"
+    );
+    assert!(model.modal.is_none(), "a whole file was asked about");
+
+    let mut model = model_of(&snap);
+    model.handle_key(key(KeyCode::Enter), &snap);
+    assert_eq!(
+        model.handle_key(letter('s'), &snap),
+        vec![stream_cmd(&buck, Some(0))],
+        "a whole file in a paused torrent was not played at once"
+    );
+    assert!(model.modal.is_none(), "a whole file was asked about");
+}
+
+#[test]
+fn s_on_running_unfinished_plays_at_once() {
+    // The plain library: Downloading, and file 0 is unfinished. A running torrent is fetching the
+    // rest as it plays, so there is nothing to ask about.
+    let snap = library();
+    let buck = snap.torrents[0].id.clone();
+
+    let mut model = model_of(&snap);
+    assert_eq!(
+        model.handle_key(letter('s'), &snap),
+        vec![stream_cmd(&buck, None)],
+        "a running torrent was asked about"
+    );
+    assert!(model.modal.is_none(), "a running torrent was asked about");
+
+    let mut model = model_of(&snap);
+    model.handle_key(key(KeyCode::Enter), &snap);
+    assert_eq!(
+        model.handle_key(letter('s'), &snap),
+        vec![stream_cmd(&buck, Some(0))],
+        "a running torrent was asked about"
+    );
+    assert!(model.modal.is_none(), "a running torrent was asked about");
+
+    // Only Paused asks. A seeding or checking torrent is not stopped, whatever the bytes say.
+    for state in [RowState::Seeding, RowState::Checking(0.5)] {
+        let mut snap = library();
+        snap.torrents[0].state = state;
+        let buck = snap.torrents[0].id.clone();
+        let mut model = model_of(&snap);
+        assert_eq!(
+            model.handle_key(letter('s'), &snap),
+            vec![stream_cmd(&buck, None)],
+            "{state:?} was asked about"
+        );
+        assert!(model.modal.is_none(), "{state:?} was asked about");
+    }
+}
+
+#[test]
+fn s_on_paused_without_file_data_goes_by_the_torrent() {
+    let buck = library().torrents[0].id.clone();
+
+    // Another tab than Files: the file `s` would play is not on screen, so the torrent's own
+    // totals decide, and it is not whole.
+    let mut peers = paused_library(0);
+    peers.detail = Some((buck.clone(), Detail::Peers(Vec::new())));
+    let mut model = model_of(&peers);
+    assert!(
+        model.handle_key(letter('s'), &peers).is_empty(),
+        "a stream went out without asking"
+    );
+    assert!(
+        matches!(model.modal, Some(Modal::PlayGate { file: None, .. })),
+        "the box did not ask about the torrent as a whole: {:?}",
+        model.modal
+    );
+
+    // No detail at all yet: the same fallback.
+    let mut none = paused_library(0);
+    none.detail = None;
+    let mut model = model_of(&none);
+    assert!(
+        model.handle_key(letter('s'), &none).is_empty(),
+        "a stream went out without asking"
+    );
+    assert!(
+        matches!(model.modal, Some(Modal::PlayGate { file: None, .. })),
+        "the box did not ask about the torrent as a whole: {:?}",
+        model.modal
+    );
+
+    // The same two snapshots with the torrent whole: nothing to wait for, so nothing to ask.
+    let mut peers_whole = peers.clone();
+    peers_whole.torrents[0].done = peers_whole.torrents[0].size;
+    let mut model = model_of(&peers_whole);
+    assert_eq!(
+        model.handle_key(letter('s'), &peers_whole),
+        vec![stream_cmd(&buck, None)],
+        "a whole torrent was asked about"
+    );
+    assert!(model.modal.is_none(), "a whole torrent was asked about");
+
+    let mut none_whole = none.clone();
+    none_whole.torrents[0].done = none_whole.torrents[0].size;
+    let mut model = model_of(&none_whole);
+    assert_eq!(
+        model.handle_key(letter('s'), &none_whole),
+        vec![stream_cmd(&buck, None)],
+        "a whole torrent was asked about"
+    );
+    assert!(model.modal.is_none(), "a whole torrent was asked about");
+
+    // With the Files list on screen, the file decides and never the torrent's totals: this
+    // torrent is not whole, and the file `s` would play is.
+    let files = paused_library(3_006_542_368);
+    assert!(
+        files.torrents[0].done < files.torrents[0].size,
+        "the torrent in this test is whole, so it does not prove anything"
+    );
+    let mut model = model_of(&files);
+    assert_eq!(
+        model.handle_key(letter('s'), &files),
+        vec![stream_cmd(&buck, None)],
+        "the torrent's totals decided over a whole file"
+    );
+    assert!(
+        model.modal.is_none(),
+        "the file is whole, so the torrent's totals do not decide"
+    );
+}
+
+#[test]
+fn s_on_paused_table_uses_the_largest_non_pad_file() {
+    let buck = library().torrents[0].id.clone();
+    let with_files = |files: Vec<FileRow>| {
+        let mut snap = paused_library(0);
+        snap.detail = Some((buck.clone(), Detail::Files(files)));
+        snap
+    };
+
+    // The pad file is the largest of all and unfinished, and it is not what `s` would play: the
+    // backend skips `.pad/` files, so neither the question nor the answer may look at it.
+    let whole = with_files(vec![
+        file_row(0, ".pad/100", 9_999_999_999, 0),
+        file_row(1, "readme.txt", 10, 10),
+        file_row(2, "movie.mkv", 1_000_000, 1_000_000),
+    ]);
+    let mut model = model_of(&whole);
+    assert_eq!(
+        model.handle_key(letter('s'), &whole),
+        vec![stream_cmd(&buck, None)],
+        "the pad file decided instead of the file that plays"
+    );
+    assert!(
+        model.modal.is_none(),
+        "the pad file decided instead of the file that plays"
+    );
+
+    // The same list with the largest real file unfinished: now there is something to ask.
+    let unfinished = with_files(vec![
+        file_row(0, ".pad/100", 9_999_999_999, 0),
+        file_row(1, "readme.txt", 10, 10),
+        file_row(2, "movie.mkv", 1_000_000, 999_999),
+    ]);
+    let mut model = model_of(&unfinished);
+    assert!(
+        model.handle_key(letter('s'), &unfinished).is_empty(),
+        "a stream went out without asking"
+    );
+    assert!(
+        matches!(model.modal, Some(Modal::PlayGate { file: None, .. })),
+        "the unfinished file that plays did not make the box ask: {:?}",
+        model.modal
+    );
+}
+
+#[test]
+fn play_gate_resume_and_play_sends_resume_then_stream() {
+    let snap = paused_library(1_924_187_115);
+    let buck = snap.torrents[0].id.clone();
+    let mut model = model_of(&snap);
+    model.handle_key(letter('s'), &snap);
+
+    let actions = model.handle_key(letter('r'), &snap);
+    assert_eq!(
+        actions,
+        vec![
+            Action::Command(Command::Resume(buck.clone())),
+            stream_cmd(&buck, None),
+        ],
+        "r did not resume before playing"
+    );
+    assert!(model.modal.is_none(), "the box stayed up after its answer");
+}
+
+#[test]
+fn play_gate_play_anyway_sends_only_stream() {
+    let snap = paused_library(1_924_187_115);
+    let buck = snap.torrents[0].id.clone();
+    let mut model = model_of(&snap);
+    model.handle_key(letter('s'), &snap);
+
+    let actions = model.handle_key(letter('p'), &snap);
+    assert_eq!(
+        actions,
+        vec![stream_cmd(&buck, None)],
+        "p sent something besides the stream it was asked for"
+    );
+    assert!(model.modal.is_none(), "the box stayed up after its answer");
+}
+
+#[test]
+fn play_gate_escape_cancels() {
+    let snap = paused_library(1_924_187_115);
+    let mut model = model_of(&snap);
+    model.handle_key(letter('s'), &snap);
+    let watching = model.watch();
+
+    assert!(
+        model.handle_key(key(KeyCode::Esc), &snap).is_empty(),
+        "canceling played something"
+    );
+    assert!(model.modal.is_none(), "escape left the box up");
+    assert_eq!(model.watch(), watching, "canceling moved what is watched");
+}
+
+#[test]
+fn play_gate_other_keys_keep_the_question() {
+    let snap = paused_library(1_924_187_115);
+    let mut model = model_of(&snap);
+    model.handle_key(letter('s'), &snap);
+    let watching = model.watch();
+
+    // Every key the table answers means nothing here: the question is up until it is answered.
+    for press in [
+        letter('j'),
+        letter('q'),
+        letter('s'),
+        key(KeyCode::Enter),
+        letter('y'),
+        letter('d'),
+    ] {
+        assert!(
+            model.handle_key(press, &snap).is_empty(),
+            "{press:?} sent something to the backend"
+        );
+        assert!(
+            matches!(model.modal, Some(Modal::PlayGate { .. })),
+            "{press:?} took the question down"
+        );
+    }
+    assert_eq!(
+        model.watch(),
+        watching,
+        "a key moved the table behind the box"
+    );
+}
+
+#[test]
+fn play_gate_is_decided_once() {
+    let paused = paused_library(1_924_187_115);
+    let buck = paused.torrents[0].id.clone();
+    let mut model = model_of(&paused);
+    model.handle_key(letter('s'), &paused);
+
+    // The snapshot now says the torrent is running and the file is whole, which is exactly what
+    // resuming would make true. The question was decided when `s` was pressed and does not change.
+    let mut running = paused.clone();
+    running.torrents[0].state = RowState::Downloading;
+    running.torrents[0].done = running.torrents[0].size;
+    if let Some((_, Detail::Files(files))) = &mut running.detail {
+        files[0].done = files[0].size;
+    }
+
+    assert_eq!(
+        model.handle_key(letter('p'), &running),
+        vec![stream_cmd(&buck, None)],
+        "the answer was re-evaluated against the new snapshot"
+    );
+    assert!(model.modal.is_none());
+
+    // `r` is still the pair, even with the torrent already running.
+    let mut model = model_of(&paused);
+    model.handle_key(letter('s'), &paused);
+    assert_eq!(
+        model.handle_key(letter('r'), &running),
+        vec![
+            Action::Command(Command::Resume(buck.clone())),
+            stream_cmd(&buck, None),
+        ],
+        "r did not keep the answer it was asked for"
+    );
+
+    // And a snapshot arriving while the box is up leaves it exactly where it was.
+    let mut model = model_of(&paused);
+    model.handle_key(letter('s'), &paused);
+    model.sync_selection(&running);
+    assert!(
+        matches!(model.modal, Some(Modal::PlayGate { file: None, .. })),
+        "a snapshot took the question down"
+    );
+}
+
+#[test]
+fn play_gate_draws_remote_text_safely() {
+    // A file name from the swarm: control characters that would move the cursor or ring the bell.
+    let evil = "\u{1b}[31mevil\u{7}.mkv";
+    let mut snap = paused_library(1_924_187_115);
+    if let Some((_, Detail::Files(files))) = &mut snap.detail {
+        files[0].path = evil.to_string();
+    }
+    let mut model = model_of(&snap);
+    model.handle_key(key(KeyCode::Enter), &snap);
+    model.handle_key(letter('s'), &snap);
+    assert!(matches!(model.modal, Some(Modal::PlayGate { .. })));
+
+    // A small terminal: the box is clamped to it rather than drawn past its edge.
+    let body = Screen::new(&model, &snap, 40, 12).text();
+    assert!(
+        !body.contains('\u{1b}'),
+        "an escape reached the screen:\n{body:?}"
+    );
+    assert!(
+        !body.contains('\u{7}'),
+        "a bell reached the screen:\n{body:?}"
+    );
+
+    // A name long enough to run past the box is cut to 56 characters with an ellipsis.
+    let mut long = paused_library(1_924_187_115);
+    if let Some((_, Detail::Files(files))) = &mut long.detail {
+        files[0].path = "a".repeat(300);
+    }
+    let mut model = model_of(&long);
+    model.handle_key(key(KeyCode::Enter), &long);
+    model.handle_key(letter('s'), &long);
+    let body = Screen::new(&model, &long, 100, 30).text();
+    let cut = format!("{}...", "a".repeat(53));
+    assert!(
+        body.contains(&cut),
+        "the long name was not cut to 56 characters:\n{body}"
+    );
 }

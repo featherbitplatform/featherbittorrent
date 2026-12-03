@@ -213,17 +213,19 @@ fn devices_press(model: &mut Model, snap: &Snapshot) -> Vec<Action> {
 /// torrent has its metadata is the row's state, not what the detail pane happens to be showing:
 /// the pane shows one tab at a time, so a torrent whose `detail` is the Peers answer, or no
 /// answer yet, can still be streamed.
+///
+/// A paused torrent is not fetching anything, so an unfinished file would end where the bytes on
+/// disk do. That is worth one question first (see [`crate::modal::Modal::play_gate`]), asked here
+/// and answered once: the command the person chose is what goes out, and the snapshot is not read
+/// again afterwards. A whole file, or a torrent that is not paused, plays at once as before.
 fn stream_press(model: &mut Model, rows: &[&TorrentRow], snap: &Snapshot) -> Vec<Action> {
     if model.files_focused {
         let id = match model.selected.clone() {
             Some(id) => id,
             None => return Vec::new(),
         };
-        let is_metadata = snap
-            .torrents
-            .iter()
-            .find(|r| r.id == id)
-            .is_some_and(|r| matches!(r.state, RowState::Metadata));
+        let row = snap.torrents.iter().find(|r| r.id == id);
+        let is_metadata = row.is_some_and(|r| matches!(r.state, RowState::Metadata));
         let file = match watched_files(model, snap) {
             Some(files) => files
                 .get(model.file_cursor.min(files.len().saturating_sub(1)))
@@ -242,6 +244,12 @@ fn stream_press(model: &mut Model, rows: &[&TorrentRow], snap: &Snapshot) -> Vec
             }
             return Vec::new();
         };
+        // The file under the cursor is the one `s` would play, so it is the one that decides
+        // whether there is anything to wait for. A row that is gone plays at once.
+        if row.is_some_and(|row| paused_unfinished(row, Some(&file))) {
+            model.modal = Some(Modal::play_gate(id, Some(file.index), file.path));
+            return Vec::new();
+        }
         return vec![Action::Command(Command::Stream {
             id,
             file: Some(file.index),
@@ -259,10 +267,38 @@ fn stream_press(model: &mut Model, rows: &[&TorrentRow], snap: &Snapshot) -> Vec
         );
         return Vec::new();
     }
+    // The backend picks the largest non-pad file when `s` names the torrent, so that is the file
+    // the question has to be about. Without the file list on screen this cannot tell which one it
+    // is, and the torrent as a whole decides instead: asking once too often costs one key press,
+    // while never asking would make the question look broken.
+    let target = watched_files(model, snap).and_then(largest_playable);
+    if paused_unfinished(row, target) {
+        let name = target.map_or_else(|| row.name.clone(), |file| file.path.clone());
+        model.modal = Some(Modal::play_gate(row.id.clone(), None, name));
+        return Vec::new();
+    }
     vec![Action::Command(Command::Stream {
         id: row.id.clone(),
         file: None,
     })]
+}
+
+/// Whether playing `target` would show only the part of it that is already here: the torrent is
+/// paused, and the file is unfinished. `None` means the file is not known - the detail pane is on
+/// another tab, or has not answered yet - and then the torrent's own totals decide.
+fn paused_unfinished(row: &TorrentRow, target: Option<&FileRow>) -> bool {
+    matches!(row.state, RowState::Paused)
+        && target.map_or(row.done < row.size, |file| file.done < file.size)
+}
+
+/// The file the backend would pick for a torrent named without one: the largest, pad files
+/// skipped, and the earlier file when two are the same size. This mirrors the backend's own rule so
+/// that the question is about the file that will actually play.
+fn largest_playable(files: &[FileRow]) -> Option<&FileRow> {
+    files
+        .iter()
+        .filter(|file| !file.path.starts_with(".pad/"))
+        .max_by_key(|file| (file.size, std::cmp::Reverse(file.index)))
 }
 
 /// `p` for the selected row: a stopped torrent is started and anything else is stopped.
