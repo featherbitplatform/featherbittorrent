@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Terminal client: playing an unfinished file of a paused torrent with `s` asks first, with `r` Resume and play, `p` Play anyway and `Esc` Cancel. ([#97](https://github.com/featherbitplatform/featherbittorrent/pull/97))
+
 ## [0.5.2] - 2026-12-02
 
 ### Added
