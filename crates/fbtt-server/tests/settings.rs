@@ -605,6 +605,7 @@ async fn save_connection(
     base: impl Fn(u16) -> Value,
 ) -> (StatusCode, Value, u16) {
     let mut port = listen_port();
+    let mut last = String::new();
     for _ in 0..3 {
         let response = put_bearer(
             client,
@@ -622,9 +623,13 @@ async fn save_connection(
         if !refused {
             return (status, value, port);
         }
+        last = value["error"]["message"]
+            .as_str()
+            .expect("a refusal carries the engine's line")
+            .to_string();
         port = listen_port();
     }
-    panic!("the engine refused every port the test offered")
+    panic!("the engine refused every port the test offered; the last refusal: {last}")
 }
 
 /// The downloads section as the API takes it. `program` is the one key that may be absent: `None` leaves
