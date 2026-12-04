@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Terminal client: in the Seeding settings, changing the action no longer hides the error line of another field that is still marked. ([#NN](https://github.com/featherbitplatform/featherbittorrent/pull/NN))
+
 ## [0.5.3] - 2026-12-03
 
 ### Added
