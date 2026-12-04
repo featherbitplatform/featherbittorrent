@@ -7,7 +7,7 @@
 //! before it reaches the engine. A port that must be free is bound and dropped, and a save that
 //! answers a bind refusal is retried with a new port, up to three times.
 
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::time::Duration;
 
 use fbtt_core::{
@@ -17,7 +17,9 @@ use fbtt_core::{
 use tokio::task::JoinHandle;
 
 mod support;
-use support::{Library, error_text, info_text, loopback, notice, shutdown, wait_for, within};
+use support::{
+    Library, error_text, info_text, listen_port, loopback, notice, shutdown, wait_for, within,
+};
 
 /// A loopback port with nothing listening on it: bound and released, so a dial to it is refused the
 /// way a port that is taken refuses a bind.
@@ -77,15 +79,23 @@ async fn save_connection_retry(
     mut base: ConnectionChange,
     mut port: u16,
 ) -> (Notice, u16) {
+    let mut last = String::new();
     for _ in 0..3 {
         base.listen_port = port;
         let notice = save_connection(client, base.clone()).await;
-        if !matches!(&notice, Notice::Error(line) if line.starts_with("Can't listen on port ")) {
+        let refused = match &notice {
+            Notice::Error(line) if line.starts_with("Can't listen on port ") => {
+                last = line.clone();
+                true
+            }
+            _ => false,
+        };
+        if !refused {
             return (notice, port);
         }
-        port = closed_port();
+        port = listen_port();
     }
-    panic!("the engine refused every port the test offered")
+    panic!("the engine refused every port the test offered; the last refusal: {last}")
 }
 
 /// The file as it stands, as text.
@@ -100,7 +110,7 @@ async fn a_new_port_is_listened_on_without_a_restart() {
     let lib = Library::new("connection_new_port");
     let (mut client, task, session) = start(&lib, lib.config.clone()).await;
 
-    let (answer, port) = save_connection_retry(&mut client, change(0), closed_port()).await;
+    let (answer, port) = save_connection_retry(&mut client, change(0), listen_port()).await;
     assert_eq!(info_text(answer), "Saved.");
 
     assert_eq!(
@@ -246,7 +256,7 @@ async fn encryption_and_limits_reach_the_engine() {
             encryption: fbtt_core::Encryption::Disabled,
             ..change(0)
         },
-        closed_port(),
+        listen_port(),
     )
     .await;
     assert_eq!(info_text(answer), "Saved.");
@@ -348,7 +358,7 @@ async fn with_a_proxy_forwarding_stays_off_whatever_is_saved() {
             natpmp: true,
             ..change(0)
         },
-        closed_port(),
+        listen_port(),
     )
     .await;
     assert_eq!(info_text(answer), "Saved.");
@@ -383,7 +393,7 @@ async fn a_proxy_change_after_a_port_change_keeps_the_new_port() {
     let (mut client, task, session) = start(&lib, lib.config.clone()).await;
 
     // A new port first: the run is on the port the save named.
-    let (answer, port) = save_connection_retry(&mut client, change(0), closed_port()).await;
+    let (answer, port) = save_connection_retry(&mut client, change(0), listen_port()).await;
     assert_eq!(info_text(answer), "Saved.");
     assert_eq!(
         session.local_addrs().first().map(|addr| addr.port()),
@@ -434,4 +444,15 @@ async fn a_proxy_change_after_a_port_change_keeps_the_new_port() {
     );
 
     shutdown(client, task).await;
+}
+
+/// The helper the listen-port tests draw from: the port it returns takes a UDP bind and a TCP bind
+/// on `127.0.0.1`, which is what the engine does when it binds one port for both protocols.
+#[test]
+fn a_listen_port_is_free_for_tcp_and_udp() {
+    let port = listen_port();
+    let udp = UdpSocket::bind(("127.0.0.1", port)).expect("the port takes a UDP bind");
+    let tcp = TcpListener::bind(("127.0.0.1", port)).expect("the port takes a TCP bind");
+    drop(udp);
+    drop(tcp);
 }

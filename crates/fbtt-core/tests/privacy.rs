@@ -21,8 +21,8 @@ use tokio::task::JoinHandle;
 
 mod support;
 use support::{
-    Library, MIB, POLL, error_text, id_of, info_text, notice, row_of, sample_for, shutdown,
-    torrent_for, wait_for, wait_until_seeding, wire_of, within, write_file,
+    Library, MIB, POLL, error_text, id_of, info_text, listen_port, notice, row_of, sample_for,
+    shutdown, torrent_for, wait_for, wait_until_seeding, wire_of, within, write_file,
 };
 
 /// How often the watcher lists the fake interfaces in these tests.
@@ -710,17 +710,25 @@ fn connection(port: u16) -> ConnectionChange {
 /// Saves a connection change, with a new port when the engine refused the bind (a port the test
 /// picked can be taken before the save).
 async fn save_connection(client: &mut Client) -> Notice {
+    let mut last = String::new();
     for _ in 0..3 {
         let answer = save(
             client,
-            SettingsChange::Connection(connection(closed_port())),
+            SettingsChange::Connection(connection(listen_port())),
         )
         .await;
-        if !matches!(&answer, Notice::Error(line) if line.starts_with("Can't listen on port ")) {
+        let refused = match &answer {
+            Notice::Error(line) if line.starts_with("Can't listen on port ") => {
+                last = line.clone();
+                true
+            }
+            _ => false,
+        };
+        if !refused {
             return answer;
         }
     }
-    panic!("the engine refused every port the test offered")
+    panic!("the engine refused every port the test offered; the last refusal: {last}")
 }
 
 /// The whole settings view, once loaded.

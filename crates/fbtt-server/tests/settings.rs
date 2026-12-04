@@ -578,6 +578,23 @@ fn free_port() -> u16 {
     port
 }
 
+/// A loopback port free for both TCP and UDP, for a port the engine is to LISTEN on: the engine
+/// binds both on one port and refuses the change when either fails. It comes from the UDP
+/// allocator (so it sits in no block reserved for UDP, the Windows case) and a TCP bind on it
+/// proves TCP can use it too. Both probes are dropped before the port is returned.
+fn listen_port() -> u16 {
+    for _ in 0..20 {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("a probe UDP socket");
+        let local = udp.local_addr().expect("the probe UDP address");
+        let tcp_free = std::net::TcpListener::bind(local).is_ok();
+        drop(udp);
+        if tcp_free {
+            return local.port();
+        }
+    }
+    panic!("no port free for both TCP and UDP in 20 tries")
+}
+
 /// Sends a connection save, retrying with a new port when the engine refused the bind: a port the
 /// test picked can be taken between the pick and the save. Returns the answer to the port that was
 /// saved, and the port it was saved with.
@@ -587,7 +604,8 @@ async fn save_connection(
     token: &str,
     base: impl Fn(u16) -> Value,
 ) -> (StatusCode, Value, u16) {
-    let mut port = free_port();
+    let mut port = listen_port();
+    let mut last = String::new();
     for _ in 0..3 {
         let response = put_bearer(
             client,
@@ -605,9 +623,13 @@ async fn save_connection(
         if !refused {
             return (status, value, port);
         }
-        port = free_port();
+        last = value["error"]["message"]
+            .as_str()
+            .expect("a refusal carries the engine's line")
+            .to_string();
+        port = listen_port();
     }
-    panic!("the engine refused every port the test offered")
+    panic!("the engine refused every port the test offered; the last refusal: {last}")
 }
 
 /// The downloads section as the API takes it. `program` is the one key that may be absent: `None` leaves
@@ -1905,7 +1927,7 @@ async fn a_hand_edited_port_is_applied_by_the_next_connection_save() {
     // whole round retries with a new port, up to three times.
     let mut applied = None;
     for _ in 0..3 {
-        let port = free_port();
+        let port = listen_port();
         served.save_config(&Config {
             listen_port: port,
             ..with_alice(served.dir.path())
