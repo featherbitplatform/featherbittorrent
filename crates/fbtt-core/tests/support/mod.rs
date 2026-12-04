@@ -61,6 +61,23 @@ pub fn loopback(config: &Config) -> fbt::Settings {
     settings
 }
 
+/// A loopback port free for both TCP and UDP, for a port the engine is to LISTEN on: the engine
+/// binds both on one port and refuses the change when either fails. It comes from the UDP
+/// allocator (so it sits in no block reserved for UDP, the Windows case) and a TCP bind on it
+/// proves TCP can use it too. Both probes are dropped before the port is returned.
+pub fn listen_port() -> u16 {
+    for _ in 0..20 {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("a probe UDP socket");
+        let local = udp.local_addr().expect("the probe UDP address");
+        let tcp_free = std::net::TcpListener::bind(local).is_ok();
+        drop(udp);
+        if tcp_free {
+            return local.port();
+        }
+    }
+    panic!("no port free for both TCP and UDP in 20 tries")
+}
+
 /// Deterministic file content, so a download can be compared with what was
 /// seeded. A xorshift keeps it varied without a dependency.
 pub fn sample(len: usize) -> Vec<u8> {
