@@ -2500,14 +2500,22 @@ impl SettingsScreen {
                 ScreenAnswer::Stay
             }
             KeyCode::Left | KeyCode::Right if self.on_choice() => {
+                let mut clear_error = true;
                 match self.section {
                     TuiSection::Proxy => self.proxy.cycle_kind(),
-                    TuiSection::Seeding => self.seeding.cycle_action(),
+                    TuiSection::Seeding => {
+                        // Only the action row's own mark goes; a red field elsewhere keeps its error line.
+                        let action_marked = self.seeding.invalid == Some(SeedingRow::Action);
+                        self.seeding.cycle_action();
+                        clear_error = action_marked;
+                    }
                     TuiSection::Connection => self.connection.cycle_encryption(),
                     TuiSection::Privacy => self.privacy.cycle_interface(),
                     TuiSection::Downloads | TuiSection::Speed | TuiSection::Advanced => {}
                 }
-                self.error = None;
+                if clear_error {
+                    self.error = None;
+                }
                 ScreenAnswer::Stay
             }
             KeyCode::Enter => self.activate(),
@@ -2584,8 +2592,12 @@ impl SettingsScreen {
             }
         }
         if self.section == TuiSection::Seeding && self.seeding.current() == SeedingRow::Action {
+            // Only the action row's own mark goes; a red field elsewhere keeps its error line.
+            let action_marked = self.seeding.invalid == Some(SeedingRow::Action);
             self.seeding.cycle_action();
-            self.error = None;
+            if action_marked {
+                self.error = None;
+            }
         }
         if self.section == TuiSection::Connection {
             let form = &mut self.connection;
