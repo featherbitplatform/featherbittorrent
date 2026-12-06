@@ -4,6 +4,8 @@ Plain `featherbittorrent` is a whole client, with the engine running in the same
 
 ![The terminal client connected to a server: the torrent list with progress, speeds, peers and state, and the files of the selected torrent below](images/terminal-client.png)
 
+*The films in this sample library are Blender open movies, released by the Blender Foundation under Creative Commons licences that let anyone download and share them (see [Blender Studio's films](https://studio.blender.org/films/)). The other entries are Linux installation images, which are free to share as well.*
+
 ## Keys
 
 | Key | What it does |
