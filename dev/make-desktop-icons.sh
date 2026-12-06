@@ -17,6 +17,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 mark="${1:-$root/../design-system-v2/assets/featherbit-mark.png}"
 [[ -f "$mark" ]] || { echo "mark not found: $mark" >&2; exit 1; }
 sign="$root/dev/assets/icon-download-sign.png"
+[[ -f "$sign" ]] || { echo "sign not found: $sign" >&2; exit 1; }
 out="$root/crates/featherbittorrent-desktop/icons"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
