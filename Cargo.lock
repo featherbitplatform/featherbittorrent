@@ -1945,7 +1945,7 @@ dependencies = [
 
 [[package]]
 name = "fbtt-core"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1975,7 +1975,7 @@ dependencies = [
 
 [[package]]
 name = "fbtt-desktop-core"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "base64 0.23.1",
  "directories",
@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "fbtt-media"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "matroska-demuxer",
  "mp4-atom",
@@ -1999,7 +1999,7 @@ dependencies = [
 
 [[package]]
 name = "fbtt-server"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "argon2",
  "axum",
@@ -2029,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "fbtt-tui"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "base64 0.23.1",
  "color_quant",
@@ -2056,7 +2056,7 @@ dependencies = [
 
 [[package]]
 name = "featherbittorrent"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "clap",
  "clap_complete",
@@ -2083,7 +2083,7 @@ dependencies = [
 
 [[package]]
 name = "featherbittorrent-desktop"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "base64 0.23.1",
  "fbt",
