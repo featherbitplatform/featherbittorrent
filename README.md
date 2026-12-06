@@ -10,6 +10,12 @@ redraws that stay smooth with hundreds of torrents, and a server small enough fo
 
 **Documentation:** <https://featherbitplatform.github.io/featherbittorrent/>
 
+![The terminal client connected to a server: the torrent list with progress, speeds, peers and state, and the files of the selected torrent below](docs/images/terminal-client.png)
+
+![The web UI: the torrent list with state filters on the left and the files of the selected torrent below](docs/images/web-ui.png)
+
+*The films in this sample library are Blender open movies, released by the Blender Foundation under Creative Commons licences that let anyone download and share them (see [Blender Studio's films](https://studio.blender.org/films/)). The other entries are Linux installation images, which are free to share as well.*
+
 ## Three ways to run it
 
 | | What it is | Guide |
