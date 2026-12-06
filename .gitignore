@@ -2,6 +2,8 @@
 /sast-out
 /web/node_modules
 /web/dist
+# What `npm --prefix web run coverage` writes (the vitest v8 report and its assets).
+/web/coverage
 .DS_Store
 .superpowers/
 # What tauri-build writes on every build of the desktop app (the capability schemas).
@@ -9,5 +11,7 @@
 /website/node_modules
 /website/build
 /website/.docusaurus
+# What the coverage workflow downloads into the site (the reports and the badge files).
+/website/static/coverage
 # Generated from CHANGELOG.md by website/scripts/changelog.mjs before start and build.
 /website/src/pages/changelog.md

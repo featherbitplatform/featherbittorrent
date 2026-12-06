@@ -2,6 +2,8 @@
 
 # featherbittorrent
 
+[![Rust coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Ffeatherbitplatform.github.io%2Ffeatherbittorrent%2Fcoverage%2Fbadge.json)](https://featherbitplatform.github.io/featherbittorrent/coverage/html/)
+
 A BitTorrent client for the terminal, the browser and the desktop, built on
 [fbt-lib](https://github.com/featherbitplatform/fbt-lib), a from-scratch pure-Rust BitTorrent library.
 It keeps the shape people know from uTorrent, Deluge and qBittorrent (a torrent list with a detail

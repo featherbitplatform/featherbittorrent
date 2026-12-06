@@ -1,0 +1,64 @@
+# Rust and web line coverage: one cargo-llvm-cov run plus one vitest coverage run,
+# written by dev/coverage.sh into an HTML report and a shields.io endpoint badge JSON
+# per side. Called by ci.yml (pull requests) and docs.yml (pushes to main, where the
+# docs site publishes the reports and the badge).
+name: coverage
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    # No "Desktop libraries" apt step: the coverage run leaves `featherbittorrent-desktop`
+    # out (a thin shell around a webview, whose build needs the system webview libraries),
+    # so nothing here links WebKitGTK, GTK 3 or libsoup.
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # `web/package.json` says `>=22`, and this is what it is built with (same as ci.yml).
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # The front end is built before any cargo command, because `--all-features` below
+      # turns `web-ui` on and that feature embeds `web/dist`: its build script refuses to
+      # compile the server crate without the built page in it (same trap as in ci.yml).
+      - name: Front end
+        run: npm --prefix web ci && npm --prefix web run build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Measure coverage
+        run: bash dev/coverage.sh coverage-out
+
+      # The front end step already ran `npm ci`; vitest coverage lands in
+      # coverage-out/web/ (the Rust report stays in coverage-out/html/). Both this step
+      # and the upload run even when the other fails, so a partial result is never lost;
+      # the upload tolerates an empty folder.
+      - name: Measure web coverage
+        if: ${{ !cancelled() }}
+        run: bash dev/coverage.sh --web coverage-out
+
+      - name: Upload coverage report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage-out
+          if-no-files-found: ignore

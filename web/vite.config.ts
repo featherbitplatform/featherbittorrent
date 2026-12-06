@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { readFileSync } from 'node:fs'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
@@ -42,6 +43,36 @@ export default defineConfig({
   server: {
     proxy: {
       '/api': 'http://127.0.0.1:8090',
+    },
+  },
+  /**
+   * The settings vitest reads from this file, behind `npm run coverage` (vitest run --coverage):
+   * the line coverage of the page's own code, reported as a terminal summary, the JSON summary
+   * `dev/coverage.sh --web` reads, and an HTML report under `web/coverage`. The coverage folder is
+   * generated, so it is gitignored, and lint and typecheck stay away from it.
+   *
+   * What is excluded and why: the `*.test.*` files are the tests themselves; `player/testing.ts`
+   * and `dialog-shim.ts` are test helpers and fakes that only the tests import; `*.d.ts` are type
+   * declarations with no runtime of their own; `api/schema.ts` is generated from `openapi.json` by
+   * `npm run gen:api`; `main.tsx` is the entry that mounts the app; and `desktop/index.ts` is a
+   * pure re-export barrel that only the entry's dynamic import reaches, so no test loads it and it
+   * would count as uncovered for code that is only a list of re-exports.
+   */
+  test: {
+    coverage: {
+      provider: 'v8',
+      reporter: ['text-summary', 'json-summary', 'html'],
+      reportsDirectory: 'coverage',
+      include: ['src/**/*.{ts,tsx}'],
+      exclude: [
+        'src/**/*.test.{ts,tsx}',
+        'src/player/testing.ts',
+        'src/dialog-shim.ts',
+        'src/**/*.d.ts',
+        'src/api/schema.ts',
+        'src/main.tsx',
+        'src/desktop/index.ts',
+      ],
     },
   },
 })

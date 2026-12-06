@@ -178,6 +178,14 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 cargo deny check
 
+# Test coverage, the two runs CI measures: the Rust mode needs
+# `cargo install cargo-llvm-cov --locked` and `rustup component add llvm-tools-preview`
+# (and the front end built first, because --all-features embeds web/dist); the web mode
+# needs `npm --prefix web ci`. CI runs both (.github/workflows/coverage.yml) and the docs
+# site publishes the reports and the badge from main.
+bash dev/coverage.sh target/coverage        # Rust: one suite run, an HTML report and a badge.json
+bash dev/coverage.sh --web target/coverage  # Web: vitest coverage into target/coverage/web/
+
 # The docs site (website/, Node 22): dev server, and the production build that fails on broken links.
 cd website && npm ci && npm start
 cd website && npm run build
