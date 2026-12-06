@@ -2,7 +2,7 @@
 
 # featherbittorrent
 
-[![Rust coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Ffeatherbitplatform.github.io%2Ffeatherbittorrent%2Fcoverage%2Fbadge.json)](https://featherbitplatform.github.io/featherbittorrent/coverage/html/)
+[![Rust coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Ffeatherbitplatform.github.io%2Ffeatherbittorrent%2Fcoverage%2Fbadge.json)](https://featherbitplatform.github.io/featherbittorrent/coverage/html/) [![Web coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Ffeatherbitplatform.github.io%2Ffeatherbittorrent%2Fcoverage%2Fweb%2Fbadge.json)](https://featherbitplatform.github.io/featherbittorrent/coverage/web/)
 
 A BitTorrent client for the terminal, the browser and the desktop, built on
 [fbt-lib](https://github.com/featherbitplatform/fbt-lib), a from-scratch pure-Rust BitTorrent library.

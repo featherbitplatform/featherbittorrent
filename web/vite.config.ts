@@ -54,9 +54,9 @@ export default defineConfig({
    * What is excluded and why: the `*.test.*` files are the tests themselves; `player/testing.ts`
    * and `dialog-shim.ts` are test helpers and fakes that only the tests import; `*.d.ts` are type
    * declarations with no runtime of their own; `api/schema.ts` is generated from `openapi.json` by
-   * `npm run gen:api`; `main.tsx` is the entry that mounts the app; and `desktop/index.ts` is a
-   * pure re-export barrel that only the entry's dynamic import reaches, so no test loads it and it
-   * would count as uncovered for code that is only a list of re-exports.
+   * `npm run gen:api`; and `desktop/index.ts` is a pure re-export barrel that only the entry's
+   * dynamic import reaches, so no test loads it and it would count as uncovered for code that is
+   * only a list of re-exports.
    */
   test: {
     coverage: {
@@ -70,7 +70,6 @@ export default defineConfig({
         'src/dialog-shim.ts',
         'src/**/*.d.ts',
         'src/api/schema.ts',
-        'src/main.tsx',
         'src/desktop/index.ts',
       ],
     },

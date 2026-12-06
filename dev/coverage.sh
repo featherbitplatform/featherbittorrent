@@ -196,11 +196,12 @@ fi
 cargo llvm-cov --workspace --all-features --exclude featherbittorrent-desktop \
   --locked --html --output-dir "$OUT_DIR"
 
-# Totals from the same run, without re-running the tests. The report takes the
-# same package selection as the run, so the numbers match the report: report
-# has no --workspace or --exclude, so the crates of the run are named here.
-report="$(cargo llvm-cov report --json --summary-only \
-  -p fbtt-core -p fbtt-media -p fbtt-tui -p fbtt-server -p featherbittorrent -p fbtt-desktop-core)"
+# Totals from the same run, without re-running the tests. No package selection
+# here: the report covers the crates the run measured, and cargo-llvm-cov
+# removes the old profile data before each run (unless --no-clean is given), so
+# the numbers cannot silently disagree with the HTML report when a crate joins
+# the workspace.
+report="$(cargo llvm-cov report --json --summary-only)"
 lines="$(jq -r '.data[0].totals.lines.percent' <<<"$report")"
 functions="$(jq -r '.data[0].totals.functions.percent' <<<"$report")"
 regions="$(jq -r '.data[0].totals.regions.percent' <<<"$report")"
