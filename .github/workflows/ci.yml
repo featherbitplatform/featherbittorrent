@@ -92,6 +92,11 @@ jobs:
         # generator makes from it means one of the two moved without the other noticing.
         run: npm --prefix web run gen:api && git diff --exit-code web/src/api/schema.ts
 
+  # On pushes to `main` the docs workflow runs the same job, so this job covers pull requests.
+  coverage:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/coverage.yml
+
   docs:
     name: docs
     runs-on: ubuntu-latest
