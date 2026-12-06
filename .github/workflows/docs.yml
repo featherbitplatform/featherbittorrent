@@ -20,9 +20,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The coverage reports and the badge files the site publishes, measured by the same
+  # reusable job ci.yml calls for pull requests. On a pull request there is nothing to
+  # publish, so the job does not run and `build` below simply has no artifact to take.
+  coverage:
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/coverage.yml
+
   # Builds the site on every run. Broken links fail the build
   # (onBrokenLinks: 'throw'), so pull requests catch them before merge.
   build:
+    needs: coverage
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,6 +44,33 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: website/package-lock.json
+
+      # The reports and badge files the `coverage` job uploaded, copied as is into the
+      # site (Docusaurus copies `static/` without touching it). continue-on-error: a
+      # failed coverage job can leave no artifact at all, and the fallback below writes
+      # the unknown badges instead. Skipped on a pull request, whose build has no
+      # coverage job and so no artifact.
+      - name: Download coverage report
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage
+          path: website/static/coverage
+
+      # A badge file the coverage job never wrote must not leave the site without one:
+      # the README reads the Rust badge, and an endpoint badge reading unknown is honest
+      # about a report that did not land.
+      - name: Fallback badge files
+        run: |
+          [ -f website/static/coverage/badge.json ] || {
+            mkdir -p website/static/coverage
+            printf '%s\n' '{"schemaVersion":1,"label":"rust coverage","message":"unknown","color":"lightgrey"}' >website/static/coverage/badge.json
+          }
+          [ -f website/static/coverage/web/badge.json ] || {
+            mkdir -p website/static/coverage/web
+            printf '%s\n' '{"schemaVersion":1,"label":"web coverage","message":"unknown","color":"lightgrey"}' >website/static/coverage/web/badge.json
+          }
 
       - name: Build site
         working-directory: website
@@ -47,9 +85,10 @@ jobs:
           path: website/build
 
   # Deploys only from main (on push, or a manual run on main). Requires GitHub Pages with
-  # source "GitHub Actions" in the repository settings.
+  # source "GitHub Actions" in the repository settings. The explicit status checks matter:
+  # a failed `coverage` above must not skip the deploy when the site itself built.
   deploy:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: ${{ !cancelled() && needs.build.result == 'success' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     needs: build
     runs-on: ubuntu-latest
     permissions:

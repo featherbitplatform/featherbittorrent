@@ -8,14 +8,15 @@ import { defineConfig, globalIgnores } from 'eslint/config'
 /**
  * The lint rules for the front end, in the gateway's shape.
  *
- * `dist` is ignored because it is what the build writes, and `src/api/schema.ts` because
- * `npm run gen:api` writes it from `src/api/openapi.json`: a rule that fires there is fixed by
+ * `dist` is ignored because it is what the build writes, `coverage` because it is what
+ * `npm run coverage` writes (the vitest v8 HTML report and its assets), and `src/api/schema.ts`
+ * because `npm run gen:api` writes it from `src/api/openapi.json`: a rule that fires there is fixed by
  * changing the generator or the API document, not by editing a file that is rewritten on the next
  * `gen:api`. The CI job that lints also proves that file is current, which is the check that
  * generated code actually needs.
  */
 export default defineConfig([
-  globalIgnores(['dist', 'src/api/schema.ts']),
+  globalIgnores(['dist', 'coverage', 'src/api/schema.ts']),
   {
     files: ['**/*.{ts,tsx}'],
     extends: [
