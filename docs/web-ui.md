@@ -5,6 +5,8 @@ page on the API's own origin, so a browser pointed at the server's address signs
 table, and can pause, resume, remove and add torrents the way the TUI does. The headless build carries no
 front end and answers no page: it is the build a server that only the TUI drives wants.
 
+![The web UI: the torrent list with state filters on the left and the files of the selected torrent below](images/web-ui.png)
+
 `featherbittorrent --version` says which build you have: `featherbittorrent <version> (full)` carries the
 web UI, `featherbittorrent <version> (headless)` does not. A headless build that finds `server.web_ui` set
 in its config logs one line and ignores it, because there is nothing to serve.

@@ -2,6 +2,8 @@
 
 Plain `featherbittorrent` is a whole client, with the engine running in the same process, and it can also connect to a server with `c`. Run it from a terminal emulator: it takes the screen (raw mode plus the alternate screen) and gives it back when it quits.
 
+![The terminal client connected to a server: the torrent list with progress, speeds, peers and state, and the files of the selected torrent below](images/terminal-client.png)
+
 ## Keys
 
 | Key | What it does |

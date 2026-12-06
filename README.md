@@ -8,6 +8,10 @@ redraws that stay smooth with hundreds of torrents, and a server small enough fo
 
 **Documentation:** <https://featherbitplatform.github.io/featherbittorrent/>
 
+![The terminal client connected to a server: the torrent list with progress, speeds, peers and state, and the files of the selected torrent below](docs/images/terminal-client.png)
+
+![The web UI: the torrent list with state filters on the left and the files of the selected torrent below](docs/images/web-ui.png)
+
 ## Three ways to run it
 
 | | What it is | Guide |

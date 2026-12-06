@@ -7,6 +7,10 @@ sidebar_position: 1
 
 featherbittorrent is a BitTorrent client built on [fbt-lib](https://github.com/featherbitplatform/fbt-lib), the from-scratch pure-Rust library that does the downloading and seeding. It wants the shape people know from uTorrent, Deluge and qBittorrent, a torrent list with a detail pane, a daemon and a thin client, but snappier and lighter: keypresses that feel instant, redraws that stay smooth with hundreds of torrents, and memory and CPU use small enough for the server to run comfortably on a Raspberry Pi 2B.
 
+![The terminal client connected to a server: the torrent list with progress, speeds, peers and state, and the files of the selected torrent below](images/terminal-client.png)
+
+![The web UI: the torrent list with state filters on the left and the files of the selected torrent below](images/web-ui.png)
+
 ## Three ways to run it
 
 - **In a terminal.** Plain `featherbittorrent` is a whole client with the engine running in the same process, and nothing to install beside the binary. It can also connect to one server. Pressing `s` on a file streams it to mpv or VLC while it downloads ([Streaming](streaming.md)). See [Terminal client](terminal.md).
