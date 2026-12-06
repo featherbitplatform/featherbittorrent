@@ -143,7 +143,7 @@ fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<MenuItem<R>> {
             &quit,
         ],
     )?;
-    let mut builder = TrayIconBuilder::with_id("main")
+    let builder = TrayIconBuilder::with_id("main")
         .tooltip("featherbittorrent")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -162,10 +162,11 @@ fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<MenuItem<R>> {
                 lifecycle::show_window(tray.app_handle());
             }
         });
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
-    builder.build(app)?;
+    // The plain mark, not the application icon: that one is a white tile, which in a menu bar or a
+    // notification area reads as a white square.
+    builder
+        .icon(tauri::include_image!("icons/tray.png"))
+        .build(app)?;
     Ok(instance)
 }
 

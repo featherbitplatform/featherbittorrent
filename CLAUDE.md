@@ -166,6 +166,12 @@ bash dev/smoke-desktop-linux.sh <deb|rpm|tar.gz> target/dist <version>        # 
 bash dev/smoke-desktop-macos.sh target/dist <version>
 ./dev/smoke-desktop-windows.ps1 target/dist <version>                         # as administrator, on a clean machine
 
+# The desktop app's icons (icons/icon.icns, icon.ico and the PNGs) and the docs site's icon
+# (website/static/img/icon.png), composed by dev/icon_master.py from the featherbit mark and the
+# download sign in dev/assets/. macOS only (sips, iconutil), needs python3 with Pillow. icons/tray.png
+# is the plain mark, which the tray shows in place of the application icon, and is not regenerated.
+bash dev/make-desktop-icons.sh [mark.png]
+
 # Full gate, as CI runs it (fmt is Linux-only in CI; deny runs as cargo-deny-action)
 cargo fmt --all
 cargo clippy --workspace --all-targets --all-features -- -D warnings

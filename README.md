@@ -1,3 +1,5 @@
+<img src="website/static/img/icon.png" alt="featherbittorrent icon" width="96" align="right">
+
 # featherbittorrent
 
 A BitTorrent client for the terminal, the browser and the desktop, built on

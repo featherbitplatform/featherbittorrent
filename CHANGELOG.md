@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Desktop app: a new application icon, the featherbit mark with a download sign on a white tile. The Windows icon now fills its whole square, where the mark alone looked small beside other icons. The tray keeps the plain mark. ([#102](https://github.com/featherbitplatform/featherbittorrent/pull/102))
+
 ### Fixed
 
 - Terminal client: in the Seeding settings, changing the action no longer hides the error line of another field that is still marked. ([#100](https://github.com/featherbitplatform/featherbittorrent/pull/100))
