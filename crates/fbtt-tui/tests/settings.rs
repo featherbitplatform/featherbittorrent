@@ -1767,6 +1767,90 @@ fn seeding_form_refuses_a_bad_ratio() {
 }
 
 #[test]
+fn cycling_the_seeding_action_keeps_the_error_of_another_row() {
+    let snap = loaded(false);
+    let mut model = open_seeding(&snap);
+    replace_field(&mut model, &snap, "abc");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(actions.is_empty(), "a change went out: {actions:?}");
+    // The refusal marked the ratio field and the cursor is on it: move to the action row.
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Down);
+    let pause = "Pause the torrent";
+    let remove = "Remove the torrent, keep its files";
+    let before = Screen::new(&model, &snap, 120, 30).text();
+    let (from, to) = if before.contains(pause) {
+        (pause, remove)
+    } else {
+        (remove, pause)
+    };
+    assert!(
+        before.contains(from),
+        "the action row is not drawn:\n{before}"
+    );
+    // The cycle really happens.
+    let _ = press(&mut model, &snap, KeyCode::Right);
+    let text = Screen::new(&model, &snap, 120, 30).text();
+    assert!(
+        text.contains(to),
+        "the action did not change:\n{before}\n{text}"
+    );
+    assert!(
+        text.contains("The ratio must be a number from 0 to 9999."),
+        "the error line of the marked field went away:\n{text}"
+    );
+    let screen = Screen::new(&model, &snap, 120, 30);
+    let (x, y) = screen.find("abc").expect("the field was not drawn");
+    assert_eq!(
+        screen.fg(x, y),
+        ratatui::style::Color::Rgb(0xed, 0x4a, 0x49),
+        "the field is not marked:\n{text}"
+    );
+}
+
+#[test]
+fn toggling_the_seeding_action_keeps_the_error_of_another_row() {
+    let snap = loaded(false);
+    let mut model = open_seeding(&snap);
+    replace_field(&mut model, &snap, "abc");
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert!(actions.is_empty(), "a change went out: {actions:?}");
+    // The refusal marked the ratio field and the cursor is on it: move to the action row.
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Down);
+    let pause = "Pause the torrent";
+    let remove = "Remove the torrent, keep its files";
+    let before = Screen::new(&model, &snap, 120, 30).text();
+    let (from, to) = if before.contains(pause) {
+        (pause, remove)
+    } else {
+        (remove, pause)
+    };
+    assert!(
+        before.contains(from),
+        "the action row is not drawn:\n{before}"
+    );
+    // The toggle really happens.
+    let _ = press(&mut model, &snap, KeyCode::Char(' '));
+    let text = Screen::new(&model, &snap, 120, 30).text();
+    assert!(
+        text.contains(to),
+        "the action did not change:\n{before}\n{text}"
+    );
+    assert!(
+        text.contains("The ratio must be a number from 0 to 9999."),
+        "the error line of the marked field went away:\n{text}"
+    );
+    let screen = Screen::new(&model, &snap, 120, 30);
+    let (x, y) = screen.find("abc").expect("the field was not drawn");
+    assert_eq!(
+        screen.fg(x, y),
+        ratatui::style::Color::Rgb(0xed, 0x4a, 0x49),
+        "the field is not marked:\n{text}"
+    );
+}
+
+#[test]
 fn seeding_form_refuses_a_bad_minutes() {
     for bad in [
         "0",
