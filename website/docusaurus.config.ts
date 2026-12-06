@@ -5,7 +5,7 @@ import type * as Preset from '@docusaurus/preset-classic';
 const config: Config = {
   title: 'featherbittorrent',
   tagline: 'A BitTorrent client for the terminal, the browser and the desktop, built on a from-scratch Rust library.',
-  favicon: 'img/featherbit-favicon.png',
+  favicon: 'img/icon.png',
 
   future: {
     v4: true,
@@ -59,8 +59,8 @@ const config: Config = {
     navbar: {
       title: 'featherbittorrent',
       logo: {
-        alt: 'featherbit logo',
-        src: 'img/featherbit-mark.png',
+        alt: 'featherbittorrent icon',
+        src: 'img/icon.png',
       },
       items: [
         {
