@@ -5,7 +5,8 @@
 # icon.png) on the macOS icon grid, and icon.ico (16 to 256 px) with the tile filling the whole
 # canvas, because Windows draws an icon at its full size. It also writes website/static/img/icon.png
 # (256 px, the full tile), which the docs site shows in its navbar and as its favicon and the README
-# beside its title. icons/tray.png is the plain mark and is not made here.
+# beside its title. icons/tray.png is the plain mark and is not made here; icons/tray-template.png,
+# the macOS menu bar icon, is made here by dev/tray_template.py.
 # Needs macOS (sips, iconutil) and python3 with Pillow.
 # Usage: dev/make-desktop-icons.sh [path/to/featherbit-mark.png]
 set -euo pipefail
@@ -49,4 +50,6 @@ frames = [full.resize((s, s), Image.LANCZOS) for s in sizes]
 frames[0].save(os.path.join(out, "icon.ico"), format="ICO", sizes=[(s, s) for s in sizes], append_images=frames[1:])
 full.resize((256, 256), Image.LANCZOS).save(sys.argv[4], optimize=True)
 PY
+
+python3 "$root/dev/tray_template.py" "$mark" "$out/tray-template.png"
 echo "wrote $out and $root/website/static/img/icon.png"

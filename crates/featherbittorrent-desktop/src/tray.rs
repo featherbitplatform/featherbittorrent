@@ -163,10 +163,16 @@ fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<MenuItem<R>> {
             }
         });
     // The plain mark, not the application icon: that one is a white tile, which in a menu bar or a
-    // notification area reads as a white square.
-    builder
-        .icon(tauri::include_image!("icons/tray.png"))
-        .build(app)?;
+    // notification area reads as a white square. On macOS the menu bar picks the colour of its own
+    // icons (white on a dark bar, black on a light one), so a coloured one stands out from the rest:
+    // there the icon is the mark in black with alpha, flagged as a template for macOS to colour.
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .icon(tauri::include_image!("icons/tray-template.png"))
+        .icon_as_template(true);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.icon(tauri::include_image!("icons/tray.png"));
+    builder.build(app)?;
     Ok(instance)
 }
 
