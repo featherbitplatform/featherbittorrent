@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `serde_json` moves from 1.0.154 to 1.0.157, which fixes two advisories published on 2026-12-07: a stack overflow when parsing crafted JSON (RUSTSEC-2026-0650) and a raw value that skips validation (RUSTSEC-2026-0649). ([#112](https://github.com/featherbitplatform/featherbittorrent/pull/112))
 
+## [0.5.6] - 2026-12-07
+
 ### Fixed
 
 - Desktop app on macOS: the menu bar icon is now a single colour that follows the menu bar, like the system's own icons, where it was drawn in violet. ([#109](https://github.com/featherbitplatform/featherbittorrent/pull/109))
@@ -217,6 +219,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docs/reverse-proxy.md` covers running the server behind the featherbit gateway or another reverse proxy, three ways to combine gateway logins with featherbittorrent's own (TLS and rate limits only; gateway OIDC first; gateway only with auth off), the TUI's private-key and gateway-password methods, and why `/api/v1/events` and file streams must never be buffered; `docs/examples/gateway-oidc/` is a runnable stack of gateway, Authelia and server. ([#2](https://github.com/featherbitplatform/featherbittorrent/pull/2))
 - The release workflow publishes archives on a `v*` tag (and refuses any other tag): a universal macOS `.tar.gz`, Linux `.tar.gz` for x86_64 and aarch64 built inside Debian 12 so they run on Raspberry Pi OS 12, Windows `.zip` for x86_64 and aarch64, each holding the binary beside `LICENSE`, `NOTICE` and `README.md`, plus a CycloneDX SBOM and release notes taken from this file. ([#2](https://github.com/featherbitplatform/featherbittorrent/pull/2))
 
+[0.5.6]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.6
 [0.5.5]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.5
 [0.5.4]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.4
 [0.5.3]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.3
