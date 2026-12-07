@@ -170,6 +170,8 @@ bash dev/smoke-desktop-macos.sh target/dist <version>
 # (website/static/img/icon.png), composed by dev/icon_master.py from the featherbit mark and the
 # download sign in dev/assets/. macOS only (sips, iconutil), needs python3 with Pillow. icons/tray.png
 # is the plain mark, which the tray shows in place of the application icon, and is not regenerated.
+# icons/tray-template.png is the macOS menu bar icon (black with alpha, a template image macOS colours
+# itself), written by dev/tray_template.py from the same mark.
 bash dev/make-desktop-icons.sh [mark.png]
 
 # Full gate, as CI runs it (fmt is Linux-only in CI; deny runs as cargo-deny-action)

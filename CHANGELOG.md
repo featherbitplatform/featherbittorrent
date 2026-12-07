@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Desktop app on macOS: the menu bar icon is now a single colour that follows the menu bar, like the system's own icons, where it was drawn in violet. ([#109](https://github.com/featherbitplatform/featherbittorrent/pull/109))
+
 ## [0.5.5] - 2026-12-06
 
 ### Changed
