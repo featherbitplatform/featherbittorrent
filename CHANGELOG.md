@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.8] - 2026-12-07
+
+### Changed
+
+- The engine moves from fbt-lib `v0.15.0` to `v0.15.2`. Neither fbt-lib release changes the library's code: 0.15.1 added coverage measurement to its CI and 0.15.2 carries the `serde_json` update and a shorter README. ([#115](https://github.com/featherbitplatform/featherbittorrent/pull/115))
+
 ## [0.5.7] - 2026-12-07
 
 ### Security
@@ -221,6 +227,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docs/reverse-proxy.md` covers running the server behind the featherbit gateway or another reverse proxy, three ways to combine gateway logins with featherbittorrent's own (TLS and rate limits only; gateway OIDC first; gateway only with auth off), the TUI's private-key and gateway-password methods, and why `/api/v1/events` and file streams must never be buffered; `docs/examples/gateway-oidc/` is a runnable stack of gateway, Authelia and server. ([#2](https://github.com/featherbitplatform/featherbittorrent/pull/2))
 - The release workflow publishes archives on a `v*` tag (and refuses any other tag): a universal macOS `.tar.gz`, Linux `.tar.gz` for x86_64 and aarch64 built inside Debian 12 so they run on Raspberry Pi OS 12, Windows `.zip` for x86_64 and aarch64, each holding the binary beside `LICENSE`, `NOTICE` and `README.md`, plus a CycloneDX SBOM and release notes taken from this file. ([#2](https://github.com/featherbitplatform/featherbittorrent/pull/2))
 
+[0.5.8]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.8
 [0.5.7]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.7
 [0.5.6]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.6
 [0.5.5]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.5
