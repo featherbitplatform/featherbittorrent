@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `serde_json` moves from 1.0.154 to 1.0.157, which fixes two advisories published on 2026-12-07: a stack overflow when parsing crafted JSON (RUSTSEC-2026-0650) and a raw value that skips validation (RUSTSEC-2026-0649). ([#112](https://github.com/featherbitplatform/featherbittorrent/pull/112))
+
 ## [0.5.6] - 2026-12-07
 
 ### Fixed
