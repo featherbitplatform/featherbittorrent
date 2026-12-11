@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The Sign in card has its padding back: the labels, the fields and the button no longer touch the card's border. ([#116](https://github.com/featherbitplatform/featherbittorrent/pull/116))
+
 ## [0.5.7] - 2026-12-07
 
 ### Security
