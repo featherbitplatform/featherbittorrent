@@ -140,10 +140,13 @@ export function TorrentActions({
   const atTop = torrent.queue_position === 0
 
   // The More menu measures the room around its button: it opens below, its right edge on the
-  // button's, and it moves and caps itself to the room that is really there.
+  // button's, and it moves and caps itself to the room that is really there. The width the
+  // content may ask for is never narrower than the 176 px the menu has always been
+  // (`min-w-44`, now the hook's).
   const menuStyle = useMenuFit(menuOpen, rootRef, moreRef, menuRef, {
     side: 'below',
     align: 'end',
+    minWidth: 176,
   })
 
   useEffect(() => {
@@ -277,7 +280,7 @@ export function TorrentActions({
               setMenuOpen(false)
             }
           }}
-          className="absolute z-20 flex min-w-44 flex-col overflow-auto rounded-card border border-rule bg-raised py-1 shadow-[0_12px_32px_rgba(0,0,0,0.45)]"
+          className="absolute z-20 flex flex-col overflow-auto rounded-card border border-rule bg-raised py-1 shadow-[0_12px_32px_rgba(0,0,0,0.45)]"
           style={menuStyle}
         >
           {queued && (

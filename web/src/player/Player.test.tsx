@@ -38,39 +38,41 @@ afterEach(cleanup)
 
 /**
  * The menu-fit hook reads the natural size of an open menu from `offsetWidth` and the scroll
- * metrics, and jsdom lays out nothing: it reports 0 for all of them. The getters below stand in
- * for the laid-out size: an element reports the size a test gave it through its
- * `data-natural-width` / `data-natural-height` attributes, or the fixture sizes a test armed
- * below, and every other element reports 0, which is what jsdom reports anyway. The vertical
- * border (`offsetHeight - clientHeight`) is zero in these stubs, so the natural height the hook
- * reads is the `scrollHeight`.
+ * metrics, and jsdom lays out nothing: it reports 0 for all of them. The getters the
+ * `beforeEach` below puts on stand in for the laid-out size: an element reports the size a test
+ * gave it through its `data-natural-width` / `data-natural-height` attributes, or the fixture
+ * sizes a test armed below, and every other element reports 0, which is what jsdom reports
+ * anyway. The vertical border (`offsetHeight - clientHeight`) is zero in these stubs, so the
+ * natural height the hook reads is the `scrollHeight`.
+ *
+ * Every stub goes on over a captured original and comes off after the test (`restoreLayout`
+ * in the `afterEach` below), so a test's own stub of one of them cannot leak into the next.
+ * The document element's client size is stood in for the same way: the viewport the hook
+ * bounds the menu with, 1024 by 768, which jsdom otherwise reports as 0.
  */
 let menuNaturalWidth = 0
 let menuNaturalHeight = 0
-Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
-  configurable: true,
-  get(this: HTMLElement): number {
-    return Number(this.getAttribute('data-natural-width') ?? menuNaturalWidth)
-  },
-})
-Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
-  configurable: true,
-  get(this: HTMLElement): number {
-    return Number(this.getAttribute('data-natural-height') ?? menuNaturalHeight)
-  },
-})
-Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
-  configurable: true,
-  get(this: HTMLElement): number {
-    return Number(this.getAttribute('data-natural-height') ?? menuNaturalHeight)
-  },
-})
-Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
-  configurable: true,
-  get(this: HTMLElement): number {
-    return Number(this.getAttribute('data-natural-height') ?? menuNaturalHeight)
-  },
-})
+
+let layoutCaptured: Array<[object, string, PropertyDescriptor | undefined]> = []
+
+/** Capture the original of `name` on `target`, then put the stub on. */
+function captureLayout(target: object, name: string, descriptor: PropertyDescriptor): void {
+  layoutCaptured.push([target, name, Object.getOwnPropertyDescriptor(target, name)])
+  Object.defineProperty(target, name, descriptor)
+}
+
+/** Put every captured original back (an absent original means the stub was an own property:
+ *  it comes off by deletion, and the prototype chain answers again). */
+function restoreLayout(): void {
+  for (const [target, name, descriptor] of layoutCaptured) {
+    if (descriptor === undefined) {
+      delete (target as Record<string, unknown>)[name]
+    } else {
+      Object.defineProperty(target, name, descriptor)
+    }
+  }
+  layoutCaptured = []
+}
 
 /** The rect a test gives an element: jsdom lays out nothing, so every rect is zero unless a
  *  test stands in for the one Chrome would compute. The closure reads the stub object. */
@@ -122,6 +124,38 @@ beforeEach(() => {
   mediaSources.length = 0
   menuNaturalWidth = 0
   menuNaturalHeight = 0
+  captureLayout(HTMLElement.prototype, 'offsetWidth', {
+    configurable: true,
+    get(this: HTMLElement): number {
+      return Number(this.getAttribute('data-natural-width') ?? menuNaturalWidth)
+    },
+  })
+  captureLayout(HTMLElement.prototype, 'offsetHeight', {
+    configurable: true,
+    get(this: HTMLElement): number {
+      return Number(this.getAttribute('data-natural-height') ?? menuNaturalHeight)
+    },
+  })
+  captureLayout(HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get(this: HTMLElement): number {
+      return Number(this.getAttribute('data-natural-height') ?? menuNaturalHeight)
+    },
+  })
+  captureLayout(HTMLElement.prototype, 'scrollHeight', {
+    configurable: true,
+    get(this: HTMLElement): number {
+      return Number(this.getAttribute('data-natural-height') ?? menuNaturalHeight)
+    },
+  })
+  captureLayout(document.documentElement, 'clientWidth', {
+    configurable: true,
+    get: () => 1024,
+  })
+  captureLayout(document.documentElement, 'clientHeight', {
+    configurable: true,
+    get: () => 768,
+  })
   // jsdom has no `MediaSource`, so the player's `chooseTracks` would answer `unplayable` for
   // everything. The stub is a `FakeMediaSource` with a browser-shaped `isTypeSupported`: it takes
   // the codecs a real browser takes (h264, aac, opus, vp8, vp9) and refuses the rest (hevc), which
@@ -225,6 +259,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   vi.unstubAllGlobals()
+  restoreLayout()
 })
 
 /** One file of the fixture's shape: the probe the tests build their assertions on. */
@@ -474,14 +509,6 @@ describe('the player', () => {
     stubRect(wrapper, wrapperStub)
     stubRect(subtitles, wrapperStub)
     dialog.style.overflow = 'hidden'
-    Object.defineProperty(document.documentElement, 'clientWidth', {
-      configurable: true,
-      get: () => 1024,
-    })
-    Object.defineProperty(document.documentElement, 'clientHeight', {
-      configurable: true,
-      get: () => 768,
-    })
     menuNaturalWidth = 320
     menuNaturalHeight = 120
     fireEvent.click(subtitles)
@@ -491,6 +518,34 @@ describe('the player', () => {
     // listbox's left, the wrapper's left and the menu's width together reach at most 952.
     const rightEdge = parseFloat(listbox.style.left) + wrapperStub.left + 320
     expect(rightEdge <= 960 - 8, 'the subtitles menu is cut off on the right').toBe(true)
+  })
+
+  it('an_opened_menu_is_not_hidden_when_it_takes_the_focus', async () => {
+    const { client } = probeClient()
+    render(<Player id="a" file={0} name="movie.mkv" client={client} onClose={() => {}} />)
+    await settle()
+    // The focus a menu takes when it opens, and the menu's visibility at that very moment:
+    // opening is a discrete update, React flushes the passive effects of that commit before it
+    // renders the placement the layout effect scheduled, and Chrome refuses to focus a hidden
+    // element. jsdom ignores visibility, so the spy is what sees it.
+    const recorded: string[] = []
+    const originalFocus = HTMLElement.prototype.focus
+    HTMLElement.prototype.focus = function (this: HTMLElement): void {
+      const listbox = this.closest<HTMLElement>('[role="listbox"]')
+      if (listbox !== null) recorded.push(listbox.style.visibility)
+      originalFocus.call(this)
+    }
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Subtitles' }))
+      await settle()
+    } finally {
+      HTMLElement.prototype.focus = originalFocus
+    }
+    expect(recorded.length, 'no option took the focus when the menu opened').toBeGreaterThan(0)
+    expect(
+      recorded.every((visibility) => visibility !== 'hidden'),
+      'the menu took the focus while hidden',
+    ).toBe(true)
   })
 
   it('unplayable shows the message and Download', async () => {

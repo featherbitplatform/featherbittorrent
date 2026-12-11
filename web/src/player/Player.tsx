@@ -212,11 +212,16 @@ function ChoiceMenu({
   const wrapperRef = useRef<HTMLDivElement>(null)
   // The menu measures the room around its button and is placed inside it (the dialog clips
   // what leaves it): it opens above the button, its left edge on the button's, and it moves
-  // and caps itself to the room that is really there. The placement runs in a layout effect,
-  // so the focus that lands inside the menu when it opens finds it placed already.
+  // and caps itself to the room that is really there. The width the content may ask for is
+  // bounded: never narrower than the 176 px the menu has always been (`min-w-44`, now the
+  // hook's), and never wider than 320 px, so a long track name widens the menu but wraps
+  // past that. The placement runs in a layout effect, so the focus that lands inside the menu
+  // when it opens finds it placed and visible already.
   const menuStyle = useMenuFit(open, wrapperRef, buttonRef, listRef, {
     side: 'above',
     align: 'start',
+    minWidth: 176,
+    maxWidth: 320,
   })
   // The latest report, for the listener below: it is added once per open, not once per render.
   const onMenuChangeRef = useRef(onMenuChange)
@@ -327,7 +332,7 @@ function ChoiceMenu({
           role="listbox"
           aria-label={label}
           style={menuStyle}
-          className="absolute z-10 min-w-44 overflow-auto rounded-card border border-rule bg-raised p-1 shadow-[0_16px_40px_rgba(0,0,0,0.5)]"
+          className="absolute z-10 overflow-auto rounded-card border border-rule bg-raised p-1 shadow-[0_16px_40px_rgba(0,0,0,0.5)]"
         >
           {options.map((option) => (
             <button

@@ -40,8 +40,9 @@ export function InstanceSwitcher({ instances, current, onSwitch, onManage }: Ins
   const connected = ordered.find((item) => item.id === current)
 
   // The menu measures the room around its button: it opens below, its left edge on the
-  // button's, and it shrinks to the width the room has (`w-72` stays its natural width, and
-  // its rows truncate).
+  // button's, and it shrinks to the width the room has. The hook measures the menu's own
+  // content as its natural width (`w-72` stands by until the measurement places it), and the
+  // rows truncate inside whatever width the menu gets.
   const menuStyle = useMenuFit(open, root, buttonRef, menuRef, {
     side: 'below',
     align: 'start',

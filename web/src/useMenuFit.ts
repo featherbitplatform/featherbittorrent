@@ -5,25 +5,38 @@
  * that wrapper, never with `position: fixed` (an ancestor with a transform would move a fixed
  * box). While the menu is closed, or before its first measurement, it is in the tree for one
  * layout pass, invisible, and then placed: no flash at a wrong place. The measurement runs in a
- * layout effect, so a `setState` inside it re-renders before the paint and before the passive
- * effects: the menu is placed before the person sees it, and before a focus effect that lands
- * inside it runs.
+ * layout effect, and the placement it computes is written to the element itself as well as kept
+ * in state: opening is a discrete update, and React flushes the passive effects of the open
+ * commit before it renders the state the layout effect scheduled, so a focus effect inside the
+ * menu would otherwise run against a hidden menu, and a browser refuses to focus a hidden
+ * element. The element is placed and visible when the layout effect returns.
+ *
+ * The measurement is two passes. The natural width is the content's own max-content width,
+ * measured at left 0 and top 0 (an absolute box shrinks to fit the room its containing block
+ * leaves, so the current placement would change what is measured), clamped between the minimum
+ * and the maximum the caller names, and capped to the room's. The height is then measured at
+ * that final width: a menu wider than the room wraps, and a wrapped menu is taller than the
+ * unwrapped one.
  *
  * The room is measured live: a window resize, a change of fullscreen, and the option list
  * itself changing while the menu is open (a `ResizeObserver` on the menu) all re-measure it,
- * and every listener and the observer come down on close and unmount.
+ * and every listener and the observer come down on close and unmount. The placement dies with
+ * the open, so a reopen is hidden until it is measured again and never starts from the
+ * previous placement.
  *
  * @module useMenuFit
  */
 import { useCallback, useEffect, useLayoutEffect, useState } from 'react'
 import type { CSSProperties, RefObject } from 'react'
-import { fitMenu } from './menuFit'
+import { fitMenu, MENU_MARGIN } from './menuFit'
 import type { Box } from './menuFit'
 
-/** A measured placement: where the menu goes relative to its wrapper, and how big it may get. */
+/** A measured placement: where the menu goes relative to its wrapper, and how big it is. */
 interface Placement {
   left: number
   top: number
+  width: number
+  minWidth: number
   maxWidth: number
   maxHeight: number
 }
@@ -76,36 +89,84 @@ export function menuBounds(element: HTMLElement): Box {
  *   relative to it.
  * - `anchorRef`: the button the menu opens from.
  * - `menuRef`: the menu element itself, measured for its natural size and watched for changes.
- * - `prefer`: the side and alignment the menu prefers; `fitMenu` may answer otherwise.
+ * - `prefer`: the side and alignment the menu prefers (`fitMenu` may answer otherwise), and
+ *   the width bounds the menu's own content may ask for: `minWidth` keeps the menu at least
+ *   this wide even when the room is narrower (the style never asks for more than the room
+ *   has), `maxWidth` caps how wide a long option may make it. Both absent: the measured
+ *   content width is the natural width.
  */
 export function useMenuFit(
   open: boolean,
   wrapperRef: RefObject<HTMLElement | null>,
   anchorRef: RefObject<HTMLElement | null>,
   menuRef: RefObject<HTMLElement | null>,
-  prefer: { side: 'above' | 'below'; align: 'start' | 'end' },
+  prefer: {
+    side: 'above' | 'below'
+    align: 'start' | 'end'
+    minWidth?: number
+    maxWidth?: number
+  },
 ): CSSProperties {
   const [placement, setPlacement] = useState<Placement | null>(null)
-  const { side: preferSide, align: preferAlign } = prefer
+  const {
+    side: preferSide,
+    align: preferAlign,
+    minWidth: preferMinWidth,
+    maxWidth: preferMaxWidth,
+  } = prefer
 
   const measure = useCallback((): void => {
     const wrapper = wrapperRef.current
     const anchor = anchorRef.current
     const menu = menuRef.current
     if (wrapper === null || anchor === null || menu === null) return
-    // The natural size, with the constraints off: the menu as its content wants it, which is
-    // the size the room is measured against. The vertical border is `offsetHeight -
-    // clientHeight`; `scrollHeight` is the content's full height, which the cap must cover.
-    const previousMaxWidth = menu.style.maxWidth
-    const previousMaxHeight = menu.style.maxHeight
+    const bounds = menuBounds(menu)
+    const anchorRect = anchor.getBoundingClientRect()
+    const wrapperRect = wrapper.getBoundingClientRect()
+
+    // The measurement, with the constraints and the placement off: an absolute box shrinks to
+    // fit the room its containing block leaves, so the current left/top would change what is
+    // measured, and a stale placement from an earlier open would too. The box is measured at
+    // left 0 and top 0, sized to its content (`max-content`), unconstrained. Every property
+    // the measurement sets goes back the way it was.
+    const previous = {
+      left: menu.style.left,
+      top: menu.style.top,
+      width: menu.style.width,
+      minWidth: menu.style.minWidth,
+      maxWidth: menu.style.maxWidth,
+      maxHeight: menu.style.maxHeight,
+    }
+    menu.style.left = '0'
+    menu.style.top = '0'
+    menu.style.width = 'max-content'
+    menu.style.minWidth = ''
     menu.style.maxWidth = 'none'
     menu.style.maxHeight = 'none'
-    const width = menu.offsetWidth
+    // Pass 1: the content's own width. The width the menu will have is that, clamped between
+    // the minimum and the maximum the caller names, and capped to the room's (the bounds'
+    // width minus the margin on both sides).
+    const measuredWidth = menu.offsetWidth
+    const naturalWidth = Math.min(
+      Math.max(measuredWidth, preferMinWidth ?? 0),
+      preferMaxWidth ?? Number.POSITIVE_INFINITY,
+    )
+    const roomWidth = Math.max(0, bounds.right - bounds.left - 2 * MENU_MARGIN)
+    const width = Math.min(naturalWidth, roomWidth)
+    // Pass 2: the height at the width the menu will have. A menu wider than the room wraps,
+    // and a wrapped menu is taller than the unwrapped one: measuring the height at
+    // max-content would place an above menu by a height it will not have, and it would hang
+    // down over its button. The vertical border is `offsetHeight - clientHeight`;
+    // `scrollHeight` is the content's full height, which the cap must cover.
+    menu.style.width = `${width}px`
     const height = menu.scrollHeight + (menu.offsetHeight - menu.clientHeight)
-    menu.style.maxWidth = previousMaxWidth
-    menu.style.maxHeight = previousMaxHeight
-    const wrapperRect = wrapper.getBoundingClientRect()
-    const anchorRect = anchor.getBoundingClientRect()
+    menu.style.left = previous.left
+    menu.style.top = previous.top
+    menu.style.width = previous.width
+    menu.style.minWidth = previous.minWidth
+    menu.style.maxWidth = previous.maxWidth
+    menu.style.maxHeight = previous.maxHeight
+
     const fit = fitMenu({
       anchor: {
         left: anchorRect.left,
@@ -114,39 +175,65 @@ export function useMenuFit(
         bottom: anchorRect.bottom,
       },
       menu: { width, height },
-      bounds: menuBounds(menu),
+      bounds,
       side: preferSide,
       align: preferAlign,
     })
+    // The style's own minimum and maximum. A CSS minimum beats max-width, so the caller's
+    // minimum is never more than the room has: in a narrow room the menu takes the room's
+    // width instead of being cut off by its own minimum. The caller's maximum, and the
+    // room's, whichever is smaller.
+    const minWidth = Math.min(preferMinWidth ?? 0, fit.maxWidth)
+    const maxWidth = Math.min(preferMaxWidth ?? Number.POSITIVE_INFINITY, fit.maxWidth)
     const next: Placement = {
       left: fit.left - wrapperRect.left,
       top: fit.top - wrapperRect.top,
-      maxWidth: fit.maxWidth,
+      width,
+      minWidth,
+      maxWidth,
       maxHeight: fit.maxHeight,
     }
+    // Write the placement to the element itself, before anything else can look at it: opening
+    // is a discrete update, and React flushes the passive effects of the open commit before it
+    // renders the state scheduled below. A focus effect inside the menu (the player's menus,
+    // the torrent's More) runs in that window, and a browser refuses to focus a hidden
+    // element, so the element must be placed and visible when this function returns.
+    menu.style.visibility = ''
+    menu.style.left = `${next.left}px`
+    menu.style.top = `${next.top}px`
+    menu.style.width = `${next.width}px`
+    menu.style.minWidth = `${next.minWidth}px`
+    menu.style.maxWidth = `${next.maxWidth}px`
+    menu.style.maxHeight = `${next.maxHeight}px`
     // The same placement is not a new placement: a `ResizeObserver` that wakes on the menu's
     // own size change must not schedule a render forever.
-    setPlacement((previous) => {
+    setPlacement((previousPlacement) => {
       if (
-        previous !== null &&
-        previous.left === next.left &&
-        previous.top === next.top &&
-        previous.maxWidth === next.maxWidth &&
-        previous.maxHeight === next.maxHeight
+        previousPlacement !== null &&
+        previousPlacement.left === next.left &&
+        previousPlacement.top === next.top &&
+        previousPlacement.width === next.width &&
+        previousPlacement.minWidth === next.minWidth &&
+        previousPlacement.maxWidth === next.maxWidth &&
+        previousPlacement.maxHeight === next.maxHeight
       ) {
-        return previous
+        return previousPlacement
       }
       return next
     })
-  }, [wrapperRef, anchorRef, menuRef, preferSide, preferAlign])
+  }, [wrapperRef, anchorRef, menuRef, preferSide, preferAlign, preferMinWidth, preferMaxWidth])
 
   // The placement happens in a layout effect, so the placed style is in the DOM before the
-  // paint and before any passive effect (a focus effect inside the menu included) runs. A
-  // reopen measures again for the same reason: a placement from an earlier open is never
-  // painted, because this effect replaces it before the paint.
+  // paint and before any passive effect (a focus effect inside the menu included) runs. The
+  // cleanup sets the state back (a cleanup may set state, which the effect body may not): the
+  // placement dies with the open, so a reopen is hidden until it is measured again and never
+  // starts from the previous placement.
   useLayoutEffect(() => {
     if (!open) return
     measure()
+    return () => {
+      setPlacement(null)
+    }
   }, [open, measure])
 
   // The room moves: a resize, a change of fullscreen, and the menu's own size changing while
@@ -176,6 +263,8 @@ export function useMenuFit(
   return {
     left: placement.left,
     top: placement.top,
+    width: placement.width,
+    minWidth: placement.minWidth,
     maxWidth: placement.maxWidth,
     maxHeight: placement.maxHeight,
   }
