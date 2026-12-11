@@ -199,6 +199,13 @@ menu's: the arrows move through its choices, `Enter` or `Space` picks one, and `
 only the menu, not the player. A press outside an open menu closes it too. For a native file, the
 browser's own controls keep `Space` and the arrow keys when they have focus.
 
+With a TV remote or the keyboard, the arrows walk the controls once one of them has the focus:
+left and right move along the controls row, and left on the first control reaches the `Seek` bar;
+up moves to the `Seek` bar and then to `Close player`; down comes back to the row. `Enter` or OK
+presses the focused control. Left and right on the `Seek` bar seek, and up and down on the
+`Volume` slider change the volume, as they always did. Every control shows a focus ring when it
+has the focus. With a mouse the arrows stay the seek and volume shortcuts above.
+
 ### Remembered position
 
 For a remuxed file, the position is saved every 5 seconds and when the player closes, once
@@ -467,6 +474,13 @@ row waits for the next key you press, a key another action in the group holds is
 - Mute or unmute: `M`
 - Next audio track: `A`
 - Next subtitle track: `C`
+
+**Player controls**
+
+- Next control: `→`
+- Previous control: `←`
+- Row above: `↑`
+- Row below: `↓`
 
 **Torrent list**
 

@@ -31,6 +31,7 @@ import {
 } from './testing'
 import { FOCUSABLE_SELECTOR, MODAL_CENTRED } from '../modal'
 import { KEY_BINDINGS } from '../keys'
+import { setInputModalityForTest } from '../inputModality'
 
 
 installDialogShim()
@@ -4862,6 +4863,189 @@ describe('the fullscreen chrome hides itself', () => {
     } finally {
       vi.useRealTimers()
       h.restore()
+    }
+  })
+})
+
+describe('the player can be walked with a TV remote', () => {
+  // The owner's TV feedback: "On tv its hard to navigate play controls since the up and down
+  // buttons on remote control are automatically bound to volume controls, so you can't cycle
+  // buttons on the player." A TV remote has a D-pad and OK, no Tab: with the focus on one of the
+  // player's controls the arrows walk the controls, and with a pointer they stay the seek and
+  // volume shortcuts. The modality is set with `setInputModalityForTest`: the watcher itself is
+  // started once from `main.tsx`, and the player tests never start it, so every key below reads
+  // the answer the test put there.
+
+  /** The remuxed player mounted and settled, on the given input modality: `true` is the remote's
+      keys, `false` the pointer. */
+  async function mountWalkedPlayer(keys: boolean): Promise<HTMLVideoElement> {
+    setInputModalityForTest(keys)
+    const t = await renderRemux()
+    return t.video
+  }
+
+  afterEach(() => {
+    setInputModalityForTest(false)
+  })
+
+  const button = (name: string): HTMLButtonElement =>
+    screen.getByRole('button', { name }) as HTMLButtonElement
+  const slider = (name: string): HTMLInputElement =>
+    screen.getByRole('slider', { name }) as HTMLInputElement
+
+  it('arrow_right_moves_from_play_to_the_next_control', async () => {
+    await mountWalkedPlayer(true)
+    const play = button('Play')
+    play.focus()
+    fireEvent.keyDown(play, { key: 'ArrowRight' })
+    expect(
+      document.activeElement === button('Back 5 seconds'),
+      'ArrowRight did not move the focus to the next control',
+    ).toBe(true)
+  })
+
+  it('arrow_left_on_the_first_button_goes_to_the_seek_bar', async () => {
+    await mountWalkedPlayer(true)
+    const play = button('Play')
+    play.focus()
+    fireEvent.keyDown(play, { key: 'ArrowLeft' })
+    expect(
+      document.activeElement === slider('Seek'),
+      'ArrowLeft on the first control did not reach the Seek bar',
+    ).toBe(true)
+  })
+
+  it('arrow_up_on_a_button_goes_to_the_seek_bar_and_leaves_the_volume_alone', async () => {
+    const video = await mountWalkedPlayer(true)
+    video.volume = 0.5
+    const play = button('Play')
+    play.focus()
+    fireEvent.keyDown(play, { key: 'ArrowUp' })
+    expect(
+      document.activeElement === slider('Seek'),
+      'ArrowUp on a focused control did not reach the Seek bar',
+    ).toBe(true)
+    expect(video.volume, 'ArrowUp on a focused control changed the volume').toBe(0.5)
+  })
+
+  it('arrow_down_on_a_button_leaves_the_volume_alone', async () => {
+    const video = await mountWalkedPlayer(true)
+    video.volume = 0.5
+    const play = button('Play')
+    play.focus()
+    const notPrevented = fireEvent.keyDown(play, { key: 'ArrowDown' })
+    expect(notPrevented, 'ArrowDown on a focused control was not prevented').toBe(false)
+    expect(video.volume, 'ArrowDown on a focused control changed the volume').toBe(0.5)
+    expect(document.activeElement === play, 'ArrowDown on a focused control moved the focus').toBe(true)
+  })
+
+  it('arrow_down_from_the_seek_bar_returns_to_the_last_control', async () => {
+    await mountWalkedPlayer(true)
+    const mute = button('Mute')
+    mute.focus()
+    const seek = slider('Seek')
+    seek.focus()
+    fireEvent.keyDown(seek, { key: 'ArrowDown' })
+    expect(
+      document.activeElement === mute,
+      'ArrowDown from the Seek bar did not return to the last control',
+    ).toBe(true)
+  })
+
+  it('arrow_up_from_the_seek_bar_reaches_close_and_does_not_seek', async () => {
+    await mountWalkedPlayer(true)
+    const seek = slider('Seek')
+    seek.focus()
+    const notPrevented = fireEvent.keyDown(seek, { key: 'ArrowUp' })
+    expect(notPrevented, 'ArrowUp on the Seek bar was not prevented').toBe(false)
+    expect(
+      document.activeElement === button('Close player'),
+      'ArrowUp on the Seek bar did not reach the Close button',
+    ).toBe(true)
+  })
+
+  it('arrows_left_and_right_on_the_seek_bar_are_left_to_the_range_input', async () => {
+    await mountWalkedPlayer(true)
+    const seek = slider('Seek')
+    seek.focus()
+    expect(fireEvent.keyDown(seek, { key: 'ArrowLeft' }), 'the Seek bar lost its own arrow keys').toBe(true)
+    expect(fireEvent.keyDown(seek, { key: 'ArrowRight' }), 'the Seek bar lost its own arrow keys').toBe(true)
+  })
+
+  it('arrows_left_and_right_on_the_volume_slider_move_the_focus', async () => {
+    const video = await mountWalkedPlayer(true)
+    const volume = slider('Volume')
+    volume.focus()
+    fireEvent.keyDown(volume, { key: 'ArrowRight' })
+    expect(
+      document.activeElement === button('Audio'),
+      'the Volume slider kept ArrowRight for itself',
+    ).toBe(true)
+    volume.focus()
+    fireEvent.keyDown(volume, { key: 'ArrowLeft' })
+    expect(
+      document.activeElement === button('Mute'),
+      'the Volume slider kept ArrowLeft for itself',
+    ).toBe(true)
+    expect(video.volume, 'the Volume slider changed its own value').toBe(1)
+  })
+
+  it('a_control_that_cannot_take_the_focus_is_skipped', async () => {
+    await mountWalkedPlayer(true)
+    const back = button('Back 5 seconds')
+    // The Volume slider at phone width is the real case of a control that cannot take the focus;
+    // a disabled button is the same shape in a test: jsdom's `focus()` on it does not land, and
+    // the walk goes on to the control after it.
+    back.disabled = true
+    const play = button('Play')
+    play.focus()
+    fireEvent.keyDown(play, { key: 'ArrowRight' })
+    expect(
+      document.activeElement === button('Forward 5 seconds'),
+      'the focus stopped at a control that cannot take it',
+    ).toBe(true)
+  })
+
+  it('with_a_pointer_the_arrows_stay_shortcuts_on_a_focused_button', async () => {
+    const video = await mountWalkedPlayer(false)
+    video.volume = 0.5
+    const play = button('Play')
+    play.focus()
+    fireEvent.keyDown(play, { key: 'ArrowUp' })
+    expect(video.volume, 'ArrowUp on a clicked button no longer changes the volume').toBeGreaterThan(0.5)
+    expect(document.activeElement === play, 'the pointer press moved the focus').toBe(true)
+  })
+
+  it('an_arrow_on_hidden_chrome_only_shows_it', async () => {
+    setInputModalityForTest(true)
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CHROME_HIDE_MS)
+      })
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      const mute = button('Mute')
+      mute.focus()
+      const notPrevented = fireEvent.keyDown(mute, { key: 'ArrowRight' })
+      expect(notPrevented, 'the arrow on hidden chrome was not swallowed').toBe(false)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the arrow on hidden chrome did not show it').toBeNull()
+      expect(
+        document.activeElement === mute,
+        'an arrow moved the focus under hidden chrome',
+      ).toBe(true)
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('player_controls_show_a_focus_ring', async () => {
+    await mountWalkedPlayer(true)
+    for (const control of [button('Play'), button('Close player'), slider('Seek')]) {
+      expect(control.className.split(' '), 'a player control has no focus ring').toContain('focus-visible:ring-2')
     }
   })
 })

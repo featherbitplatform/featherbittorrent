@@ -18,6 +18,7 @@ import { createRoot } from 'react-dom/client'
 import type { Root } from 'react-dom/client'
 import './theme.css'
 import App from './App'
+import { watchInputModality } from './inputModality'
 
 /** What a person is told when the desktop part of the page is gone, and what to do about it. */
 const DESKTOP_LOAD_FAILED = 'The desktop part of the page did not load. Restart featherbittorrent.'
@@ -54,6 +55,10 @@ export async function renderDesktop(
     )
   }
 }
+
+// The person's last input decides what the arrows mean in the player: keys walk the controls, a
+// pointer keeps the seek and volume shortcuts. The watcher runs for the whole session.
+watchInputModality()
 
 const root = createRoot(document.getElementById('root')!)
 

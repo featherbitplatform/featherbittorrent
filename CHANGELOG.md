@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The player in fullscreen hides its title and controls after three seconds of playback without input, and shows them again when the pointer moves or a key is pressed. ([#116](https://github.com/featherbitplatform/featherbittorrent/pull/116))
+- The player can be driven from a TV remote: once a control has the focus, the arrow keys move between the controls instead of changing the volume, and every control shows a focus ring. With a mouse the arrows remain the seek and volume shortcuts. ([#116](https://github.com/featherbitplatform/featherbittorrent/pull/116))
 
 ### Fixed
 

@@ -13,6 +13,10 @@
  * and pause, the arrows for time and volume, `f` for fullscreen, `m` for mute, `a` for the next
  * audio, `c` for the next subtitle, and Escape for the way out.
  *
+ * The arrows keep their shortcut meaning for a pointer, but with the last input a key and the
+ * focus on one of the player's controls they walk the controls instead - a TV remote's D-pad has
+ * no Tab - and every control shows a focus ring when it has the focus.
+ *
  * In fullscreen the title and the controls become overlays over the video: they hide themselves
  * after `CHROME_HIDE_MS` of playback with no activity and come back on a pointer move, a pointer
  * press or any key, staying while the video is paused, while a menu is open or while the pointer is
@@ -23,7 +27,7 @@
  * @module player/Player
  */
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
+import type { FocusEvent as ReactFocusEvent, KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import {
   Download,
   ExternalLink,
@@ -44,6 +48,7 @@ import { useDesktopPlayer } from '../desktopPlayer'
 import { isAbsolute } from '../endpoint'
 import type { Api, Cue, MediaProbe, MediaTrack } from '../api/client'
 import { displaySafe, formatBytes, formatPercent } from '../format'
+import { lastInputWasKeyboard } from '../inputModality'
 import { matches } from '../keys'
 import { announcePolite } from '../live'
 import { MODAL_CENTRED, useModalDialog } from '../modal'
@@ -180,6 +185,59 @@ function nativeSupported(mime: string): boolean {
 /** The `lang` a `TextTrack` wants from a language, or an empty string when there is none. */
 function langOf(language: string | null): string {
   return language ?? ''
+}
+
+/**
+ * The four arrows of a TV remote's D-pad, as the 'Player controls' group's actions. The
+ * navigation reads its keys through them and never through `event.key`, so a key remapped in the
+ * Settings list still navigates.
+ */
+const NAVIGATION_ACTIONS = ['Next control', 'Previous control', 'Row above', 'Row below'] as const
+
+/**
+ * Every control of the controls row, in DOM order: every focusable `button` and `input` inside
+ * the row except the Seek bar, which has its own row of keys, and anything inside an open menu's
+ * listbox, which answers its own arrows.
+ */
+function rowControls(row: HTMLElement, seek: HTMLElement | null): HTMLElement[] {
+  const out: HTMLElement[] = []
+  for (const element of row.querySelectorAll<HTMLElement>('button, input')) {
+    if (element === seek) continue
+    if (element.closest('[role="listbox"]') !== null) continue
+    out.push(element)
+  }
+  return out
+}
+
+/**
+ * Whether `el` is one of the player's controls the arrows walk: the header's Close button, or a
+ * button or input in the controls row - the Seek bar and the Volume slider included, the open
+ * menu's choices excluded, because the menu answers its own keys.
+ */
+function isPlayerControl(el: HTMLElement, frame: HTMLElement | null): boolean {
+  if (frame === null) return false
+  const close = frame.querySelector<HTMLElement>('[data-player-row="title"] button')
+  if (close !== null && el === close) return true
+  const row = frame.querySelector<HTMLElement>('[data-player-row="controls"]')
+  if (row === null || !row.contains(el)) return false
+  if (el.closest('[role="listbox"]') !== null) return false
+  return el instanceof HTMLButtonElement || el instanceof HTMLInputElement
+}
+
+/**
+ * Focus the control `step` places along from `from` in the row, in DOM order and without wrapping
+ * past either end: a control that cannot take the focus - a hidden or disabled one, such as the
+ * Volume slider at phone width - is skipped and the walk goes on to the one after it. Null when
+ * the walk ends without landing anywhere.
+ */
+function focusAlong(controls: HTMLElement[], from: number, step: 1 | -1): HTMLElement | null {
+  for (let index = from + step; index >= 0 && index < controls.length; index += step) {
+    const el = controls[index] as HTMLElement | undefined
+    if (el === undefined) continue
+    el.focus()
+    if (document.activeElement === el) return el
+  }
+  return null
 }
 
 /** The seconds one nudge of the arrows moves the playhead. */
@@ -332,7 +390,7 @@ function ChoiceMenu({
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => (open ? close() : setOpenAndReport(true))}
-        className={`flex h-8 cursor-pointer items-center rounded-control px-2.5 text-[13px] ${
+        className={`flex h-8 cursor-pointer items-center rounded-control px-2.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-accent-light ${
           open ? 'bg-accent-soft text-violet-300' : 'bg-transparent text-body hover:text-strong'
         }`}
       >
@@ -360,7 +418,7 @@ function ChoiceMenu({
                 onChoose(option.key)
                 close()
               }}
-              className={`block w-full cursor-pointer whitespace-normal break-words rounded-control px-2.5 py-1.5 text-left text-[13px] ${
+              className={`block w-full cursor-pointer whitespace-normal break-words rounded-control px-2.5 py-1.5 text-left text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-accent-light ${
                 option.disabled === true
                   ? 'cursor-default text-muted'
                   : option.key === selected
@@ -392,7 +450,7 @@ function IconButton({
       type="button"
       aria-label={label}
       onClick={onClick}
-      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-control text-body hover:bg-ink-700 hover:text-strong"
+      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-control text-body outline-none hover:bg-ink-700 hover:text-strong focus-visible:ring-2 focus-visible:ring-accent-light"
     >
       {children}
     </button>
@@ -611,6 +669,10 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
   // conditions keep the chrome up.
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null)
+  // The last control of the controls row that held the focus: ArrowDown from the Seek bar comes
+  // back to it, and the Play control is the way back when none ever had it. Set on a focusin
+  // inside the row (the controls row's `onFocus`).
+  const lastRowControlRef = useRef<HTMLElement | null>(null)
 
   // The frame's fullscreen state: the document's `fullscreenchange` keeps it current. The frame,
   // not the dialog, is the element fullscreen is asked of (see `toggleFullscreen`).
@@ -1072,6 +1134,104 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
     if (video.volume > 0 && video.muted) video.muted = false
   }
 
+  /**
+   * A focus landing inside the controls row: the row's last control with the focus, remembered
+   * for the ArrowDown that comes back from the Seek bar. The Seek bar and the open menu's
+   * choices are not row controls, and leave the memory as it was.
+   */
+  function onRowFocus(event: ReactFocusEvent): void {
+    const target = event.target
+    if (!(target instanceof HTMLElement)) return
+    if (target === frameRef.current?.querySelector('[data-player-row="seek"]')) return
+    if (target.closest('[role="listbox"]') !== null) return
+    if (target instanceof HTMLButtonElement || target instanceof HTMLInputElement) {
+      lastRowControlRef.current = target
+    }
+  }
+
+  /**
+   * The arrows as navigation, the owner's TV feedback: a remote has a D-pad and OK and no Tab,
+   * so with the focus on one of the player's controls the arrows walk the controls instead of
+   * seeking and changing the volume - left and right along the row, up to the Seek bar and then
+   * to the Close button, down to come back to the row. Returns whether the key was navigation's:
+   * a false answer leaves it to the shortcuts and to the browser's own range handling below.
+   */
+  function navigatePlayerControls(target: HTMLElement, event: KeyboardEvent): boolean {
+    const frame = frameRef.current
+    if (frame === null) return false
+    const seek = frame.querySelector<HTMLElement>('[data-player-row="seek"]')
+    const row = frame.querySelector<HTMLElement>('[data-player-row="controls"]')
+    const close = frame.querySelector<HTMLElement>('[data-player-row="title"] button')
+    // The native player and the unplayable screen have no Seek bar or controls row: the table has
+    // nothing to move to, and the arrows stay the shortcuts they are.
+    if (seek === null || row === null) return false
+    const controls = rowControls(row, seek)
+    const volume = row.querySelector<HTMLElement>('input[aria-label="Volume"]')
+    const forward = matches('Player controls', 'Next control', event)
+    const backward = matches('Player controls', 'Previous control', event)
+    const above = matches('Player controls', 'Row above', event)
+    const below = matches('Player controls', 'Row below', event)
+
+    if (close !== null && target === close) {
+      // The Close button: down reaches the Seek bar, the row's way in. The other three arrows are
+      // taken and do nothing: there is nothing past either end of the walk.
+      if (below) {
+        seek.focus()
+        event.preventDefault()
+      } else if (forward || backward || above) {
+        event.preventDefault()
+      }
+      return true
+    }
+    if (target === seek) {
+      if (above) {
+        close?.focus()
+        event.preventDefault()
+      } else if (below) {
+        // Back to the control the row last had the focus, or to Play when none ever did.
+        const remembered = lastRowControlRef.current
+        const back =
+          remembered !== null && controls.includes(remembered)
+            ? remembered
+            : (controls.find(
+                (el) => el.getAttribute('aria-label') === 'Play' || el.getAttribute('aria-label') === 'Pause',
+              ) ??
+              controls[0] ??
+              null)
+        back?.focus()
+        event.preventDefault()
+      }
+      // Left and right on the Seek bar are the range input's own: they step and seek.
+      return true
+    }
+    const index = controls.indexOf(target)
+    if (index === -1) return false
+    if (forward || backward) {
+      const landed = focusAlong(controls, index, forward ? 1 : -1)
+      // No wrap: from the first control, left reaches the Seek bar, the row's way in.
+      if (landed === null && backward && index === 0) seek.focus()
+      // The prevention is what keeps the Volume slider - an input like the buttons - from stepping
+      // its own value under an arrow that walks the focus instead.
+      event.preventDefault()
+      return true
+    }
+    if (target === volume) {
+      // Up and down on the Volume slider are the slider's own: it moves, the volume changes.
+      return false
+    }
+    if (above) {
+      seek.focus()
+      event.preventDefault()
+      return true
+    }
+    if (below) {
+      // Nothing below the row but the prevention: no volume change under the D-pad's down.
+      event.preventDefault()
+      return true
+    }
+    return false
+  }
+
   function toggleFullscreen(): void {
     // The frame the dialog wraps, not the dialog: a `<dialog>` is refused fullscreen, and a request
     // made to it comes back rejected, which is the button doing nothing.
@@ -1362,9 +1522,17 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
   // Enter on hidden chrome: the focus can sit on a control that is now invisible. The dialog
   // answers the Enter in the capture phase - before the focused control and before the player's own
   // key handling - so the invisible button is not clicked and the key only brings the chrome back.
-  // Every other key falls through to the handlers below, which show the chrome as well.
+  // The four navigation arrows do the same thing there: an arrow that would navigate only shows
+  // the chrome, the focus does not move, and the volume and the seek keep their keys for when it
+  // is back. Every other key falls through to the handlers below, which show the chrome as well.
   function onDialogKeyDownCapture(event: KeyboardEvent): void {
-    if (!chromeHidden || event.key !== 'Enter') return
+    if (!chromeHidden) return
+    if (
+      event.key !== 'Enter' &&
+      !NAVIGATION_ACTIONS.some((action) => matches('Player controls', action, event))
+    ) {
+      return
+    }
     event.preventDefault()
     event.stopPropagation()
     bumpActivity()
@@ -1384,6 +1552,17 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
       NATIVE_CONTROL_ACTIONS.some((action) => matches('Player', action, event))
     ) {
       return
+    }
+    // The arrows walk the controls when the person drives with keys - a TV remote has a D-pad and
+    // OK, no Tab - and the focus is on one of the player's controls. With a pointer the arrows
+    // stay the shortcuts below, and so does every key from the dialog, the video or anywhere else.
+    if (
+      lastInputWasKeyboard() &&
+      target instanceof HTMLElement &&
+      isPlayerControl(target, frameRef.current) &&
+      NAVIGATION_ACTIONS.some((action) => matches('Player controls', action, event))
+    ) {
+      if (navigatePlayerControls(target, event)) return
     }
     // A key from inside a range input or an open menu is the menu's, not the player's: an
     // `ArrowUp` on a listbox option moves the cursor, and the same key here would move the
@@ -1479,6 +1658,7 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
             The pointer over it keeps the chrome up, and it fades with the chrome when hidden. */}
         <div
           data-player-chrome="top"
+          data-player-row="title"
           onPointerEnter={() => setChromeHovered(true)}
           onPointerLeave={() => setChromeHovered(false)}
           className={`flex items-center justify-between gap-3 border-b border-ink-700 px-4 py-2.5 transition-opacity duration-200 motion-reduce:transition-none ${
@@ -1490,7 +1670,7 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
             type="button"
             aria-label="Close player"
             onClick={onClose}
-            className="flex h-8 w-8 flex-none cursor-pointer items-center justify-center rounded-control text-muted hover:bg-ink-700 hover:text-strong"
+            className="flex h-8 w-8 flex-none cursor-pointer items-center justify-center rounded-control text-muted outline-none hover:bg-ink-700 hover:text-strong focus-visible:ring-2 focus-visible:ring-accent-light"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -1602,8 +1782,10 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
                 The pointer over them keeps the chrome up, and they fade with it when it hides. */}
             <div
               data-player-chrome="bottom"
+              data-player-row="controls"
               onPointerEnter={() => setChromeHovered(true)}
               onPointerLeave={() => setChromeHovered(false)}
+              onFocus={onRowFocus}
               className={`transition-opacity duration-200 motion-reduce:transition-none ${
                 fullscreen ? 'absolute inset-x-0 bottom-0 z-20 bg-canvas/85' : ''
               } ${chromeHidden ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
@@ -1621,6 +1803,7 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
                 <input
                   type="range"
                   aria-label="Seek"
+                  data-player-row="seek"
                   min={0}
                   max={durationSourceSec}
                   step={0.1}
@@ -1633,7 +1816,7 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
                     if (draggingRef.current) setScrub(value)
                     else commitSeek(value)
                   }}
-                  className={`h-1.5 w-full shrink-0 cursor-pointer appearance-none rounded-full bg-ink-600 accent-accent ${
+                  className={`h-1.5 w-full shrink-0 cursor-pointer appearance-none rounded-full bg-ink-600 accent-accent outline-none focus-visible:ring-2 focus-visible:ring-accent-light focus-visible:ring-offset-2 focus-visible:ring-offset-canvas ${
                     fullscreen
                       ? 'order-first flex-none'
                       : 'flex-1 min-[641px]:w-auto min-[641px]:min-w-0 min-[641px]:shrink max-[640px]:order-first max-[640px]:flex-none'
@@ -1673,7 +1856,7 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
                     video.volume = Number(event.target.value)
                     if (video.volume > 0 && video.muted) video.muted = false
                   }}
-                  className="h-1.5 w-20 min-[420px]:w-24 max-[640px]:hidden cursor-pointer appearance-none rounded-full bg-ink-600 accent-accent"
+                  className="h-1.5 w-20 min-[420px]:w-24 max-[640px]:hidden cursor-pointer appearance-none rounded-full bg-ink-600 accent-accent outline-none focus-visible:ring-2 focus-visible:ring-accent-light focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
                 />
                 {audioOptions.length > 0 && (
                   <ChoiceMenu
