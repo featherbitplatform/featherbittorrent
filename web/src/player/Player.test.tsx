@@ -4834,14 +4834,17 @@ describe('the fullscreen chrome hides itself', () => {
   it('a_seek_drag_keeps_the_chrome', async () => {
     const h = await mountChromePlayer()
     vi.useFakeTimers()
+    const seek = screen.getByRole('slider', { name: 'Seek' })
     try {
       h.play()
       h.enter()
-      const seek = screen.getByRole('slider', { name: 'Seek' })
       fireEvent.pointerDown(seek)
       await advance(CHROME_HIDE_MS + 1_000)
       expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid during a seek drag').toBeNull()
     } finally {
+      // Release the drag: `startDrag` put a `pointerup` listener on `window`, and it comes down
+      // with the release.
+      fireEvent.pointerUp(seek)
       vi.useRealTimers()
       h.restore()
     }
@@ -4853,6 +4856,8 @@ describe('the fullscreen chrome hides itself', () => {
     try {
       h.play()
       h.enter()
+      // 2000 ms in, the entry's timer (CHROME_HIDE_MS out) is 1000 ms from firing.
+      await advance(2_000)
       const mute = screen.getByRole('button', { name: 'Mute' })
       mute.focus()
       // The capture phase swallows Enter only while the chrome is hidden: with it shown, Enter is
@@ -4860,6 +4865,117 @@ describe('the fullscreen chrome hides itself', () => {
       const notPrevented = fireEvent.keyDown(mute, { key: 'Enter' })
       expect(notPrevented, 'Enter was swallowed while the chrome was shown').toBe(true)
       expect(h.frame.getAttribute('data-chrome-hidden'), 'Enter on shown chrome hid it').toBeNull()
+      // The Enter restarted the timer: 2000 ms after it - 1000 ms past the entry timer's old
+      // fire time - the chrome is still shown, and it hides CHROME_HIDE_MS after the Enter.
+      await advance(2_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'Enter on shown chrome did not restart the timer').toBeNull()
+      await advance(CHROME_HIDE_MS - 2_000)
+      expect(h.frame.getAttribute('data-chrome-hidden')).toBe('true')
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('pausing_with_a_key_right_after_leaving_the_controls_keeps_the_chrome', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      // The pointer rests over the bottom controls for four seconds: the chrome stays.
+      fireEvent.pointerOver(h.bottom)
+      await advance(4_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid under the resting pointer').toBeNull()
+      // The pointer moves away to the middle of the video and the `k` key is pressed right
+      // after: the `pointerleave`, the `pointermove` and the `keydown` each arm or restart the
+      // timer through the ref, and the element's `pause` event and `setPaused(true)` arrive a
+      // moment later. The timer the key armed must not survive the pause: the chrome hides only
+      // while the keep-conditions still hold.
+      fireEvent.pointerOut(h.bottom)
+      fireEvent.pointerMove(h.frame, { clientX: 300, clientY: 200 })
+      fireEvent.keyDown(h.dialog, { key: 'k' })
+      act(() => {
+        h.video.dispatchEvent(new Event('pause'))
+      })
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid while paused').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('an_activity_timer_armed_before_the_effect_is_not_orphaned', async () => {
+    // The review found an orphaned timer in Chrome: a `bumpActivity` timer armed through the ref
+    // between a render's commit and its passive effect, and the effect body arming its own over
+    // it with nothing clearing the first. jsdom's `act` flushes the effects per event and a
+    // continuous event's commit and passive effect run in one scheduler task, so that exact order
+    // cannot be forced; the invariant is read back instead with a spy on the two timer calls: a
+    // hide timer (delay `CHROME_HIDE_MS`) is live from the call that armed it until it fires or
+    // is cleared, and across play, pointer moves, pause and play again at most one is ever live.
+    const live = new Set<number>()
+    let peak = 0
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    const fakeSetTimeout = window.setTimeout
+    const fakeClearTimeout = window.clearTimeout
+    vi.stubGlobal('setTimeout', (fn: () => void, ms?: number): number => {
+      const id = fakeSetTimeout(() => {
+        live.delete(id)
+        fn()
+      }, ms)
+      if (ms === CHROME_HIDE_MS) {
+        live.add(id)
+        peak = Math.max(peak, live.size)
+      }
+      return id
+    })
+    vi.stubGlobal('clearTimeout', (id: number): void => {
+      live.delete(id)
+      fakeClearTimeout(id)
+    })
+    try {
+      h.play()
+      h.enter()
+      // Pointer moves: each restarts the one live timer and never adds a second.
+      fireEvent.pointerMove(h.frame, { clientX: 10, clientY: 20 })
+      fireEvent.pointerMove(h.frame, { clientX: 30, clientY: 40 })
+      fireEvent.pointerMove(h.frame, { clientX: 50, clientY: 60 })
+      // Pause and play again: the effect's cleanup and its arm take the one timer down and up.
+      act(() => {
+        h.video.dispatchEvent(new Event('pause'))
+      })
+      act(() => {
+        h.video.dispatchEvent(new Event('play'))
+      })
+      expect(peak, 'no hide timer was ever armed').toBeGreaterThan(0)
+      expect(peak, 'two hide timers were live at once').toBeLessThanOrEqual(1)
+    } finally {
+      // The globals come off before the real timers go back on: the afterEach's
+      // `unstubAllGlobals` would otherwise put the fake `setTimeout` back over the real one the
+      // next test's settle needs.
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('activity_right_after_the_timer_fires_shows_the_chrome', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      // The timer fires and the activity lands in the same tick: the hide is queued and React
+      // has not committed it when the move's handler runs, and the activity must still show the
+      // chrome. A synchronous act with a raw dispatch: the timer fires inside it, the move's
+      // handler runs before the act's flush commits the hide.
+      act(() => {
+        vi.advanceTimersByTime(CHROME_HIDE_MS)
+        h.frame.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 10, clientY: 20 }))
+      })
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'activity in the same tick as the hide was lost').toBeNull()
     } finally {
       vi.useRealTimers()
       h.restore()

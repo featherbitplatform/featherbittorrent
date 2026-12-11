@@ -26,7 +26,7 @@
  *
  * @module player/Player
  */
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { FocusEvent as ReactFocusEvent, KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import {
   Download,
@@ -656,19 +656,21 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
   // should auto-hide ... and reappear if you move your cursor"). `fullscreen` is whether the frame
   // is the fullscreen element, kept current by the `fullscreenchange` listener below;
   // `chromeHidden` is the hidden state itself; `chromeHovered` is the pointer over either chrome
-  // overlay; and `seekDragging` is a Seek drag in progress. The hide timer and the last pointer
-  // position are refs, not state: the timer is restarted from the activity handlers in place (a
-  // TV box, the pointer's rate - a move must not re-render the player), and a pointer move with
-  // unchanged coordinates is not activity.
+  // overlay; and `seekDragging` is a Seek drag in progress. The hide timer, the hidden state and
+  // the keep-conditions are mirrored into refs, because the timer outlives the renders around it:
+  // `timerRef` is the one handle (restarted in place from the activity handlers - a TV box, the
+  // pointer's rate - and cleared and re-armed by the effect, never overwritten while one runs);
+  // `chromeHiddenRef` is the hidden state as of the last write, so activity in the same tick as
+  // the hide sees it; `keepConditionsRef` is the keep-conditions as of the last commit, so the
+  // timer's callback re-checks them at fire time. The last pointer position is a ref too: a
+  // pointer move with unchanged coordinates is not activity.
   const [fullscreen, setFullscreen] = useState(false)
   const [chromeHidden, setChromeHidden] = useState(false)
   const [chromeHovered, setChromeHovered] = useState(false)
   const [seekDragging, setSeekDragging] = useState(false)
-  // The hide timer's handle. The effect owns it while the conditions run; `bumpActivity` restarts
-  // it in place. Null when no timer runs - which includes after one fired, not only while the
-  // conditions keep the chrome up.
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null)
+  const chromeHiddenRef = useRef(false)
   // The last control of the controls row that held the focus: ArrowDown from the Seek bar comes
   // back to it, and the Play control is the way back when none ever had it. Set on a focusin
   // inside the row (the controls row's `onFocus`).
@@ -1087,6 +1089,34 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
   // chosen: while a replacement plays, the sound is back and the notice has said its piece.
   const audioNotice = audioRetry !== null && audioRetry.selected === null && audioTrack !== null
 
+  // The keep-conditions, mirrored during commit: a layout effect runs before the passive effects
+  // and before any later event, so the timer's callback - whenever it fires - reads the
+  // conditions of the last commit, not the ones the timer was armed under.
+  const keepConditionsRef = useRef({ fullscreen, paused, menuOpen, seekDragging, chromeHovered, failed })
+  useLayoutEffect(() => {
+    keepConditionsRef.current = { fullscreen, paused, menuOpen, seekDragging, chromeHovered, failed }
+  }, [fullscreen, paused, menuOpen, seekDragging, chromeHovered, failed])
+
+  // Arm the hide timer: clear the one already in `timerRef` first - a `bumpActivity` timer armed
+  // between this render's commit and the effect (a continuous event's handler runs before the
+  // passive effect) would otherwise be orphaned, the ref moving to the new timer and nothing
+  // clearing the old one - and then arm. The callback re-checks the keep-conditions of the last
+  // commit at fire time: a timer that outlived its conditions - the straggler of an effect that
+  // early-returned, whose cleanup never ran - hides the chrome only while they still hold.
+  const armHideTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null
+      const keep = keepConditionsRef.current
+      if (!keep.fullscreen || keep.paused || keep.menuOpen || keep.seekDragging || keep.chromeHovered || keep.failed) return
+      chromeHiddenRef.current = true
+      setChromeHidden(true)
+    }, CHROME_HIDE_MS)
+  }, [])
+
   // The chrome's hide timer: one `setTimeout` in `timerRef`, restarted by every condition it
   // watches and by `bumpActivity` in place (a ref write, no re-render). While any condition says
   // the chrome must stay - windowed, paused, a menu open, a drag in progress, the pointer over the
@@ -1097,18 +1127,16 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
   // chrome hides.
   useEffect(() => {
     if (!fullscreen || paused || menuOpen || seekDragging || chromeHovered || failed) return
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null
-      setChromeHidden(true)
-    }, CHROME_HIDE_MS)
+    armHideTimer()
     return () => {
       if (timerRef.current !== null) {
         clearTimeout(timerRef.current)
         timerRef.current = null
       }
+      chromeHiddenRef.current = false
       setChromeHidden(false)
     }
-  }, [fullscreen, paused, menuOpen, seekDragging, chromeHovered, failed])
+  }, [armHideTimer, fullscreen, paused, menuOpen, seekDragging, chromeHovered, failed])
 
   function togglePlay(): void {
     const video = videoRef.current
@@ -1497,16 +1525,17 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
   // no timer to restart and nothing hidden to show: activity is nothing to do, and the player does
   // not re-render for it - a TV box, the pointer's rate. In fullscreen with the chrome shown,
   // activity only restarts the timer through the ref: no state change, no re-render. Only activity
-  // while the chrome is hidden sets state, to show it. The condition changes (a pause, a menu,
-  // fullscreen) arrive as the hide effect's dependencies and show the chrome the same way.
+  // while the chrome is hidden shows it, and it reads `chromeHiddenRef`, not the state: activity
+  // in the same tick as the hide - the timer fired, React has not committed the hidden state yet -
+  // sees the hide and shows the chrome again. The condition changes (a pause, a menu, fullscreen)
+  // arrive as the hide effect's dependencies and show the chrome the same way.
   function bumpActivity(): void {
     if (!fullscreen || paused || menuOpen || seekDragging || chromeHovered || failed) return
-    if (chromeHidden) setChromeHidden(false)
-    if (timerRef.current !== null) clearTimeout(timerRef.current)
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null
-      setChromeHidden(true)
-    }, CHROME_HIDE_MS)
+    if (chromeHiddenRef.current) {
+      chromeHiddenRef.current = false
+      setChromeHidden(false)
+    }
+    armHideTimer()
   }
 
   // A pointer move on the frame: activity only when the coordinates moved. Chrome fires a move with
