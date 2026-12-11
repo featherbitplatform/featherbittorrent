@@ -4,7 +4,9 @@
  * reaches the stylesheet; the fix is always a whitespace between the two. This test walks every
  * `.tsx` under `src` (the test files themselves included in neither direction: they hold no page
  * markup), finds every ``className={` `` template, and requires that the character before each
- * `${` and after each interpolation's closing `}` is whitespace or the template's own edge.
+ * `${` and after each interpolation's closing `}` is whitespace or the template's own edge. The
+ * walker itself lives in `classNamesGuard.ts`, so the two unit tests below can feed it source
+ * strings of their own and pin how it behaves on the shapes the tree does not hold.
  *
  * @module classNames.test
  */
@@ -12,6 +14,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
+import { gluedTemplates } from './classNamesGuard'
 
 /** The `web` directory: the assertion messages name files relative to it (`src/screens/...`). */
 const WEB_ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -31,76 +34,6 @@ function tsxFiles(dir: string): string[] {
   return found
 }
 
-/**
- * The templates of one source file that glue a class to an interpolation. A template runs from
- * ``className={` `` to the matching closing backtick; the walk tracks `${` and `}` depth, so
- * backticks and braces inside `${...}` do not end it, and quotes inside `${...}` keep their
- * braces out of the count. A template is glued when the character just before a `${` or just
- * after its closing `}` is neither whitespace nor the template's edge.
- */
-function gluedTemplates(source: string): string[] {
-  const glued: string[] = []
-  let at = source.indexOf('className={`')
-  while (at !== -1) {
-    const start = at + 'className={`'.length
-    let p = start
-    let depth = 0
-    let quote: string | null = null
-    let bad = false
-    while (p < source.length) {
-      const c = source[p]
-      if (c === '\\') {
-        p += 2
-        continue
-      }
-      if (depth === 0 && c === '`') {
-        break
-      }
-      if (depth > 0) {
-        if (quote !== null) {
-          if (c === quote) {
-            quote = null
-          }
-        } else if (c === "'" || c === '"') {
-          quote = c
-        } else if (c === '$' && source[p + 1] === '{') {
-          depth += 1
-          p += 2
-          continue
-        } else if (c === '{') {
-          depth += 1
-        } else if (c === '}') {
-          depth -= 1
-          if (depth === 0) {
-            // The character after the interpolation must be whitespace or the template's end.
-            const next = source[p + 1]
-            if (next !== undefined && next !== '`' && !/\s/.test(next)) {
-              bad = true
-            }
-          }
-        }
-        p += 1
-        continue
-      }
-      if (c === '$' && source[p + 1] === '{') {
-        // The character before the interpolation must be whitespace or the template's start.
-        if (p > start && !/\s/.test(source[p - 1])) {
-          bad = true
-        }
-        depth = 1
-        p += 2
-        continue
-      }
-      p += 1
-    }
-    if (bad) {
-      glued.push(source.slice(start, p))
-    }
-    at = source.indexOf('className={`', p)
-  }
-  return glued
-}
-
 it('no_class_is_glued_to_an_interpolation', () => {
   const problems: string[] = []
   for (const file of tsxFiles(SRC_ROOT).sort()) {
@@ -109,4 +42,25 @@ it('no_class_is_glued_to_an_interpolation', () => {
     }
   }
   expect(problems, problems.join('\n')).toEqual([])
+})
+
+it('an_apostrophe_in_a_nested_template_does_not_blind_the_walker', () => {
+  // The first template's interpolation holds a nested template with an apostrophe and an empty
+  // string, the shape that made the old walker open a quote that never closed and skip every
+  // template after it; the second is glued and must still be found.
+  const source = [
+    '<div className={`flex ${ok ? `Don\'t` : \'\'} p-4`} />',
+    '<div className={`flex p-6${x}`} />',
+  ].join('\n')
+  const glued = gluedTemplates(source)
+  expect(glued, 'the walker went blind after a nested template').toEqual(['flex p-6${x}'])
+})
+
+it('a_glued_class_is_reported_and_a_spaced_one_is_not', () => {
+  const source = [
+    '<div className={`flex p-6${x}`} />',
+    '<div className={`flex p-6 ${x}`} />',
+  ].join('\n')
+  const glued = gluedTemplates(source)
+  expect(glued, 'the walker misjudged a simple template').toEqual(['flex p-6${x}'])
 })
