@@ -11,7 +11,7 @@ import { toSource } from './time'
 import { positionKey } from './positions'
 import { installDialogShim } from '../dialog-shim'
 import { ConnectionContext, createConnection } from '../connection'
-import Player from './Player'
+import Player, { CHROME_HIDE_MS } from './Player'
 import { createDownloads, DesktopDownloadContext } from '../desktopDownload'
 import type { DesktopDownload, DownloadProgress } from '../desktopDownload'
 import { DesktopPlayerContext } from '../desktopPlayer'
@@ -4440,5 +4440,268 @@ describe('the desktop remux stream', () => {
       calls.some((call) => call.url.includes('token=')),
       'the desktop remux URL carried the token in its query',
     ).toBe(false)
+  })
+})
+
+/**
+ * What the fullscreen chrome tests start from: a remuxed player that has settled, the frame and
+ * its bottom chrome overlay, and the three moves a browser makes. `play` is the element's `play`
+ * event, the word the engine's listener reads for "playing" (the way the existing tests drive the
+ * play state). `enter` and `leave` put the frame in and out of fullscreen the way a browser does:
+ * `document.fullscreenElement` (stubbed with `Object.defineProperty`, starting null) plus the
+ * `fullscreenchange` event. `restore` takes the stub back off. The tests run everything on fake
+ * timers, so the chrome's own timer is scheduled on the clock they drive.
+ */
+async function mountChromePlayer(): Promise<{
+  dialog: HTMLDialogElement
+  video: HTMLVideoElement
+  frame: HTMLElement
+  bottom: HTMLElement
+  play(): void
+  enter(): void
+  leave(): void
+  restore(): void
+}> {
+  const t = await renderRemux()
+  const frame = t.container.querySelector('[data-player-frame]') as HTMLElement
+  const bottom = t.container.querySelector('[data-player-chrome="bottom"]') as HTMLElement
+  expect(frame, 'the player renders no [data-player-frame] element').not.toBeNull()
+  expect(bottom, 'the remuxed player renders no [data-player-chrome="bottom"] element').not.toBeNull()
+  Object.defineProperty(document, 'fullscreenElement', { value: null, configurable: true, writable: true })
+  const putFullscreen = (element: HTMLElement | null): void => {
+    Object.defineProperty(document, 'fullscreenElement', { value: element, configurable: true, writable: true })
+    act(() => {
+      document.dispatchEvent(new Event('fullscreenchange'))
+    })
+  }
+  return {
+    dialog: t.dialog,
+    video: t.video,
+    frame,
+    bottom,
+    play: (): void => {
+      act(() => {
+        t.video.dispatchEvent(new Event('play'))
+      })
+    },
+    enter: () => putFullscreen(frame),
+    leave: () => putFullscreen(null),
+    restore: () => {
+      delete (document as unknown as Record<string, unknown>).fullscreenElement
+    },
+  }
+}
+
+describe('the fullscreen chrome hides itself', () => {
+  /** Advance the fake clock inside an act scope: the chrome's timer is a fake timer, and its
+   *  `setChromeHidden` is an update that only the act scope flushes into the DOM. */
+  async function advance(ms: number): Promise<void> {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms)
+    })
+  }
+
+  it('fullscreen_chrome_hides_after_the_timeout_while_playing', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      expect(h.frame.getAttribute('data-fullscreen'), 'the frame did not report fullscreen').toBe('true')
+      await advance(CHROME_HIDE_MS - 1)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid before the timeout').toBeNull()
+      await advance(1)
+      expect(
+        h.frame.getAttribute('data-chrome-hidden'),
+        'the chrome is still shown after CHROME_HIDE_MS in fullscreen',
+      ).toBe('true')
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('windowed_chrome_never_hides', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid outside fullscreen').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('paused_chrome_never_hides', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.enter()
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid while paused').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('an_open_menu_keeps_the_chrome', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      fireEvent.click(screen.getByRole('button', { name: 'Audio' }))
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid under an open menu').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('moving_the_pointer_shows_the_chrome_again', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      await advance(CHROME_HIDE_MS)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      fireEvent.pointerMove(h.frame, { clientX: 10, clientY: 20 })
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'a pointer move did not bring the chrome back').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('a_pointer_event_with_unchanged_coordinates_is_not_activity', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      // The first move is the activity that starts the timer; the move at the same coordinates
+      // below must not restart it.
+      fireEvent.pointerMove(h.frame, { clientX: 100, clientY: 200 })
+      await advance(1_500)
+      fireEvent.pointerMove(h.frame, { clientX: 100, clientY: 200 })
+      await advance(CHROME_HIDE_MS - 1_500 - 1)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid before the timeout').toBeNull()
+      await advance(1)
+      expect(
+        h.frame.getAttribute('data-chrome-hidden'),
+        'a move with the same coordinates kept the chrome',
+      ).toBe('true')
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('a_key_press_shows_the_chrome_again', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      await advance(CHROME_HIDE_MS)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      fireEvent.keyDown(h.dialog, { key: 'q' })
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'a key press did not bring the chrome back').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('enter_on_hidden_chrome_shows_it_without_clicking', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      await advance(CHROME_HIDE_MS)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      const mute = screen.getByRole('button', { name: 'Mute' })
+      mute.focus()
+      // jsdom does not click a button on Enter by itself, so the prevention is what shows the
+      // Enter was swallowed: `fireEvent` answers false when the default was prevented.
+      const notPrevented = fireEvent.keyDown(mute, { key: 'Enter' })
+      expect(notPrevented, 'Enter on hidden chrome was not swallowed').toBe(false)
+      expect(
+        h.frame.getAttribute('data-chrome-hidden'),
+        'Enter on hidden chrome did not show the chrome',
+      ).toBeNull()
+      expect(h.video.muted, 'Enter on hidden chrome clicked the Mute button').toBe(false)
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('the_pointer_over_the_controls_keeps_them', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      fireEvent.pointerOver(h.bottom)
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid under the pointer').toBeNull()
+      // The pointer leaves: the chrome is no longer kept up, and it hides again.
+      fireEvent.pointerOut(h.bottom)
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(
+        h.frame.getAttribute('data-chrome-hidden'),
+        'the chrome did not hide again after the pointer left',
+      ).toBe('true')
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('leaving_fullscreen_shows_the_chrome', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      await advance(CHROME_HIDE_MS)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      h.leave()
+      expect(h.frame.getAttribute('data-fullscreen'), 'the frame still reports fullscreen').toBeNull()
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome stayed hidden after leaving fullscreen').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('the_seek_bar_has_its_own_row_in_fullscreen', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      const seek = screen.getByRole('slider', { name: 'Seek' }) as HTMLInputElement
+      const windowed = seek.className.split(' ')
+      expect(windowed, 'the seek bar had the full-row classes outside fullscreen').not.toContain('order-first')
+      expect(windowed, 'the seek bar had the full-row classes outside fullscreen').not.toContain('flex-none')
+      h.enter()
+      const fullscreen = seek.className.split(' ')
+      expect(fullscreen, 'the seek bar shares the row in fullscreen').toEqual(
+        expect.arrayContaining(['order-first', 'w-full', 'flex-none']),
+      )
+      h.leave()
+      expect(seek.className.split(' '), 'the seek bar kept the full-row classes after fullscreen').not.toContain(
+        'order-first',
+      )
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
   })
 })

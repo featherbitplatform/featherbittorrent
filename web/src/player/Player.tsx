@@ -13,10 +13,16 @@
  * and pause, the arrows for time and volume, `f` for fullscreen, `m` for mute, `a` for the next
  * audio, `c` for the next subtitle, and Escape for the way out.
  *
+ * In fullscreen the title and the controls become overlays over the video: they hide themselves
+ * after `CHROME_HIDE_MS` of playback with no activity and come back on a pointer move or any key,
+ * staying while the video is paused, while a menu is open or while the pointer is over them. The
+ * hiding is visual only: the hidden chrome stays in the accessibility tree, and a key press
+ * brings it back.
+ *
  * @module player/Player
  */
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import type { KeyboardEvent, ReactNode } from 'react'
+import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import {
   Download,
   ExternalLink,
@@ -177,6 +183,11 @@ function langOf(language: string | null): string {
 
 /** The seconds one nudge of the arrows moves the playhead. */
 const SEEK_STEP = 5
+/**
+ * How long the fullscreen chrome (the title and the controls) stays up with no activity before it
+ * hides itself; any activity shows it again and restarts the timer.
+ */
+export const CHROME_HIDE_MS = 3000
 /** The actions whose keys the native video's own controls take when they have the focus. */
 const NATIVE_CONTROL_ACTIONS: readonly string[] = ['Play or pause', 'Seek back', 'Seek forward', 'Volume up', 'Volume down']
 /** The fraction one nudge of the volume arrows moves the volume. */
@@ -582,6 +593,33 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
   // an autoplay the browser refuses leaves the Play control showing, the person's own choice.
   const autoPlayedRef = useRef(false)
 
+  // The fullscreen chrome's state (the owner's TV feedback: "the title and the player controls
+  // should auto-hide ... and reappear if you move your cursor"). `fullscreen` is whether the frame
+  // is the fullscreen element, kept current by the `fullscreenchange` listener below;
+  // `chromeHidden` is the hidden state itself; `activity` is the counter every activity bumps, and
+  // it is what restarts the hide timer; `chromeHovered` is the pointer over either chrome overlay;
+  // and `seekDragging` is a Seek drag in progress. The last pointer position is a ref: a pointer
+  // move with unchanged coordinates is not activity, and the position is read inside the handler
+  // only, never drawn.
+  const [fullscreen, setFullscreen] = useState(false)
+  const [chromeHidden, setChromeHidden] = useState(false)
+  const [activity, setActivity] = useState(0)
+  const [chromeHovered, setChromeHovered] = useState(false)
+  const [seekDragging, setSeekDragging] = useState(false)
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null)
+
+  // The frame's fullscreen state: the document's `fullscreenchange` keeps it current. The frame,
+  // not the dialog, is the element fullscreen is asked of (see `toggleFullscreen`).
+  useEffect(() => {
+    const onChange = (): void => {
+      setFullscreen(document.fullscreenElement === frameRef.current)
+    }
+    document.addEventListener('fullscreenchange', onChange)
+    return () => {
+      document.removeEventListener('fullscreenchange', onChange)
+    }
+  }, [frameRef])
+
   const offsetMs = probe?.time_offset_ms ?? 0
   const durationMs = probe?.duration_ms ?? null
   const durationSourceSec = durationMs === null ? 0 : durationMs / 1000
@@ -655,12 +693,17 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
       })
     }
     // A play or pause the viewer makes through the element's controls is their word for what they
-    // want: mark the open handled so the autoplay does not override it.
+    // want: mark the open handled so the autoplay does not override it. The play state is also the
+    // chrome's hide condition's: the native video's play state is the same `paused` state the
+    // remuxed player keeps, so the header hides while the native video plays and comes back when
+    // the viewer pauses it.
     const onPlay = (): void => {
       autoPlayedRef.current = true
+      setPaused(false)
     }
     const onPause = (): void => {
       autoPlayedRef.current = true
+      setPaused(true)
     }
     video.addEventListener('canplay', onCanPlay)
     video.addEventListener('play', onPlay)
@@ -978,6 +1021,22 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
   // chosen: while a replacement plays, the sound is back and the notice has said its piece.
   const audioNotice = audioRetry !== null && audioRetry.selected === null && audioTrack !== null
 
+  // The chrome's hide timer: one `setTimeout`, restarted by the activity counter and by every
+  // condition it watches. While any condition says the chrome must stay - windowed, paused, a menu
+  // open, a drag in progress, the pointer over the chrome, a failure up - no timer runs, and the
+  // cleanup of the previous run is what shows the chrome (a cleanup may set state, which the
+  // effect body may not): a condition change or an activity is the chrome showing at once and the
+  // timer running afresh. The timer's own callback is the one state only it can set: after
+  // `CHROME_HIDE_MS` with every condition holding and no activity, the chrome hides.
+  useEffect(() => {
+    if (!fullscreen || paused || menuOpen || seekDragging || chromeHovered || failed) return
+    const timer = setTimeout(() => setChromeHidden(true), CHROME_HIDE_MS)
+    return () => {
+      clearTimeout(timer)
+      setChromeHidden(false)
+    }
+  }, [activity, fullscreen, paused, menuOpen, seekDragging, chromeHovered, failed])
+
   function togglePlay(): void {
     const video = videoRef.current
     if (video === null || choice?.kind !== 'remux') return
@@ -1048,11 +1107,14 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
    */
   function startDrag(input: HTMLInputElement): void {
     draggingRef.current = true
+    // The drag is a condition of the chrome's hide timer: the controls stay up while it runs.
+    setSeekDragging(true)
     const finish = (): void => {
       window.removeEventListener('pointerup', finish)
       window.removeEventListener('pointercancel', finish)
       if (!draggingRef.current) return
       draggingRef.current = false
+      setSeekDragging(false)
       commitSeek(Number(input.value))
       setScrub(null)
     }
@@ -1259,6 +1321,35 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
     dialogRef.current = modalRef.current
   })
 
+  // One activity: the counter the hide timer's effect restarts on, and the cleanup of that effect
+  // is what shows the chrome at once. Pointer moves, pointer downs and every key in the dialog are
+  // the activities; the condition changes (a pause, a menu, fullscreen) arrive as the effect's own
+  // dependencies and show the chrome the same way.
+  function bumpActivity(): void {
+    setActivity((current) => current + 1)
+  }
+
+  // A pointer move on the frame: activity only when the coordinates moved. Chrome fires a move with
+  // unchanged coordinates when the layout under a still pointer changes, and that is not the
+  // person moving the cursor.
+  function onFramePointerMove(event: ReactPointerEvent<HTMLDivElement>): void {
+    const last = lastPointerRef.current
+    if (last !== null && last.x === event.clientX && last.y === event.clientY) return
+    lastPointerRef.current = { x: event.clientX, y: event.clientY }
+    bumpActivity()
+  }
+
+  // Enter on hidden chrome: the focus can sit on a control that is now invisible. The dialog
+  // answers the Enter in the capture phase - before the focused control and before the player's own
+  // key handling - so the invisible button is not clicked and the key only brings the chrome back.
+  // Every other key falls through to the handlers below, which show the chrome as well.
+  function onDialogKeyDownCapture(event: KeyboardEvent): void {
+    if (!chromeHidden || event.key !== 'Enter') return
+    event.preventDefault()
+    event.stopPropagation()
+    bumpActivity()
+  }
+
   function onDialogKey(event: KeyboardEvent): void {
     const target = event.target
     // A key a menu already answered (the ArrowDown that opens it, the arrows that move in it) is
@@ -1342,14 +1433,38 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
         dialogRef.current = node
       }}
       aria-label={`Play ${displaySafe(name)}`}
+      onKeyDownCapture={(event) => {
+        onDialogKeyDownCapture(event)
+      }}
       onKeyDown={(event) => {
+        // Every key in the dialog is activity: the chrome shows and its timer restarts.
+        bumpActivity()
         onDialogKey(event)
         onKeyDown(event)
       }}
       className={`${MODAL_CENTRED} flex h-[min(700px,calc(100dvh-48px))] w-[min(960px,calc(100vw-48px))] flex-col overflow-hidden rounded-overlay border border-rule bg-canvas text-body max-[640px]:h-dvh max-[640px]:w-full max-[640px]:rounded-none max-[640px]:border-0 max-[640px]:max-w-none max-[640px]:max-h-none max-[640px]:m-0`}
     >
-      <div ref={frameRef} data-player-frame className="flex min-h-0 flex-1 flex-col bg-canvas">
-        <div className="flex items-center justify-between gap-3 border-b border-ink-700 px-4 py-2.5">
+      <div
+        ref={frameRef}
+        data-player-frame
+        data-fullscreen={fullscreen ? 'true' : undefined}
+        data-chrome-hidden={chromeHidden ? 'true' : undefined}
+        onPointerMove={onFramePointerMove}
+        onPointerDown={bumpActivity}
+        className={`flex min-h-0 flex-1 flex-col bg-canvas ${fullscreen ? 'relative' : ''} ${
+          chromeHidden ? 'cursor-none' : ''
+        }`}
+      >
+        {/* The title: the top chrome overlay in fullscreen, the row it sits in every other layout.
+            The pointer over it keeps the chrome up, and it fades with the chrome when hidden. */}
+        <div
+          data-player-chrome="top"
+          onPointerEnter={() => setChromeHovered(true)}
+          onPointerLeave={() => setChromeHovered(false)}
+          className={`flex items-center justify-between gap-3 border-b border-ink-700 px-4 py-2.5 transition-opacity duration-200 motion-reduce:transition-none ${
+            fullscreen ? 'absolute inset-x-0 top-0 z-20 bg-canvas/85' : ''
+          } ${chromeHidden ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
+        >
           <span className="min-w-0 truncate text-[13px] text-strong">{displaySafe(name)}</span>
           <button
             type="button"
@@ -1462,92 +1577,109 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
                 </div>
               )}
             </div>
-            {audioNotice && (
-              <div role="status" aria-live="polite" className="border-t border-ink-700 px-4 py-2 text-[13px] text-muted">
-                {AUDIO_RETRY_COPY}
+            {/* The controls: the bottom chrome overlay in fullscreen, together with the audio
+                notice that sits directly above them, and the row they sit in every other layout.
+                The pointer over them keeps the chrome up, and they fade with it when it hides. */}
+            <div
+              data-player-chrome="bottom"
+              onPointerEnter={() => setChromeHovered(true)}
+              onPointerLeave={() => setChromeHovered(false)}
+              className={`transition-opacity duration-200 motion-reduce:transition-none ${
+                fullscreen ? 'absolute inset-x-0 bottom-0 z-20 bg-canvas/85' : ''
+              } ${chromeHidden ? 'opacity-0 pointer-events-none' : 'opacity-100'}`}
+            >
+              {audioNotice && (
+                <div role="status" aria-live="polite" className="border-t border-ink-700 px-4 py-2 text-[13px] text-muted">
+                  {AUDIO_RETRY_COPY}
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-2 border-t border-ink-700 px-3 py-2.5">
+                {/* The Seek bar gets its own full-width row above the other controls, on a phone
+                    and in fullscreen: sharing the row with the buttons and the volume slider
+                    squeezed it to ~30 px, so it could not be used. The time text and the buttons
+                    stay on the controls row. */}
+                <input
+                  type="range"
+                  aria-label="Seek"
+                  min={0}
+                  max={durationSourceSec}
+                  step={0.1}
+                  value={shownSec}
+                  aria-valuetext={`${clock(shownSec)} of ${clock(durationSourceSec)}`}
+                  onPointerDown={(event) => startDrag(event.currentTarget)}
+                  onChange={(event) => {
+                    const value = Number(event.target.value)
+                    // A drag shows the value and seeks on release; a key step seeks at once.
+                    if (draggingRef.current) setScrub(value)
+                    else commitSeek(value)
+                  }}
+                  className={`h-1.5 w-full shrink-0 cursor-pointer appearance-none rounded-full bg-ink-600 accent-accent ${
+                    fullscreen
+                      ? 'order-first flex-none'
+                      : 'flex-1 min-[641px]:w-auto min-[641px]:min-w-0 min-[641px]:shrink max-[640px]:order-first max-[640px]:flex-none'
+                  }`}
+                />
+                <span className="font-mono text-[12px] text-strong">
+                  {clock(shownSec)} / {clock(durationSourceSec)}
+                </span>
+                <IconButton label={paused ? 'Play' : 'Pause'} onClick={togglePlay}>
+                  {paused ? <Play className="h-4 w-4" aria-hidden="true" /> : <Pause className="h-4 w-4" aria-hidden="true" />}
+                </IconButton>
+                <IconButton label="Back 5 seconds" onClick={() => nudge(-SEEK_STEP)}>
+                  <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                </IconButton>
+                <IconButton label="Forward 5 seconds" onClick={() => nudge(SEEK_STEP)}>
+                  <RotateCw className="h-4 w-4" aria-hidden="true" />
+                </IconButton>
+                <IconButton
+                  label={muted ? 'Unmute' : 'Mute'}
+                  onClick={() => {
+                    const video = videoRef.current
+                    if (video !== null) video.muted = !video.muted
+                  }}
+                >
+                  {muted ? <VolumeX className="h-4 w-4" aria-hidden="true" /> : <Volume2 className="h-4 w-4" aria-hidden="true" />}
+                </IconButton>
+                <input
+                  type="range"
+                  aria-label="Volume"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={muted ? 0 : volume}
+                  onChange={(event) => {
+                    const video = videoRef.current
+                    if (video === null) return
+                    video.volume = Number(event.target.value)
+                    if (video.volume > 0 && video.muted) video.muted = false
+                  }}
+                  className="h-1.5 w-20 min-[420px]:w-24 max-[640px]:hidden cursor-pointer appearance-none rounded-full bg-ink-600 accent-accent"
+                />
+                {audioOptions.length > 0 && (
+                  <ChoiceMenu
+                    label="Audio"
+                    options={audioOptions}
+                    selected={playingAudioKey ?? ''}
+                    onChoose={chooseAudio}
+                    onMenuChange={setAudioMenuOpen}
+                  />
+                )}
+                {subtitleChoices.length > 0 && (
+                  <ChoiceMenu
+                    label="Subtitles"
+                    options={subtitleChoices}
+                    selected={subtitleKey}
+                    onChoose={setSubtitleKey}
+                    onMenuChange={setSubtitleMenuOpen}
+                  />
+                )}
+                <IconButton label="Fullscreen" onClick={toggleFullscreen}>
+                  <Maximize className="h-4 w-4" aria-hidden="true" />
+                </IconButton>
+                {/* When the file is playing, the way out to VLC or mpv sits with the other controls; when
+                    playback failed, the failure's own overlay offers it, so it is not drawn twice. */}
+                {!failed && openInPlayerControl()}
               </div>
-            )}
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-2 border-t border-ink-700 px-3 py-2.5">
-              {/* The Seek bar gets its own full-width row on a phone, above the other controls:
-                  sharing the row with the buttons and the volume slider squeezed it to ~30 px, so
-                  it could not be used. The time text and the buttons stay on the controls row. */}
-              <input
-                type="range"
-                aria-label="Seek"
-                min={0}
-                max={durationSourceSec}
-                step={0.1}
-                value={shownSec}
-                aria-valuetext={`${clock(shownSec)} of ${clock(durationSourceSec)}`}
-                onPointerDown={(event) => startDrag(event.currentTarget)}
-                onChange={(event) => {
-                  const value = Number(event.target.value)
-                  // A drag shows the value and seeks on release; a key step seeks at once.
-                  if (draggingRef.current) setScrub(value)
-                  else commitSeek(value)
-                }}
-                className="h-1.5 w-full shrink-0 min-[641px]:w-auto min-[641px]:min-w-0 min-[641px]:shrink flex-1 cursor-pointer appearance-none rounded-full bg-ink-600 accent-accent max-[640px]:order-first max-[640px]:flex-none"
-              />
-              <span className="font-mono text-[12px] text-strong">
-                {clock(shownSec)} / {clock(durationSourceSec)}
-              </span>
-              <IconButton label={paused ? 'Play' : 'Pause'} onClick={togglePlay}>
-                {paused ? <Play className="h-4 w-4" aria-hidden="true" /> : <Pause className="h-4 w-4" aria-hidden="true" />}
-              </IconButton>
-              <IconButton label="Back 5 seconds" onClick={() => nudge(-SEEK_STEP)}>
-                <RotateCcw className="h-4 w-4" aria-hidden="true" />
-              </IconButton>
-              <IconButton label="Forward 5 seconds" onClick={() => nudge(SEEK_STEP)}>
-                <RotateCw className="h-4 w-4" aria-hidden="true" />
-              </IconButton>
-              <IconButton
-                label={muted ? 'Unmute' : 'Mute'}
-                onClick={() => {
-                  const video = videoRef.current
-                  if (video !== null) video.muted = !video.muted
-                }}
-              >
-                {muted ? <VolumeX className="h-4 w-4" aria-hidden="true" /> : <Volume2 className="h-4 w-4" aria-hidden="true" />}
-              </IconButton>
-              <input
-                type="range"
-                aria-label="Volume"
-                min={0}
-                max={1}
-                step={0.05}
-                value={muted ? 0 : volume}
-                onChange={(event) => {
-                  const video = videoRef.current
-                  if (video === null) return
-                  video.volume = Number(event.target.value)
-                  if (video.volume > 0 && video.muted) video.muted = false
-                }}
-                className="h-1.5 w-20 min-[420px]:w-24 max-[640px]:hidden cursor-pointer appearance-none rounded-full bg-ink-600 accent-accent"
-              />
-              {audioOptions.length > 0 && (
-                <ChoiceMenu
-                  label="Audio"
-                  options={audioOptions}
-                  selected={playingAudioKey ?? ''}
-                  onChoose={chooseAudio}
-                  onMenuChange={setAudioMenuOpen}
-                />
-              )}
-              {subtitleChoices.length > 0 && (
-                <ChoiceMenu
-                  label="Subtitles"
-                  options={subtitleChoices}
-                  selected={subtitleKey}
-                  onChoose={setSubtitleKey}
-                  onMenuChange={setSubtitleMenuOpen}
-                />
-              )}
-              <IconButton label="Fullscreen" onClick={toggleFullscreen}>
-                <Maximize className="h-4 w-4" aria-hidden="true" />
-              </IconButton>
-              {/* When the file is playing, the way out to VLC or mpv sits with the other controls; when
-                  playback failed, the failure's own overlay offers it, so it is not drawn twice. */}
-              {!failed && openInPlayerControl()}
             </div>
           </>
         )}

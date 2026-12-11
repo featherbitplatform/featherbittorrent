@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The player in fullscreen hides its title and controls after three seconds of playback without input, and shows them again when the pointer moves or a key is pressed. ([#116](https://github.com/featherbitplatform/featherbittorrent/pull/116))
+
 ### Fixed
 
 - The Sign in card has its padding back: the labels, the fields and the button no longer touch the card's border. ([#116](https://github.com/featherbitplatform/featherbittorrent/pull/116))
