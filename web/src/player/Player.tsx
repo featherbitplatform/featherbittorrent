@@ -1602,6 +1602,8 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
       return
     }
     const target = event.target
+    // Under hidden chrome the first `ArrowDown` on a menu button only shows the chrome (the menu
+    // opens on the next press), on purpose.
     if (target instanceof HTMLElement && navigationTakes(target, event, frameRef.current)) {
       event.preventDefault()
       event.stopPropagation()

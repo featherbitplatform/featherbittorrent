@@ -193,8 +193,9 @@ fullscreen; `Escape` closes the player.
 Play and pause, the arrow-key seek, `a` and `c` work only for a remuxed file; the volume keys,
 `m` and `f` also work for a native file.
 
-Keys do nothing while an input, such as the `Seek` or `Volume` slider, has focus, except `Escape`,
-which still closes the player. While the `Audio` or `Subtitles` menu is open, the keys are the
+While an input, such as the `Seek` or `Volume` slider, has focus, the arrows still do work: they
+seek, change the volume, or move the focus between the controls. `Escape` still closes the player
+from any control. While the `Audio` or `Subtitles` menu is open, the keys are the
 menu's: the arrows move through its choices, `Enter` or `Space` picks one, and `Escape` closes
 only the menu, not the player. A press outside an open menu closes it too. For a native file, the
 browser's own controls keep `Space` and the arrow keys when they have focus.
