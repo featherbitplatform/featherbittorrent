@@ -240,6 +240,37 @@ function focusAlong(controls: HTMLElement[], from: number, step: 1 | -1): HTMLEl
   return null
 }
 
+/**
+ * Whether navigation takes this key on this element - the one answer both the capture handler
+ * (which swallows an arrow under hidden chrome) and `navigatePlayerControls` (which does the
+ * move) read, so the swallow and the walk cannot drift. True when the last input was a key, the
+ * element is one of the player's controls, and the table moves the focus or prevents for that key
+ * on that control. Not navigation's: any arrow in pointer mode, any arrow off the controls (the
+ * dialog, the video), the Seek bar's left and right (the seek shortcuts, in both modalities), the
+ * Volume slider's up and down (the slider's own), and anything on the native player or the
+ * unplayable screen, which have no Seek bar or controls row to move between.
+ */
+function navigationTakes(target: HTMLElement, event: { key: string }, frame: HTMLElement | null): boolean {
+  if (!lastInputWasKeyboard()) return false
+  if (!isPlayerControl(target, frame)) return false
+  if (!NAVIGATION_ACTIONS.some((action) => matches('Player controls', action, event))) return false
+  if (frame === null) return false
+  const seek = frame.querySelector<HTMLElement>('[data-player-row="seek"]')
+  const row = frame.querySelector<HTMLElement>('[data-player-row="controls"]')
+  // The native player and the unplayable screen have no Seek bar or controls row: nothing to move to.
+  if (seek === null || row === null) return false
+  if (target === frame.querySelector<HTMLElement>('[data-player-row="title"] button')) return true
+  if (target === seek) {
+    // Left and right on the Seek bar are the seek shortcuts, not the walk; up and down are.
+    return matches('Player controls', 'Row above', event) || matches('Player controls', 'Row below', event)
+  }
+  if (target === row.querySelector<HTMLElement>('input[aria-label="Volume"]')) {
+    // Up and down on the Volume slider are the slider's own; left and right are the walk.
+    return matches('Player controls', 'Next control', event) || matches('Player controls', 'Previous control', event)
+  }
+  return rowControls(row, seek).indexOf(target) !== -1
+}
+
 /** The seconds one nudge of the arrows moves the playhead. */
 const SEEK_STEP = 5
 /**
@@ -1181,20 +1212,19 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
    * The arrows as navigation, the owner's TV feedback: a remote has a D-pad and OK and no Tab,
    * so with the focus on one of the player's controls the arrows walk the controls instead of
    * seeking and changing the volume - left and right along the row, up to the Seek bar and then
-   * to the Close button, down to come back to the row. Returns whether the key was navigation's:
-   * a false answer leaves it to the shortcuts and to the browser's own range handling below.
+   * to the Close button, down to come back to the row. `navigationTakes` is the one answer this
+   * and the capture handler read for "would navigation take this key here"; a false answer leaves
+   * the key to the shortcuts and to the browser's own range handling below.
    */
   function navigatePlayerControls(target: HTMLElement, event: KeyboardEvent): boolean {
+    if (!navigationTakes(target, event, frameRef.current)) return false
     const frame = frameRef.current
     if (frame === null) return false
     const seek = frame.querySelector<HTMLElement>('[data-player-row="seek"]')
     const row = frame.querySelector<HTMLElement>('[data-player-row="controls"]')
     const close = frame.querySelector<HTMLElement>('[data-player-row="title"] button')
-    // The native player and the unplayable screen have no Seek bar or controls row: the table has
-    // nothing to move to, and the arrows stay the shortcuts they are.
     if (seek === null || row === null) return false
     const controls = rowControls(row, seek)
-    const volume = row.querySelector<HTMLElement>('input[aria-label="Volume"]')
     const forward = matches('Player controls', 'Next control', event)
     const backward = matches('Player controls', 'Previous control', event)
     const above = matches('Player controls', 'Row above', event)
@@ -1212,40 +1242,46 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
       return true
     }
     if (target === seek) {
+      // Left and right on the Seek bar never reach here: they are the seek shortcuts, handled in
+      // `onDialogKey` in both modalities. Up and down are navigation's.
       if (above) {
         close?.focus()
         event.preventDefault()
       } else if (below) {
-        // Back to the control the row last had the focus, or to Play when none ever did.
+        // Back to the control the row last had the focus. When it cannot take the focus any more
+        // - disabled or hidden since - the walk goes on to the Play control, and then to the
+        // first control of the row that can take it.
         const remembered = lastRowControlRef.current
-        const back =
-          remembered !== null && controls.includes(remembered)
-            ? remembered
-            : (controls.find(
-                (el) => el.getAttribute('aria-label') === 'Play' || el.getAttribute('aria-label') === 'Pause',
-              ) ??
-              controls[0] ??
-              null)
-        back?.focus()
+        const playControl = controls.find(
+          (el) => el.getAttribute('aria-label') === 'Play' || el.getAttribute('aria-label') === 'Pause',
+        )
+        const order: HTMLElement[] = []
+        if (remembered !== null && controls.includes(remembered)) order.push(remembered)
+        if (playControl !== undefined) order.push(playControl)
+        order.push(...controls)
+        const tried = new Set<HTMLElement>()
+        for (const el of order) {
+          if (tried.has(el)) continue
+          tried.add(el)
+          el.focus()
+          if (document.activeElement === el) break
+        }
         event.preventDefault()
       }
-      // Left and right on the Seek bar are the range input's own: they step and seek.
       return true
     }
     const index = controls.indexOf(target)
     if (index === -1) return false
     if (forward || backward) {
       const landed = focusAlong(controls, index, forward ? 1 : -1)
-      // No wrap: from the first control, left reaches the Seek bar, the row's way in.
-      if (landed === null && backward && index === 0) seek.focus()
+      // No wrap: a backward walk that lands nowhere has reached the start of the row, and the row
+      // is entered through the Seek bar - whether the first control took it or an earlier one is
+      // disabled or hidden.
+      if (landed === null && backward) seek.focus()
       // The prevention is what keeps the Volume slider - an input like the buttons - from stepping
       // its own value under an arrow that walks the focus instead.
       event.preventDefault()
       return true
-    }
-    if (target === volume) {
-      // Up and down on the Volume slider are the slider's own: it moves, the volume changes.
-      return false
     }
     if (above) {
       seek.focus()
@@ -1551,20 +1587,26 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
   // Enter on hidden chrome: the focus can sit on a control that is now invisible. The dialog
   // answers the Enter in the capture phase - before the focused control and before the player's own
   // key handling - so the invisible button is not clicked and the key only brings the chrome back.
-  // The four navigation arrows do the same thing there: an arrow that would navigate only shows
-  // the chrome, the focus does not move, and the volume and the seek keep their keys for when it
-  // is back. Every other key falls through to the handlers below, which show the chrome as well.
+  // An arrow does the same, but only when navigation would really take it: with the last input a
+  // key and the focus on one of the player's controls, on a key the table moves the focus or
+  // prevents for. Every other arrow - in pointer mode, off the controls, on the Seek bar's left
+  // and right, on the Volume slider's up and down - shows the chrome and does its normal job in
+  // the handlers below. `navigationTakes` is the one answer this and the walk read, so the two
+  // cannot drift.
   function onDialogKeyDownCapture(event: KeyboardEvent): void {
     if (!chromeHidden) return
-    if (
-      event.key !== 'Enter' &&
-      !NAVIGATION_ACTIONS.some((action) => matches('Player controls', action, event))
-    ) {
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      event.stopPropagation()
+      bumpActivity()
       return
     }
-    event.preventDefault()
-    event.stopPropagation()
-    bumpActivity()
+    const target = event.target
+    if (target instanceof HTMLElement && navigationTakes(target, event, frameRef.current)) {
+      event.preventDefault()
+      event.stopPropagation()
+      bumpActivity()
+    }
   }
 
   function onDialogKey(event: KeyboardEvent): void {
@@ -1582,17 +1624,27 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
     ) {
       return
     }
-    // The arrows walk the controls when the person drives with keys - a TV remote has a D-pad and
-    // OK, no Tab - and the focus is on one of the player's controls. With a pointer the arrows
-    // stay the shortcuts below, and so does every key from the dialog, the video or anywhere else.
+    // Left and right on the Seek bar are the 'Seek back' / 'Seek forward' shortcuts in both
+    // modalities: five seconds a press, which is what a remote's D-pad asks for - the range
+    // input's own step of 0.1 s is a tenth of that. Read through the 'Player' group, so a
+    // remapped seek key still seeks here, and under hidden chrome too.
+    const seekBack = matches('Player', 'Seek back', event)
+    const seekForward = matches('Player', 'Seek forward', event)
     if (
-      lastInputWasKeyboard() &&
-      target instanceof HTMLElement &&
-      isPlayerControl(target, frameRef.current) &&
-      NAVIGATION_ACTIONS.some((action) => matches('Player controls', action, event))
+      (seekBack || seekForward) &&
+      target instanceof HTMLInputElement &&
+      target === frameRef.current?.querySelector('[data-player-row="seek"]')
     ) {
-      if (navigatePlayerControls(target, event)) return
+      event.preventDefault()
+      nudge(seekForward ? SEEK_STEP : -SEEK_STEP)
+      return
     }
+    // The arrows walk the controls when the person drives with keys - a TV remote has a D-pad and
+    // OK, no Tab - and the focus is on one of the player's controls. `navigationTakes` is the one
+    // answer the capture handler reads too, so the swallow and the walk cannot drift. With a
+    // pointer the arrows stay the shortcuts below, and so does every key from the dialog, the
+    // video or anywhere else.
+    if (target instanceof HTMLElement && navigatePlayerControls(target, event)) return
     // A key from inside a range input or an open menu is the menu's, not the player's: an
     // `ArrowUp` on a listbox option moves the cursor, and the same key here would move the
     // volume. The menu's `role` on its items and its listbox names it either way.

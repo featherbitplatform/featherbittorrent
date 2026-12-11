@@ -31,12 +31,19 @@ import {
 } from './testing'
 import { FOCUSABLE_SELECTOR, MODAL_CENTRED } from '../modal'
 import { KEY_BINDINGS } from '../keys'
-import { setInputModalityForTest } from '../inputModality'
+import { lastInputWasKeyboard, setInputModalityForTest, watchInputModality } from '../inputModality'
 
 
 installDialogShim()
 
 afterEach(cleanup)
+
+// The player's arrows are the seek and volume shortcuts unless the page is in key navigation. The
+// default for every test here is the pointer's; the tests that walk the controls set the modality
+// themselves (`setInputModalityForTest`), and the one that drives the real watcher says so.
+beforeEach(() => {
+  setInputModalityForTest(false)
+})
 
 /**
  * The menu-fit hook reads the natural width of an open menu from its own rect
@@ -4475,10 +4482,13 @@ describe('the desktop remux stream', () => {
  * play state). `enter` and `leave` put the frame in and out of fullscreen the way a browser does:
  * `document.fullscreenElement` (stubbed with `Object.defineProperty`, starting null) plus the
  * `fullscreenchange` event. `restore` takes the stub back off. The tests run everything on fake
- * timers, so the chrome's own timer is scheduled on the clock they drive.
+ * timers, so the chrome's own timer is scheduled on the clock they drive. `probe` is the file the
+ * player is opened on; the default is the fixture's, and a test that needs a longer file (to seek
+ * by a whole step without the end clamping it) hands one in.
  */
 async function mountChromePlayer(
   wrap?: (player: ReactNode) => ReactNode,
+  probe: MediaProbe = PROBE,
 ): Promise<{
   dialog: HTMLDialogElement
   video: HTMLVideoElement
@@ -4489,7 +4499,7 @@ async function mountChromePlayer(
   leave(): void
   restore(): void
 }> {
-  const t = await renderRemux(PROBE, undefined, wrap)
+  const t = await renderRemux(probe, undefined, wrap)
   const frame = t.container.querySelector('[data-player-frame]') as HTMLElement
   const bottom = t.container.querySelector('[data-player-chrome="bottom"]') as HTMLElement
   expect(frame, 'the player renders no [data-player-frame] element').not.toBeNull()
@@ -5031,6 +5041,21 @@ describe('the player can be walked with a TV remote', () => {
     ).toBe(true)
   })
 
+  it('arrow_left_past_a_disabled_first_control_reaches_the_seek_bar', async () => {
+    await mountWalkedPlayer(true)
+    // A failed backward walk always means the start of the row, whether the first control took
+    // the focus or an earlier one is disabled or hidden: the walk ends at the Seek bar.
+    const play = button('Play')
+    play.disabled = true
+    const back = button('Back 5 seconds')
+    back.focus()
+    fireEvent.keyDown(back, { key: 'ArrowLeft' })
+    expect(
+      document.activeElement === slider('Seek'),
+      'ArrowLeft stopped before the Seek bar',
+    ).toBe(true)
+  })
+
   it('arrow_up_on_a_button_goes_to_the_seek_bar_and_leaves_the_volume_alone', async () => {
     const video = await mountWalkedPlayer(true)
     video.volume = 0.5
@@ -5068,6 +5093,22 @@ describe('the player can be walked with a TV remote', () => {
     ).toBe(true)
   })
 
+  it('arrow_down_from_the_seek_bar_skips_a_remembered_control_that_is_gone', async () => {
+    await mountWalkedPlayer(true)
+    // The remembered control can no longer take the focus - disabled or hidden since it held it:
+    // the walk goes on to the Play control, and then to the first control that can take it.
+    const mute = button('Mute')
+    mute.focus()
+    mute.disabled = true
+    const seek = slider('Seek')
+    seek.focus()
+    fireEvent.keyDown(seek, { key: 'ArrowDown' })
+    expect(
+      document.activeElement === button('Play'),
+      'ArrowDown from the Seek bar went nowhere',
+    ).toBe(true)
+  })
+
   it('arrow_up_from_the_seek_bar_reaches_close_and_does_not_seek', async () => {
     await mountWalkedPlayer(true)
     const seek = slider('Seek')
@@ -5080,12 +5121,27 @@ describe('the player can be walked with a TV remote', () => {
     ).toBe(true)
   })
 
-  it('arrows_left_and_right_on_the_seek_bar_are_left_to_the_range_input', async () => {
-    await mountWalkedPlayer(true)
+  it('arrows_left_and_right_on_the_seek_bar_seek_by_the_seek_step', async () => {
+    // A remote's D-pad: one press of right or left on the Seek bar moves the playhead a whole
+    // SEEK_STEP - five seconds - in both modalities. The range input's own step of 0.1 s is a
+    // tenth of what a press should move. The fixture's four-second file would clamp the step at
+    // the end of the file, so the test runs on a longer one.
+    setInputModalityForTest(true)
+    const longProbe = { ...PROBE, duration_ms: 60_000 }
+    const t = await renderRemux(longProbe)
+    const video = t.video
+    video.currentTime = 2
     const seek = slider('Seek')
     seek.focus()
-    expect(fireEvent.keyDown(seek, { key: 'ArrowLeft' }), 'the Seek bar lost its own arrow keys').toBe(true)
-    expect(fireEvent.keyDown(seek, { key: 'ArrowRight' }), 'the Seek bar lost its own arrow keys').toBe(true)
+    fireEvent.keyDown(seek, { key: 'ArrowRight' })
+    expect(video.currentTime - 2, 'the Seek bar did not seek by SEEK_STEP').toBe(5)
+    fireEvent.keyDown(seek, { key: 'ArrowLeft' })
+    expect(video.currentTime - 7, 'the Seek bar did not seek back by SEEK_STEP').toBe(-5)
+    // The same in pointer mode: the seek shortcuts are the mouse user's too.
+    setInputModalityForTest(false)
+    seek.focus()
+    fireEvent.keyDown(seek, { key: 'ArrowRight' })
+    expect(video.currentTime - 2, 'the Seek bar did not seek by SEEK_STEP for a mouse user').toBe(5)
   })
 
   it('arrows_left_and_right_on_the_volume_slider_move_the_focus', async () => {
@@ -5132,6 +5188,30 @@ describe('the player can be walked with a TV remote', () => {
     expect(document.activeElement === play, 'the pointer press moved the focus').toBe(true)
   })
 
+  it('after_a_click_the_arrows_stay_shortcuts_even_after_a_key_press', async () => {
+    // The owner's mouse case: click Mute, then press ArrowUp - the volume rises and the focus
+    // stays, right after the click. The real watcher runs here, as on the page: the click is a
+    // pointerdown, and the arrows that follow are keydowns the watcher sees through the document -
+    // and must not let them end pointer mode. Only Tab returns the page to key navigation.
+    const t = await renderRemux()
+    const video = t.video
+    video.volume = 0.5
+    const mute = button('Mute')
+    mute.focus()
+    const stop = watchInputModality()
+    try {
+      fireEvent.pointerDown(document.body)
+      expect(lastInputWasKeyboard(), 'the click did not put the page in pointer mode').toBe(false)
+      fireEvent.keyDown(mute, { key: 'ArrowUp' })
+      expect(video.volume, 'the first arrow after a click did not raise the volume').toBeGreaterThan(0.5)
+      fireEvent.keyDown(mute, { key: 'ArrowUp' })
+      expect(video.volume, 'the second arrow after a click did not raise the volume again').toBeGreaterThan(0.6)
+      expect(document.activeElement === mute, 'an arrow after a click moved the focus').toBe(true)
+    } finally {
+      stop()
+    }
+  })
+
   it('an_arrow_on_hidden_chrome_only_shows_it', async () => {
     setInputModalityForTest(true)
     const h = await mountChromePlayer()
@@ -5152,6 +5232,89 @@ describe('the player can be walked with a TV remote', () => {
         document.activeElement === mute,
         'an arrow moved the focus under hidden chrome',
       ).toBe(true)
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('a_mouse_users_arrow_on_hidden_chrome_still_seeks', async () => {
+    // The controller's Chrome finding: under hidden chrome every arrow was swallowed, whatever the
+    // modality, so a mouse user watching a film could not seek. The capture handler swallows an
+    // arrow only when navigation would really take it; in pointer mode it does not, and the arrow
+    // seeks by SEEK_STEP and shows the chrome.
+    setInputModalityForTest(false)
+    const h = await mountChromePlayer(undefined, { ...PROBE, duration_ms: 60_000 })
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CHROME_HIDE_MS)
+      })
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      h.video.currentTime = 2
+      const seek = slider('Seek')
+      seek.focus()
+      fireEvent.keyDown(seek, { key: 'ArrowRight' })
+      expect(h.video.currentTime - 2, 'an arrow was swallowed for a mouse user').toBe(5)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the arrow did not show the chrome').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('an_arrow_on_hidden_chrome_with_the_focus_on_the_video_still_acts', async () => {
+    // An arrow off the controls - the focus on the video - is navigation's not to take, in any
+    // modality: it seeks (the 'Seek forward' shortcut) and shows the chrome.
+    setInputModalityForTest(true)
+    const h = await mountChromePlayer(undefined, { ...PROBE, duration_ms: 60_000 })
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CHROME_HIDE_MS)
+      })
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      h.video.currentTime = 2
+      fireEvent.keyDown(h.video, { key: 'ArrowRight' })
+      expect(h.video.currentTime - 2, 'an arrow was swallowed off the controls').toBe(5)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the arrow did not show the chrome').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('volume_up_on_the_slider_under_hidden_chrome_still_changes_the_volume', async () => {
+    // Up and down on the Volume slider are the slider's own, under hidden chrome as everywhere:
+    // the key is not swallowed, it reaches the input, and the volume changes.
+    setInputModalityForTest(true)
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      const volume = slider('Volume')
+      // Put the volume off its maximum through the slider's own commit, the way a drag or the
+      // engine's own listener would: the player takes the value and the slider shows it.
+      fireEvent.input(volume, { target: { value: '0.5' } })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CHROME_HIDE_MS)
+      })
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      volume.focus()
+      const notPrevented = fireEvent.keyDown(volume, { key: 'ArrowUp' })
+      expect(notPrevented, 'the Volume slider lost its key under hidden chrome').toBe(true)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the arrow on the slider did not show the chrome').toBeNull()
+      // jsdom does not step a range input on a key the way Chrome does, so the test runs the step
+      // and the commit the browser would: the input moves by its `step` and the player takes the
+      // value. The volume rises.
+      volume.stepUp()
+      fireEvent.input(volume, { target: { value: volume.value } })
+      expect(h.video.volume, 'the Volume slider stopped changing the volume').toBeGreaterThan(0.5)
     } finally {
       vi.useRealTimers()
       h.restore()

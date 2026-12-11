@@ -202,9 +202,14 @@ browser's own controls keep `Space` and the arrow keys when they have focus.
 With a TV remote or the keyboard, the arrows walk the controls once one of them has the focus:
 left and right move along the controls row, and left on the first control reaches the `Seek` bar;
 up moves to the `Seek` bar and then to `Close player`; down comes back to the row. `Enter` or OK
-presses the focused control. Left and right on the `Seek` bar seek, and up and down on the
-`Volume` slider change the volume, as they always did. Every control shows a focus ring when it
-has the focus. With a mouse the arrows stay the seek and volume shortcuts above.
+presses the focused control. Left and right on the `Seek` bar seek five seconds per press, and up
+and down on the `Volume` slider change the volume, as they always did. Every control shows a focus
+ring when it has the focus.
+
+The arrows walk the controls only while the page is in key navigation. A TV remote, which never
+presses a pointer, is in that mode from its first press, and `Tab` brings the page back to it. A
+mouse click takes the arrows out of it: with a mouse the arrows stay the seek and volume shortcuts
+above, also right after clicking a control.
 
 ### Remembered position
 
