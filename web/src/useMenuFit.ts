@@ -13,16 +13,17 @@
  *
  * The measurement is two passes. The natural width is the content's own max-content width,
  * measured at left 0 and top 0 (an absolute box shrinks to fit the room its containing block
- * leaves, so the current placement would change what is measured), clamped between the minimum
- * and the maximum the caller names, and capped to the room's. The height is then measured at
- * that final width: a menu wider than the room wraps, and a wrapped menu is taller than the
- * unwrapped one.
+ * leaves, so the current placement would change what is measured) and rounded up to whole
+ * pixels (an integer `offsetWidth` would round down: 175.6 px would become 175, narrower than
+ * the text), clamped between the minimum and the maximum the caller names, and capped to the
+ * room's. The height is then measured at that final width: a menu wider than the room wraps,
+ * and a wrapped menu is taller than the unwrapped one.
  *
  * The room is measured live: a window resize, a change of fullscreen, and the option list
- * itself changing while the menu is open (a `ResizeObserver` on the menu) all re-measure it,
- * and every listener and the observer come down on close and unmount. The placement dies with
- * the open, so a reopen is hidden until it is measured again and never starts from the
- * previous placement.
+ * itself changing while the menu is open (a `ResizeObserver` and a `MutationObserver` on the
+ * menu) all re-measure it, and every listener and both observers come down on close and
+ * unmount. The placement dies with the open, so a reopen is hidden until it is measured again
+ * and never starts from the previous placement.
  *
  * @module useMenuFit
  */
@@ -143,10 +144,13 @@ export function useMenuFit(
     menu.style.minWidth = ''
     menu.style.maxWidth = 'none'
     menu.style.maxHeight = 'none'
-    // Pass 1: the content's own width. The width the menu will have is that, clamped between
-    // the minimum and the maximum the caller names, and capped to the room's (the bounds'
-    // width minus the margin on both sides).
-    const measuredWidth = menu.offsetWidth
+    // Pass 1: the content's own width, the max-content width. `offsetWidth` is an integer and
+    // would round a fractional width down: 175.6 px would become 175, narrower than the text,
+    // and the last word would wrap in a menu that never wrapped before. The rect's width is
+    // the fraction, and the whole-pixel width is its ceiling. The width the menu will have is
+    // that, clamped between the minimum and the maximum the caller names, and capped to the
+    // room's (the bounds' width minus the margin on both sides).
+    const measuredWidth = Math.ceil(menu.getBoundingClientRect().width)
     const naturalWidth = Math.min(
       Math.max(measuredWidth, preferMinWidth ?? 0),
       preferMaxWidth ?? Number.POSITIVE_INFINITY,
@@ -252,10 +256,21 @@ export function useMenuFit(
       observer = new ResizeObserver(remeasure)
       observer.observe(menu)
     }
+    // The option list changes under an open menu (a longer name, a track added): with the
+    // width fixed in px the menu's own size no longer moves when the row count stays the
+    // same, so the ResizeObserver stays quiet and the content's change is what wakes the hook.
+    // Attributes are not watched: the hook's own style writes are attributes, and they must
+    // not trigger it.
+    let contentObserver: MutationObserver | null = null
+    if (menu !== null && typeof MutationObserver !== 'undefined') {
+      contentObserver = new MutationObserver(remeasure)
+      contentObserver.observe(menu, { childList: true, subtree: true, characterData: true })
+    }
     return () => {
       window.removeEventListener('resize', remeasure)
       document.removeEventListener('fullscreenchange', remeasure)
       observer?.disconnect()
+      contentObserver?.disconnect()
     }
   }, [open, measure, menuRef])
 

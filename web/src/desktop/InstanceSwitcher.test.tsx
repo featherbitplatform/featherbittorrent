@@ -12,7 +12,36 @@ vi.mock('./bridge', () => ({ LOCAL_ID: 'local' }))
 
 import { InstanceSwitcher } from './InstanceSwitcher'
 
-afterEach(cleanup)
+/** The viewport the tests run in: jsdom reports 0 for the document element's client size, and
+ *  the menu needs the room a real window gives it. The originals are captured here and put
+ *  back after every test. */
+const documentElementOriginals = ['clientWidth', 'clientHeight'].map(
+  (name) =>
+    [name, Object.getOwnPropertyDescriptor(document.documentElement, name)] as const,
+)
+
+afterEach(() => {
+  cleanup()
+  for (const [name, original] of documentElementOriginals) {
+    if (original === undefined) {
+      delete (document.documentElement as unknown as Record<string, unknown>)[name]
+    } else {
+      Object.defineProperty(document.documentElement, name, original)
+    }
+  }
+})
+
+/** Stand in for the browser's viewport, so the menu has the room a real window gives it. */
+function stubViewport(): void {
+  Object.defineProperty(document.documentElement, 'clientWidth', {
+    configurable: true,
+    get: () => 1024,
+  })
+  Object.defineProperty(document.documentElement, 'clientHeight', {
+    configurable: true,
+    get: () => 768,
+  })
+}
 
 const ITEMS = [
   { id: 'nas', name: 'NAS', url: 'https://nas.example', saved_password: true },
@@ -55,4 +84,16 @@ it('the_open_menu_does_not_drag_the_window', () => {
   render(<InstanceSwitcher instances={ITEMS} current="local" onSwitch={vi.fn()} onManage={vi.fn()} />)
   fireEvent.click(screen.getByRole('button', { name: 'Instance: This computer' }))
   expect(screen.getByRole('menu').getAttribute('data-tauri-drag-region')).toBe('false')
+})
+
+it('the_instance_menu_is_288_px_wide_when_there_is_room', () => {
+  // The menu is the 288 px of the old `w-72` class, now the hook's: a fixed width both the
+  // minimum and the maximum of, so it is 288 px wide whenever there is room, and a narrower
+  // room shrinks it (the rows truncate inside whatever width it gets). jsdom reports 0 for the
+  // viewport, so the test stands in for the browser's 1024 by 768.
+  stubViewport()
+  render(<InstanceSwitcher instances={ITEMS} current="local" onSwitch={vi.fn()} onManage={vi.fn()} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Instance: This computer' }))
+  const menu = screen.getByRole('menu')
+  expect(menu.style.width, 'the instance menu lost its width').toBe('288px')
 })

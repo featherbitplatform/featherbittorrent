@@ -4,13 +4,14 @@
  * so every rect, every natural size and the viewport itself are given by the test, the way the
  * brief says. The rules it checks: the placement is relative to the wrapper (the menu is
  * `position: absolute` inside it, never `position: fixed`); a clipping ancestor bounds the
- * menu; the menu is measured again when the window resizes or fullscreen changes; the menu is
- * placed and visible before the open's effects run (opening is a discrete update, React
- * flushes the passive effects of that commit before it renders the placement, and Chrome
- * refuses to focus a hidden element); a reopened menu is hidden until it is measured again;
- * the height is measured at the width the menu will have; the minimum width never beats the
- * room and a long option never widens the menu past its own maximum; and closing takes the
- * listeners and the observer down.
+ * menu; the menu is measured again when the window resizes, fullscreen changes, or its own
+ * options change; a fractional natural width is rounded up to whole pixels; the menu is placed
+ * and visible before the open's effects run (opening is a discrete update, React flushes the
+ * passive effects of that commit before it renders the placement, and Chrome refuses to focus
+ * a hidden element); a reopened menu is hidden until it is measured again; the height is
+ * measured at the width the menu will have; the minimum width never beats the room and a long
+ * option never widens the menu past its own maximum; and closing takes the listeners and both
+ * observers down.
  *
  * Every stub the file puts on `HTMLElement.prototype` or on the document element is captured
  * before it goes on and restored after the test, so a test's own stub of one of them (the
@@ -84,9 +85,10 @@ function captureAndStub(
 }
 
 /** Put every captured original back (an absent original means the stub was an own property:
- *  it comes off by deletion, and the prototype chain answers again). */
+ *  it comes off by deletion, and the prototype chain answers again). The walk runs in reverse:
+ *  a property stubbed twice in one test goes back to the original, not to the first stub. */
 function restore(): void {
-  for (const [target, name, descriptor] of captured) {
+  for (const [target, name, descriptor] of [...captured].reverse()) {
     if (descriptor === undefined) {
       delete (target as Record<string, unknown>)[name]
     } else {
@@ -104,7 +106,9 @@ beforeEach(() => {
   // the viewport the hook bounds the menu with, and an element's own size comes from the
   // `data-natural-width` / `data-natural-height` attributes a test gives it. The vertical
   // border (`offsetHeight - clientHeight`) is zero in these stubs, so the natural height is
-  // the `scrollHeight` the hook reads.
+  // the `scrollHeight` the hook reads. The natural width comes from the menu's own rect: the
+  // prototype getter below answers from the `data-rect-width` attribute, and the elements a
+  // test stubs with `stubRect` keep their own rect (an own property shadows the prototype).
   captureAndStub(document.documentElement, 'clientWidth', {
     configurable: true,
     get: () => viewport.right - viewport.left,
@@ -112,6 +116,13 @@ beforeEach(() => {
   captureAndStub(document.documentElement, 'clientHeight', {
     configurable: true,
     get: () => viewport.bottom - viewport.top,
+  })
+  captureAndStub(HTMLElement.prototype, 'getBoundingClientRect', {
+    configurable: true,
+    writable: true,
+    value(this: HTMLElement): DOMRect {
+      return toRect({ left: 0, top: 0, right: Number(this.dataset.rectWidth ?? 0), bottom: 0 })
+    },
   })
   captureAndStub(HTMLElement.prototype, 'offsetWidth', {
     configurable: true,
@@ -161,7 +172,7 @@ const recorded: Recorded[] = []
  * menu's containing box), the anchor button inside it (clicking it opens and closes the menu,
  * the way a real button does: a discrete event, the way Chrome gets one), and the menu itself
  * while open. The menu's natural size comes from the `data-natural-width` /
- * `data-natural-height` attributes.
+ * `data-natural-height` attributes, and its measured rect width from `data-rect-width`.
  */
 function Harness({
   clipping = false,
@@ -214,6 +225,7 @@ function Harness({
             data-testid="menu"
             data-natural-width={String(natural.width)}
             data-natural-height={String(natural.height)}
+            data-rect-width={String(natural.width)}
             style={style}
           >
             menu
@@ -409,9 +421,43 @@ describe('useMenuFit', () => {
     expect(menu.style.left, 'the menu was not measured again on fullscreenchange').toBe('616px')
   })
 
+  it('the_menu_is_measured_again_when_its_options_change', async () => {
+    render(<Harness />)
+    const wrapper: Stub = { left: 100, top: 200, right: 400, bottom: 240 }
+    const anchor: Stub = { left: 120, top: 220, right: 200, bottom: 240 }
+    stubRect(screen.getByTestId('wrapper'), wrapper)
+    stubRect(screen.getByTestId('anchor'), anchor)
+    fireEvent.click(screen.getByTestId('anchor'))
+    const menu = screen.getByTestId('menu')
+    expect(menu.style.left, 'the menu was not placed before its options changed').toBe('20px')
+    // The options change to longer names and the button moves to the right edge. The width is
+    // fixed in px, so the menu's own size does not move with the option list and the
+    // ResizeObserver stays quiet: the content's change is what wakes the hook. The menu is
+    // measured again and moves with the button, clamped to the room's right end (716, i.e. 616
+    // relative to the wrapper at left 100).
+    anchor.left = 900
+    anchor.right = 980
+    await act(async () => {
+      menu.appendChild(document.createElement('li'))
+    })
+    expect(menu.style.left, 'a changed option list was not measured again').toBe('616px')
+  })
+
+  it('a_fractional_natural_width_is_rounded_up', () => {
+    // A max-content width of 175.6 px: the whole-pixel width is its ceiling, 176. Rounding it
+    // down (as an integer `offsetWidth` does) would make the menu narrower than the text, and
+    // the last word would wrap in a menu that never wrapped before.
+    render(<Harness natural={{ width: 175.6, height: 120 }} />)
+    stubRect(screen.getByTestId('wrapper'), { left: 100, top: 200, right: 400, bottom: 240 })
+    stubRect(screen.getByTestId('anchor'), { left: 120, top: 220, right: 200, bottom: 240 })
+    fireEvent.click(screen.getByTestId('anchor'))
+    const menu = screen.getByTestId('menu')
+    expect(menu.style.width, 'the natural width was rounded down').toBe('176px')
+  })
+
   it('closing_removes_the_listeners_and_the_observer', () => {
-    // jsdom has no `ResizeObserver`: the stand-in records what it watches and whether it was
-    // taken down, so the hook's observer is observable.
+    // jsdom has no `ResizeObserver`: the stand-ins record what they watch, with what options,
+    // and whether they were taken down, so the hook's observers are observable.
     const observers: FakeResizeObserver[] = []
     class FakeResizeObserver {
       readonly observed: HTMLElement[] = []
@@ -430,7 +476,28 @@ describe('useMenuFit', () => {
         observers.push(this)
       }
     }
+    const contentObservers: FakeMutationObserver[] = []
+    class FakeMutationObserver {
+      readonly observed: HTMLElement[] = []
+      options: MutationObserverInit | undefined
+      disconnected = false
+      observe(element: HTMLElement, options?: MutationObserverInit): void {
+        this.observed.push(element)
+        this.options = options
+      }
+      disconnect(): void {
+        this.disconnected = true
+      }
+      takeRecords(): MutationRecord[] {
+        return []
+      }
+      constructor(callback: MutationCallback) {
+        void callback
+        contentObservers.push(this)
+      }
+    }
     vi.stubGlobal('ResizeObserver', FakeResizeObserver)
+    vi.stubGlobal('MutationObserver', FakeMutationObserver)
     const addWindow = vi.spyOn(window, 'addEventListener')
     const removeWindow = vi.spyOn(window, 'removeEventListener')
     const addDocument = vi.spyOn(document, 'addEventListener')
@@ -442,25 +509,41 @@ describe('useMenuFit', () => {
     const menu = screen.getByTestId('menu')
     expect(observers.length, 'the hook made no ResizeObserver').toBe(1)
     expect(observers[0]?.observed, 'the observer does not watch the menu').toEqual([menu])
-    expect(
-      addWindow.mock.calls.some(([type]) => type === 'resize'),
-      'the hook did not listen to the window resize',
-    ).toBe(true)
-    expect(
-      addDocument.mock.calls.some(([type]) => type === 'fullscreenchange'),
-      'the hook did not listen to fullscreenchange',
-    ).toBe(true)
-    // Close: every listener and the observer come down.
+    expect(contentObservers.length, 'the hook made no MutationObserver').toBe(1)
+    expect(contentObservers[0]?.observed, 'the content observer does not watch the menu').toEqual([
+      menu,
+    ])
+    // Attributes are not watched: the hook's own style writes are attributes, and they must
+    // not wake the observer.
+    expect(contentObservers[0]?.options, 'the content observer watches the wrong changes').toEqual({
+      childList: true,
+      subtree: true,
+      characterData: true,
+    })
+    const resizeHandler = addWindow.mock.calls.find(([type]) => type === 'resize')?.[1]
+    expect(resizeHandler, 'the hook did not listen to the window resize').toBeInstanceOf(Function)
+    const fullscreenHandler = addDocument.mock.calls.find(
+      ([type]) => type === 'fullscreenchange',
+    )?.[1]
+    expect(fullscreenHandler, 'the hook did not listen to fullscreenchange').toBeInstanceOf(Function)
+    // Close: every listener and both observers come down, the same handlers taken off.
     fireEvent.click(screen.getByTestId('anchor'))
     expect(screen.queryByTestId('menu'), 'the close did not close the menu').toBeNull()
     expect(
-      removeWindow.mock.calls.some(([type]) => type === 'resize'),
+      removeWindow.mock.calls.some(
+        ([type, handler]) => type === 'resize' && handler === resizeHandler,
+      ),
       'closing left the window resize listener on',
     ).toBe(true)
     expect(
-      removeDocument.mock.calls.some(([type]) => type === 'fullscreenchange'),
+      removeDocument.mock.calls.some(
+        ([type, handler]) => type === 'fullscreenchange' && handler === fullscreenHandler,
+      ),
       'closing left the fullscreenchange listener on',
     ).toBe(true)
     expect(observers[0]?.disconnected, 'closing left the observer running').toBe(true)
+    expect(contentObservers[0]?.disconnected, 'closing left the content observer running').toBe(
+      true,
+    )
   })
 })

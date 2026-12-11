@@ -37,18 +37,22 @@ installDialogShim()
 afterEach(cleanup)
 
 /**
- * The menu-fit hook reads the natural size of an open menu from `offsetWidth` and the scroll
- * metrics, and jsdom lays out nothing: it reports 0 for all of them. The getters the
- * `beforeEach` below puts on stand in for the laid-out size: an element reports the size a test
- * gave it through its `data-natural-width` / `data-natural-height` attributes, or the fixture
- * sizes a test armed below, and every other element reports 0, which is what jsdom reports
- * anyway. The vertical border (`offsetHeight - clientHeight`) is zero in these stubs, so the
- * natural height the hook reads is the `scrollHeight`.
+ * The menu-fit hook reads the natural width of an open menu from its own rect
+ * (`getBoundingClientRect().width`, the fraction an integer `offsetWidth` would round away)
+ * and its natural height from the scroll metrics, and jsdom lays out nothing: it reports 0 for
+ * all of them. The getters the `beforeEach` below puts on stand in for the laid-out size: an
+ * element reports the size a test gave it through its `data-natural-width` /
+ * `data-natural-height` attributes, or the fixture sizes a test armed below, and every other
+ * element reports 0, which is what jsdom reports anyway. The vertical border
+ * (`offsetHeight - clientHeight`) is zero in these stubs, so the natural height the hook reads
+ * is the `scrollHeight`. The menu's rect width comes from `data-rect-width` or the fixture's
+ * armed width; the elements a test stubs with `stubRect` keep their own rect.
  *
  * Every stub goes on over a captured original and comes off after the test (`restoreLayout`
- * in the `afterEach` below), so a test's own stub of one of them cannot leak into the next.
- * The document element's client size is stood in for the same way: the viewport the hook
- * bounds the menu with, 1024 by 768, which jsdom otherwise reports as 0.
+ * in the `afterEach` below, which walks the captures in reverse), so a test's own stub of one
+ * of them cannot leak into the next. The document element's client size is stood in for the
+ * same way: the viewport the hook bounds the menu with, 1024 by 768, which jsdom otherwise
+ * reports as 0.
  */
 let menuNaturalWidth = 0
 let menuNaturalHeight = 0
@@ -62,9 +66,10 @@ function captureLayout(target: object, name: string, descriptor: PropertyDescrip
 }
 
 /** Put every captured original back (an absent original means the stub was an own property:
- *  it comes off by deletion, and the prototype chain answers again). */
+ *  it comes off by deletion, and the prototype chain answers again). The walk runs in reverse:
+ *  a property stubbed twice in one test goes back to the original, not to the first stub. */
 function restoreLayout(): void {
-  for (const [target, name, descriptor] of layoutCaptured) {
+  for (const [target, name, descriptor] of [...layoutCaptured].reverse()) {
     if (descriptor === undefined) {
       delete (target as Record<string, unknown>)[name]
     } else {
@@ -74,37 +79,45 @@ function restoreLayout(): void {
   layoutCaptured = []
 }
 
+/** The whole `DOMRect` of a stub: every field, so the hook reads it as Chrome's. */
+function rectOf(stub: {
+  left: number
+  top: number
+  right: number
+  bottom: number
+}): DOMRect {
+  const rect = {
+    left: stub.left,
+    top: stub.top,
+    right: stub.right,
+    bottom: stub.bottom,
+    x: stub.left,
+    y: stub.top,
+    width: stub.right - stub.left,
+    height: stub.bottom - stub.top,
+    toJSON(): Record<string, number> {
+      return {
+        left: stub.left,
+        top: stub.top,
+        right: stub.right,
+        bottom: stub.bottom,
+        x: stub.left,
+        y: stub.top,
+        width: stub.right - stub.left,
+        height: stub.bottom - stub.top,
+      }
+    },
+  }
+  return rect as DOMRect
+}
+
 /** The rect a test gives an element: jsdom lays out nothing, so every rect is zero unless a
  *  test stands in for the one Chrome would compute. The closure reads the stub object. */
 function stubRect(
   element: HTMLElement,
   stub: { left: number; top: number; right: number; bottom: number },
 ): void {
-  element.getBoundingClientRect = (): DOMRect => {
-    const rect = {
-      left: stub.left,
-      top: stub.top,
-      right: stub.right,
-      bottom: stub.bottom,
-      x: stub.left,
-      y: stub.top,
-      width: stub.right - stub.left,
-      height: stub.bottom - stub.top,
-      toJSON(): Record<string, number> {
-        return {
-          left: stub.left,
-          top: stub.top,
-          right: stub.right,
-          bottom: stub.bottom,
-          x: stub.left,
-          y: stub.top,
-          width: stub.right - stub.left,
-          height: stub.bottom - stub.top,
-        }
-      },
-    }
-    return rect as DOMRect
-  }
+  element.getBoundingClientRect = (): DOMRect => rectOf(stub)
 }
 
 // jsdom's `URL.createObjectURL` takes a `Blob` and will not take a `MediaSource`, so the engine's
@@ -124,6 +137,14 @@ beforeEach(() => {
   mediaSources.length = 0
   menuNaturalWidth = 0
   menuNaturalHeight = 0
+  captureLayout(HTMLElement.prototype, 'getBoundingClientRect', {
+    configurable: true,
+    writable: true,
+    value(this: HTMLElement): DOMRect {
+      const width = Number(this.getAttribute('data-rect-width') ?? menuNaturalWidth)
+      return rectOf({ left: 0, top: 0, right: width, bottom: 0 })
+    },
+  })
   captureLayout(HTMLElement.prototype, 'offsetWidth', {
     configurable: true,
     get(this: HTMLElement): number {

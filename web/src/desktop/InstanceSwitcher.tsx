@@ -40,12 +40,15 @@ export function InstanceSwitcher({ instances, current, onSwitch, onManage }: Ins
   const connected = ordered.find((item) => item.id === current)
 
   // The menu measures the room around its button: it opens below, its left edge on the
-  // button's, and it shrinks to the width the room has. The hook measures the menu's own
-  // content as its natural width (`w-72` stands by until the measurement places it), and the
-  // rows truncate inside whatever width the menu gets.
+  // button's, and it shrinks to the width the room has. Its width is the 288 px of the old
+  // `w-72` class, now the hook's: fixed from both sides (`minWidth` and `maxWidth` are both
+  // 288), so the menu is 288 px wide whenever there is room, and a narrower room shrinks it
+  // (the rows truncate inside whatever width the menu gets).
   const menuStyle = useMenuFit(open, root, buttonRef, menuRef, {
     side: 'below',
     align: 'start',
+    minWidth: 288,
+    maxWidth: 288,
   })
 
   // A click anywhere else, or Escape, closes the menu.
@@ -95,7 +98,7 @@ export function InstanceSwitcher({ instances, current, onSwitch, onManage }: Ins
           // the open menu is not part of the bar, so pressing its padding or separator must not drag.
           data-tauri-drag-region="false"
           style={menuStyle}
-          className="absolute z-50 flex w-72 flex-col gap-0.5 overflow-auto rounded-overlay border border-rule bg-raised p-1 shadow-lg"
+          className="absolute z-50 flex flex-col gap-0.5 overflow-auto rounded-overlay border border-rule bg-raised p-1 shadow-lg"
         >
           {ordered.map((item) => (
             <button
