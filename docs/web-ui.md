@@ -176,6 +176,13 @@ The remuxed player shows the following controls by their exact labels:
 `Audio` appears whenever the file has at least one audio track. `Subtitles` always appears and
 always includes `Off`.
 
+In fullscreen the title and the controls fade out after three seconds of playback with no input,
+and come back on a pointer move, a pointer press or any key. They stay while the video is paused,
+while a menu is open and while the pointer is over them. When they are hidden, `Enter` only brings
+them back: the control that has focus is not activated. With a file the browser plays on its own,
+the browser hides its own controls and only the title is ours to hide: it fades out and comes back
+the same way.
+
 ### Keys
 
 `Space` or `k` toggles play and pause; `ArrowLeft` or `ArrowRight` moves the playhead 5 seconds
@@ -186,11 +193,24 @@ fullscreen; `Escape` closes the player.
 Play and pause, the arrow-key seek, `a` and `c` work only for a remuxed file; the volume keys,
 `m` and `f` also work for a native file.
 
-Keys do nothing while an input, such as the `Seek` or `Volume` slider, has focus, except `Escape`,
-which still closes the player. While the `Audio` or `Subtitles` menu is open, the keys are the
+While an input, such as the `Seek` or `Volume` slider, has focus, the arrows still do work: they
+seek, change the volume, or move the focus between the controls. `Escape` still closes the player
+from any control. While the `Audio` or `Subtitles` menu is open, the keys are the
 menu's: the arrows move through its choices, `Enter` or `Space` picks one, and `Escape` closes
 only the menu, not the player. A press outside an open menu closes it too. For a native file, the
 browser's own controls keep `Space` and the arrow keys when they have focus.
+
+With a TV remote or the keyboard, the arrows walk the controls once one of them has the focus:
+left and right move along the controls row, and left on the first control reaches the `Seek` bar;
+up moves to the `Seek` bar and then to `Close player`; down comes back to the row. `Enter` or OK
+presses the focused control. Left and right on the `Seek` bar seek five seconds per press, and up
+and down on the `Volume` slider change the volume, as they always did. Every control shows a focus
+ring when it has the focus.
+
+The arrows walk the controls only while the page is in key navigation. A TV remote, which never
+presses a pointer, is in that mode from its first press, and `Tab` brings the page back to it. A
+mouse click takes the arrows out of it: with a mouse the arrows stay the seek and volume shortcuts
+above, also right after clicking a control.
 
 ### Remembered position
 
@@ -460,6 +480,13 @@ row waits for the next key you press, a key another action in the group holds is
 - Mute or unmute: `M`
 - Next audio track: `A`
 - Next subtitle track: `C`
+
+**Player controls**
+
+- Next control: `→`
+- Previous control: `←`
+- Row above: `↑`
+- Row below: `↓`
 
 **Torrent list**
 

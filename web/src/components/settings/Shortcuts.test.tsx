@@ -31,12 +31,18 @@ describe('the Shortcuts section', () => {
         `${binding.action} is not listed`,
       ).toBe(true)
     }
-    for (const where of ['Player', 'Torrent list', 'Detail tabs', 'Menus', 'Dialogs']) {
+    for (const where of ['Player', 'Player controls', 'Torrent list', 'Detail tabs', 'Menus', 'Dialogs']) {
       expect(
         Array.from(container.querySelectorAll('h3')).some((heading) => heading.textContent === where),
         `no group heading for ${where}`,
       ).toBe(true)
     }
+    // The Player controls group is drawn right after the Player ones: the order the shortcut list
+    // and the desktop app's editable list share.
+    expect(
+      Array.from(container.querySelectorAll('h3')).map((heading) => heading.textContent),
+      'the groups are not drawn with Player controls after Player',
+    ).toEqual(['Player', 'Player controls', 'Torrent list', 'Detail tabs', 'Menus', 'Dialogs'])
     expect(container.textContent?.includes('For a keyboard.'), 'the note showed on a wide screen').toBe(false)
   })
 

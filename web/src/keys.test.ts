@@ -21,6 +21,22 @@ describe('the key list', () => {
       expect(binding.keys.length > 0 && binding.action.length > 0, `${id} is empty`).toBe(true)
     }
   })
+
+  it('the_player_controls_group_is_listed', () => {
+    const group = KEY_BINDINGS.filter((binding) => binding.where === 'Player controls')
+    expect(
+      group.map((binding) => `${binding.action}=${binding.keys.join(',')}`),
+      'the Player controls group is not listed with its four bindings',
+    ).toEqual(['Next control=ArrowRight', 'Previous control=ArrowLeft', 'Row above=ArrowUp', 'Row below=ArrowDown'])
+    expect(matches('Player controls', 'Next control', { key: 'ArrowRight' }), 'ArrowRight does not navigate').toBe(true)
+    expect(matches('Player controls', 'Previous control', { key: 'ArrowLeft' }), 'ArrowLeft does not navigate').toBe(true)
+    expect(matches('Player controls', 'Row above', { key: 'ArrowUp' }), 'ArrowUp does not navigate').toBe(true)
+    expect(matches('Player controls', 'Row below', { key: 'ArrowDown' }), 'ArrowDown does not navigate').toBe(true)
+    // The group sits after the Player ones: the Settings list draws the groups in that order.
+    const lastPlayer = KEY_BINDINGS.map((binding) => binding.where === 'Player').lastIndexOf(true)
+    const firstControls = KEY_BINDINGS.findIndex((binding) => binding.where === 'Player controls')
+    expect(firstControls > lastPlayer, 'the Player controls group is not after the Player ones').toBe(true)
+  })
 })
 
 describe('overrides', () => {
