@@ -11,7 +11,7 @@
 export interface KeyBinding {
   keys: string[]
   action: string
-  where: 'Player' | 'Torrent list' | 'Detail tabs' | 'Menus' | 'Dialogs'
+  where: 'Player' | 'Player controls' | 'Torrent list' | 'Detail tabs' | 'Menus' | 'Dialogs'
 }
 
 export const KEY_BINDINGS: readonly KeyBinding[] = [
@@ -24,6 +24,10 @@ export const KEY_BINDINGS: readonly KeyBinding[] = [
   { where: 'Player', action: 'Mute or unmute', keys: ['m'] },
   { where: 'Player', action: 'Next audio track', keys: ['a'] },
   { where: 'Player', action: 'Next subtitle track', keys: ['c'] },
+  { where: 'Player controls', action: 'Next control', keys: ['ArrowRight'] },
+  { where: 'Player controls', action: 'Previous control', keys: ['ArrowLeft'] },
+  { where: 'Player controls', action: 'Row above', keys: ['ArrowUp'] },
+  { where: 'Player controls', action: 'Row below', keys: ['ArrowDown'] },
   { where: 'Torrent list', action: 'Select the focused torrent', keys: ['Enter', ' '] },
   { where: 'Torrent list', action: 'Move to the next torrent', keys: ['ArrowDown'] },
   { where: 'Torrent list', action: 'Move to the previous torrent', keys: ['ArrowUp'] },

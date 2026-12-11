@@ -9,7 +9,7 @@ import type { JSX } from 'react'
 import { conflictFor, currentOverrides, effectiveBindings, setOverrides, subscribeOverrides } from '../../keys'
 import type { KeyBinding, ShortcutOverride } from '../../keys'
 
-const GROUPS: readonly KeyBinding['where'][] = ['Player', 'Torrent list', 'Detail tabs', 'Menus', 'Dialogs']
+const GROUPS: readonly KeyBinding['where'][] = ['Player', 'Player controls', 'Torrent list', 'Detail tabs', 'Menus', 'Dialogs']
 
 const PHONE_QUERY = '(max-width: 640px)'
 

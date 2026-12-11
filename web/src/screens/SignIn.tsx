@@ -104,8 +104,9 @@ export default function SignIn({ state, onSignIn }: SignInProps) {
         </span>
       </div>
 
+      {/* The space before `${` matters: Tailwind finds classes by scanning the source text, and `p-6${hasMessage` is not a class it knows, so `.p-6` never reaches the stylesheet. */}
       <form
-        className={`flex w-full max-w-[380px] flex-col gap-3.5 rounded-overlay border border-rule bg-surface p-6${hasMessage ? ' mb-7' : ''}`}
+        className={`flex w-full max-w-[380px] flex-col gap-3.5 rounded-overlay border border-rule bg-surface p-6 ${hasMessage ? 'mb-7' : ''}`}
         onSubmit={submit}
       >
         <TextField
