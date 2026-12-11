@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { useState } from 'react'
+import { Profiler, useState } from 'react'
+import type { ReactNode } from 'react'
 import Files from '../components/detail/Files'
 import { createClient } from '../api/client'
 import type { Api, FileInfo, MediaProbe, MediaTrack } from '../api/client'
@@ -11,7 +12,7 @@ import { toSource } from './time'
 import { positionKey } from './positions'
 import { installDialogShim } from '../dialog-shim'
 import { ConnectionContext, createConnection } from '../connection'
-import Player from './Player'
+import Player, { CHROME_HIDE_MS } from './Player'
 import { createDownloads, DesktopDownloadContext } from '../desktopDownload'
 import type { DesktopDownload, DownloadProgress } from '../desktopDownload'
 import { DesktopPlayerContext } from '../desktopPlayer'
@@ -30,11 +31,103 @@ import {
 } from './testing'
 import { FOCUSABLE_SELECTOR, MODAL_CENTRED } from '../modal'
 import { KEY_BINDINGS } from '../keys'
+import { lastInputWasKeyboard, setInputModalityForTest, watchInputModality } from '../inputModality'
 
 
 installDialogShim()
 
 afterEach(cleanup)
+
+// The player's arrows are the seek and volume shortcuts unless the page is in key navigation. The
+// default for every test here is the pointer's; the tests that walk the controls set the modality
+// themselves (`setInputModalityForTest`), and the one that drives the real watcher says so.
+beforeEach(() => {
+  setInputModalityForTest(false)
+})
+
+/**
+ * The menu-fit hook reads the natural width of an open menu from its own rect
+ * (`getBoundingClientRect().width`, the fraction an integer `offsetWidth` would round away)
+ * and its natural height from the scroll metrics, and jsdom lays out nothing: it reports 0 for
+ * all of them. The getters the `beforeEach` below puts on stand in for the laid-out size: an
+ * element reports the size a test gave it through its `data-natural-width` /
+ * `data-natural-height` attributes, or the fixture sizes a test armed below, and every other
+ * element reports 0, which is what jsdom reports anyway. The vertical border
+ * (`offsetHeight - clientHeight`) is zero in these stubs, so the natural height the hook reads
+ * is the `scrollHeight`. The menu's rect width comes from `data-rect-width` or the fixture's
+ * armed width; the elements a test stubs with `stubRect` keep their own rect.
+ *
+ * Every stub goes on over a captured original and comes off after the test (`restoreLayout`
+ * in the `afterEach` below, which walks the captures in reverse), so a test's own stub of one
+ * of them cannot leak into the next. The document element's client size is stood in for the
+ * same way: the viewport the hook bounds the menu with, 1024 by 768, which jsdom otherwise
+ * reports as 0.
+ */
+let menuNaturalWidth = 0
+let menuNaturalHeight = 0
+
+let layoutCaptured: Array<[object, string, PropertyDescriptor | undefined]> = []
+
+/** Capture the original of `name` on `target`, then put the stub on. */
+function captureLayout(target: object, name: string, descriptor: PropertyDescriptor): void {
+  layoutCaptured.push([target, name, Object.getOwnPropertyDescriptor(target, name)])
+  Object.defineProperty(target, name, descriptor)
+}
+
+/** Put every captured original back (an absent original means the stub was an own property:
+ *  it comes off by deletion, and the prototype chain answers again). The walk runs in reverse:
+ *  a property stubbed twice in one test goes back to the original, not to the first stub. */
+function restoreLayout(): void {
+  for (const [target, name, descriptor] of [...layoutCaptured].reverse()) {
+    if (descriptor === undefined) {
+      delete (target as Record<string, unknown>)[name]
+    } else {
+      Object.defineProperty(target, name, descriptor)
+    }
+  }
+  layoutCaptured = []
+}
+
+/** The whole `DOMRect` of a stub: every field, so the hook reads it as Chrome's. */
+function rectOf(stub: {
+  left: number
+  top: number
+  right: number
+  bottom: number
+}): DOMRect {
+  const rect = {
+    left: stub.left,
+    top: stub.top,
+    right: stub.right,
+    bottom: stub.bottom,
+    x: stub.left,
+    y: stub.top,
+    width: stub.right - stub.left,
+    height: stub.bottom - stub.top,
+    toJSON(): Record<string, number> {
+      return {
+        left: stub.left,
+        top: stub.top,
+        right: stub.right,
+        bottom: stub.bottom,
+        x: stub.left,
+        y: stub.top,
+        width: stub.right - stub.left,
+        height: stub.bottom - stub.top,
+      }
+    },
+  }
+  return rect as DOMRect
+}
+
+/** The rect a test gives an element: jsdom lays out nothing, so every rect is zero unless a
+ *  test stands in for the one Chrome would compute. The closure reads the stub object. */
+function stubRect(
+  element: HTMLElement,
+  stub: { left: number; top: number; right: number; bottom: number },
+): void {
+  element.getBoundingClientRect = (): DOMRect => rectOf(stub)
+}
 
 // jsdom's `URL.createObjectURL` takes a `Blob` and will not take a `MediaSource`, so the engine's
 // object-URL path is stood in for: it makes a `blob:` url and remembers it so a test can read it back.
@@ -51,6 +144,48 @@ beforeEach(() => {
   objectUrls.length = 0
   revokeObjectUrls.length = 0
   mediaSources.length = 0
+  menuNaturalWidth = 0
+  menuNaturalHeight = 0
+  captureLayout(HTMLElement.prototype, 'getBoundingClientRect', {
+    configurable: true,
+    writable: true,
+    value(this: HTMLElement): DOMRect {
+      const width = Number(this.getAttribute('data-rect-width') ?? menuNaturalWidth)
+      return rectOf({ left: 0, top: 0, right: width, bottom: 0 })
+    },
+  })
+  captureLayout(HTMLElement.prototype, 'offsetWidth', {
+    configurable: true,
+    get(this: HTMLElement): number {
+      return Number(this.getAttribute('data-natural-width') ?? menuNaturalWidth)
+    },
+  })
+  captureLayout(HTMLElement.prototype, 'offsetHeight', {
+    configurable: true,
+    get(this: HTMLElement): number {
+      return Number(this.getAttribute('data-natural-height') ?? menuNaturalHeight)
+    },
+  })
+  captureLayout(HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get(this: HTMLElement): number {
+      return Number(this.getAttribute('data-natural-height') ?? menuNaturalHeight)
+    },
+  })
+  captureLayout(HTMLElement.prototype, 'scrollHeight', {
+    configurable: true,
+    get(this: HTMLElement): number {
+      return Number(this.getAttribute('data-natural-height') ?? menuNaturalHeight)
+    },
+  })
+  captureLayout(document.documentElement, 'clientWidth', {
+    configurable: true,
+    get: () => 1024,
+  })
+  captureLayout(document.documentElement, 'clientHeight', {
+    configurable: true,
+    get: () => 768,
+  })
   // jsdom has no `MediaSource`, so the player's `chooseTracks` would answer `unplayable` for
   // everything. The stub is a `FakeMediaSource` with a browser-shaped `isTypeSupported`: it takes
   // the codecs a real browser takes (h264, aac, opus, vp8, vp9) and refuses the rest (hevc), which
@@ -154,6 +289,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   vi.unstubAllGlobals()
+  restoreLayout()
 })
 
 /** One file of the fixture's shape: the probe the tests build their assertions on. */
@@ -379,6 +515,66 @@ describe('the player', () => {
     expect(
       (pgs?.textContent ?? '').includes('Image subtitles cannot be shown here.'),
       'the PGS track does not say why it cannot be shown',
+    ).toBe(true)
+  })
+
+  it('the_subtitles_menu_stays_inside_the_player_when_its_button_is_at_the_right_edge', async () => {
+    const { client } = probeClient()
+    const { container } = render(
+      <Player id="a" file={0} name="movie.mkv" client={client} onClose={() => {}} />,
+    )
+    await settle()
+    const dialog = container.querySelector('dialog') as HTMLElement
+    const frame = dialog.querySelector('[data-player-frame]') as HTMLElement
+    const subtitles = screen.getByRole('button', { name: 'Subtitles' })
+    const wrapper = subtitles.parentElement as HTMLElement
+    // The TV case: the player is 960 wide (frame and dialog alike), the Subtitles button sits
+    // at its right edge (880..960), and the menu is 320 wide - wider than the room to the
+    // button's left. The dialog clips what leaves it (`overflow-hidden`, a Tailwind class
+    // jsdom's computed style does not know, so the test puts it on the element), and the
+    // viewport is the browser's 1024 by 768.
+    stubRect(dialog, { left: 0, top: 0, right: 960, bottom: 700 })
+    stubRect(frame, { left: 0, top: 0, right: 960, bottom: 700 })
+    const wrapperStub = { left: 880, top: 640, right: 960, bottom: 672 }
+    stubRect(wrapper, wrapperStub)
+    stubRect(subtitles, wrapperStub)
+    dialog.style.overflow = 'hidden'
+    menuNaturalWidth = 320
+    menuNaturalHeight = 120
+    fireEvent.click(subtitles)
+    await settle()
+    const listbox = screen.getByRole('listbox', { name: 'Subtitles' })
+    // The menu opens above the button, its right edge kept inside the dialog's margin: the
+    // listbox's left, the wrapper's left and the menu's width together reach at most 952.
+    const rightEdge = parseFloat(listbox.style.left) + wrapperStub.left + 320
+    expect(rightEdge <= 960 - 8, 'the subtitles menu is cut off on the right').toBe(true)
+  })
+
+  it('an_opened_menu_is_not_hidden_when_it_takes_the_focus', async () => {
+    const { client } = probeClient()
+    render(<Player id="a" file={0} name="movie.mkv" client={client} onClose={() => {}} />)
+    await settle()
+    // The focus a menu takes when it opens, and the menu's visibility at that very moment:
+    // opening is a discrete update, React flushes the passive effects of that commit before it
+    // renders the placement the layout effect scheduled, and Chrome refuses to focus a hidden
+    // element. jsdom ignores visibility, so the spy is what sees it.
+    const recorded: string[] = []
+    const originalFocus = HTMLElement.prototype.focus
+    HTMLElement.prototype.focus = function (this: HTMLElement): void {
+      const listbox = this.closest<HTMLElement>('[role="listbox"]')
+      if (listbox !== null) recorded.push(listbox.style.visibility)
+      originalFocus.call(this)
+    }
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Subtitles' }))
+      await settle()
+    } finally {
+      HTMLElement.prototype.focus = originalFocus
+    }
+    expect(recorded.length, 'no option took the focus when the menu opened').toBeGreaterThan(0)
+    expect(
+      recorded.every((visibility) => visibility !== 'hidden'),
+      'the menu took the focus while hidden',
     ).toBe(true)
   })
 
@@ -2895,6 +3091,7 @@ async function renderNative(
 async function renderRemux(
   probe: MediaProbe = PROBE,
   beforeRender?: (recorder: ReturnType<typeof fakeFetch>) => void,
+  wrap?: (player: ReactNode) => ReactNode,
 ): Promise<{
   container: HTMLElement
   recorder: ReturnType<typeof fakeFetch>
@@ -2911,7 +3108,8 @@ async function renderRemux(
   beforeRender?.(recorder)
   vi.stubGlobal('fetch', recorder.fetch)
   const { client } = probeClient(probe)
-  const { container } = render(<Player id="a" file={0} name="movie.mkv" client={client} onClose={() => {}} />)
+  const player = <Player id="a" file={0} name="movie.mkv" client={client} onClose={() => {}} />
+  const { container } = render(wrap === undefined ? player : wrap(player))
   await settle()
   const video = container.querySelector('video') as HTMLVideoElement
   const dialog = container.querySelector('dialog') as HTMLDialogElement
@@ -4274,5 +4472,859 @@ describe('the desktop remux stream', () => {
       calls.some((call) => call.url.includes('token=')),
       'the desktop remux URL carried the token in its query',
     ).toBe(false)
+  })
+})
+
+/**
+ * What the fullscreen chrome tests start from: a remuxed player that has settled, the frame and
+ * its bottom chrome overlay, and the three moves a browser makes. `play` is the element's `play`
+ * event, the word the engine's listener reads for "playing" (the way the existing tests drive the
+ * play state). `enter` and `leave` put the frame in and out of fullscreen the way a browser does:
+ * `document.fullscreenElement` (stubbed with `Object.defineProperty`, starting null) plus the
+ * `fullscreenchange` event. `restore` takes the stub back off. The tests run everything on fake
+ * timers, so the chrome's own timer is scheduled on the clock they drive. `probe` is the file the
+ * player is opened on; the default is the fixture's, and a test that needs a longer file (to seek
+ * by a whole step without the end clamping it) hands one in.
+ */
+async function mountChromePlayer(
+  wrap?: (player: ReactNode) => ReactNode,
+  probe: MediaProbe = PROBE,
+): Promise<{
+  dialog: HTMLDialogElement
+  video: HTMLVideoElement
+  frame: HTMLElement
+  bottom: HTMLElement
+  play(): void
+  enter(): void
+  leave(): void
+  restore(): void
+}> {
+  const t = await renderRemux(probe, undefined, wrap)
+  const frame = t.container.querySelector('[data-player-frame]') as HTMLElement
+  const bottom = t.container.querySelector('[data-player-chrome="bottom"]') as HTMLElement
+  expect(frame, 'the player renders no [data-player-frame] element').not.toBeNull()
+  expect(bottom, 'the remuxed player renders no [data-player-chrome="bottom"] element').not.toBeNull()
+  Object.defineProperty(document, 'fullscreenElement', { value: null, configurable: true, writable: true })
+  const putFullscreen = (element: HTMLElement | null): void => {
+    Object.defineProperty(document, 'fullscreenElement', { value: element, configurable: true, writable: true })
+    act(() => {
+      document.dispatchEvent(new Event('fullscreenchange'))
+    })
+  }
+  return {
+    dialog: t.dialog,
+    video: t.video,
+    frame,
+    bottom,
+    play: (): void => {
+      act(() => {
+        t.video.dispatchEvent(new Event('play'))
+      })
+    },
+    enter: () => putFullscreen(frame),
+    leave: () => putFullscreen(null),
+    restore: () => {
+      delete (document as unknown as Record<string, unknown>).fullscreenElement
+    },
+  }
+}
+
+describe('the fullscreen chrome hides itself', () => {
+  /** Advance the fake clock inside an act scope: the chrome's timer is a fake timer, and its
+   *  `setChromeHidden` is an update that only the act scope flushes into the DOM. */
+  async function advance(ms: number): Promise<void> {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms)
+    })
+  }
+
+  it('fullscreen_chrome_hides_after_the_timeout_while_playing', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      expect(h.frame.getAttribute('data-fullscreen'), 'the frame did not report fullscreen').toBe('true')
+      await advance(CHROME_HIDE_MS - 1)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid before the timeout').toBeNull()
+      await advance(1)
+      expect(
+        h.frame.getAttribute('data-chrome-hidden'),
+        'the chrome is still shown after CHROME_HIDE_MS in fullscreen',
+      ).toBe('true')
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('windowed_chrome_never_hides', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid outside fullscreen').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('paused_chrome_never_hides', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.enter()
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid while paused').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('an_open_menu_keeps_the_chrome', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      fireEvent.click(screen.getByRole('button', { name: 'Audio' }))
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid under an open menu').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('moving_the_pointer_shows_the_chrome_again', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      await advance(CHROME_HIDE_MS)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      fireEvent.pointerMove(h.frame, { clientX: 10, clientY: 20 })
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'a pointer move did not bring the chrome back').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('a_pointer_event_with_unchanged_coordinates_is_not_activity', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      // The first move is the activity that starts the timer; the move at the same coordinates
+      // below must not restart it.
+      fireEvent.pointerMove(h.frame, { clientX: 100, clientY: 200 })
+      await advance(1_500)
+      fireEvent.pointerMove(h.frame, { clientX: 100, clientY: 200 })
+      await advance(CHROME_HIDE_MS - 1_500 - 1)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid before the timeout').toBeNull()
+      await advance(1)
+      expect(
+        h.frame.getAttribute('data-chrome-hidden'),
+        'a move with the same coordinates kept the chrome',
+      ).toBe('true')
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('a_key_press_shows_the_chrome_again', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      await advance(CHROME_HIDE_MS)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      fireEvent.keyDown(h.dialog, { key: 'q' })
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'a key press did not bring the chrome back').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('enter_on_hidden_chrome_shows_it_without_clicking', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      await advance(CHROME_HIDE_MS)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      const mute = screen.getByRole('button', { name: 'Mute' })
+      mute.focus()
+      // jsdom does not click a button on Enter by itself, so the prevention is what shows the
+      // Enter was swallowed: `fireEvent` answers false when the default was prevented.
+      const notPrevented = fireEvent.keyDown(mute, { key: 'Enter' })
+      expect(notPrevented, 'Enter on hidden chrome was not swallowed').toBe(false)
+      expect(
+        h.frame.getAttribute('data-chrome-hidden'),
+        'Enter on hidden chrome did not show the chrome',
+      ).toBeNull()
+      expect(h.video.muted, 'Enter on hidden chrome clicked the Mute button').toBe(false)
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('the_pointer_over_the_controls_keeps_them', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      fireEvent.pointerOver(h.bottom)
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid under the pointer').toBeNull()
+      // The pointer leaves: the chrome is no longer kept up, and it hides again.
+      fireEvent.pointerOut(h.bottom)
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(
+        h.frame.getAttribute('data-chrome-hidden'),
+        'the chrome did not hide again after the pointer left',
+      ).toBe('true')
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('leaving_fullscreen_shows_the_chrome', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      await advance(CHROME_HIDE_MS)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      h.leave()
+      expect(h.frame.getAttribute('data-fullscreen'), 'the frame still reports fullscreen').toBeNull()
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome stayed hidden after leaving fullscreen').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('the_seek_bar_has_its_own_row_in_fullscreen', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      const seek = screen.getByRole('slider', { name: 'Seek' }) as HTMLInputElement
+      const windowed = seek.className.split(' ')
+      expect(windowed, 'the seek bar had the full-row classes outside fullscreen').not.toContain('order-first')
+      expect(windowed, 'the seek bar had the full-row classes outside fullscreen').not.toContain('flex-none')
+      h.enter()
+      const fullscreen = seek.className.split(' ')
+      expect(fullscreen, 'the seek bar shares the row in fullscreen').toEqual(
+        expect.arrayContaining(['order-first', 'w-full', 'flex-none']),
+      )
+      h.leave()
+      expect(seek.className.split(' '), 'the seek bar kept the full-row classes after fullscreen').not.toContain(
+        'order-first',
+      )
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('pointer_moves_do_not_re_render_the_player_while_the_chrome_is_shown', async () => {
+    // The pointer's rate is the player's rate on a slow TV box: with the chrome shown in
+    // fullscreen, a move only restarts the hide timer through a ref, and the player does not
+    // re-render for it at all.
+    let commits = 0
+    const h = await mountChromePlayer(
+      (player) => (
+        <Profiler
+          id="player"
+          onRender={() => {
+            commits += 1
+          }}
+        >
+          {player}
+        </Profiler>
+      ),
+    )
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      // The baseline: the commits the mount, the play and the fullscreen entry made.
+      const baseline = commits
+      // 20 moves with changing coordinates, an advance between each: every one restarts the
+      // timer, so the hide lands CHROME_HIDE_MS after the LAST move, not after the first.
+      for (let i = 0; i < 20; i += 1) {
+        fireEvent.pointerMove(h.frame, { clientX: 100 + i, clientY: 200 })
+        await advance(500)
+      }
+      expect(commits - baseline, 'a pointer move re-rendered the player').toBe(0)
+      // The last move was 2000 ms ago: its timer (CHROME_HIDE_MS out) has not run, while the one
+      // the fullscreen entry or an earlier move started has.
+      await advance(2_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the timer was not restarted by the last move').toBeNull()
+      // One ms before the last move's timer (9500 + 3000 = 12500): still shown.
+      await advance(499)
+      expect(h.frame.getAttribute('data-chrome-hidden'), "the chrome hid before the last move's timer ran").toBeNull()
+      await advance(1)
+      expect(h.frame.getAttribute('data-chrome-hidden')).toBe('true')
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('windowed_pointer_moves_do_not_re_render_the_player', async () => {
+    // Outside fullscreen nothing can hide: a move is nothing to do, and the player does not
+    // re-render for it.
+    let commits = 0
+    const h = await mountChromePlayer(
+      (player) => (
+        <Profiler
+          id="player"
+          onRender={() => {
+            commits += 1
+          }}
+        >
+          {player}
+        </Profiler>
+      ),
+    )
+    vi.useFakeTimers()
+    try {
+      h.play()
+      const baseline = commits
+      for (let i = 0; i < 20; i += 1) {
+        fireEvent.pointerMove(h.frame, { clientX: 100 + i, clientY: 200 })
+        await advance(500)
+      }
+      expect(commits - baseline, 'a windowed pointer move re-rendered the player').toBe(0)
+      // Windowed, the chrome never hides, and the moves start no timer either.
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(
+        h.frame.getAttribute('data-chrome-hidden'),
+        'the chrome hid outside fullscreen while the pointer moved',
+      ).toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('a_failed_playback_keeps_the_chrome', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      act(() => {
+        setElementError(h.video, 'PIPELINE_ERROR_DECODE', true)
+      })
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid over a failure').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('a_seek_drag_keeps_the_chrome', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    const seek = screen.getByRole('slider', { name: 'Seek' })
+    try {
+      h.play()
+      h.enter()
+      fireEvent.pointerDown(seek)
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid during a seek drag').toBeNull()
+    } finally {
+      // Release the drag: `startDrag` put a `pointerup` listener on `window`, and it comes down
+      // with the release.
+      fireEvent.pointerUp(seek)
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('enter_on_shown_chrome_is_left_alone', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      // 2000 ms in, the entry's timer (CHROME_HIDE_MS out) is 1000 ms from firing.
+      await advance(2_000)
+      const mute = screen.getByRole('button', { name: 'Mute' })
+      mute.focus()
+      // The capture phase swallows Enter only while the chrome is hidden: with it shown, Enter is
+      // the person's key, not defaultPrevented, and it does what it did before the chrome.
+      const notPrevented = fireEvent.keyDown(mute, { key: 'Enter' })
+      expect(notPrevented, 'Enter was swallowed while the chrome was shown').toBe(true)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'Enter on shown chrome hid it').toBeNull()
+      // The Enter restarted the timer: 2000 ms after it - 1000 ms past the entry timer's old
+      // fire time - the chrome is still shown, and it hides CHROME_HIDE_MS after the Enter.
+      await advance(2_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'Enter on shown chrome did not restart the timer').toBeNull()
+      await advance(CHROME_HIDE_MS - 2_000)
+      expect(h.frame.getAttribute('data-chrome-hidden')).toBe('true')
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('pausing_with_a_key_right_after_leaving_the_controls_keeps_the_chrome', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      // The pointer rests over the bottom controls for four seconds: the chrome stays.
+      fireEvent.pointerOver(h.bottom)
+      await advance(4_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid under the resting pointer').toBeNull()
+      // The pointer moves away to the middle of the video and the `k` key is pressed right
+      // after: the `pointerleave`, the `pointermove` and the `keydown` each arm or restart the
+      // timer through the ref, and the element's `pause` event and `setPaused(true)` arrive a
+      // moment later. The timer the key armed must not survive the pause: the chrome hides only
+      // while the keep-conditions still hold.
+      fireEvent.pointerOut(h.bottom)
+      fireEvent.pointerMove(h.frame, { clientX: 300, clientY: 200 })
+      fireEvent.keyDown(h.dialog, { key: 'k' })
+      act(() => {
+        h.video.dispatchEvent(new Event('pause'))
+      })
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid while paused').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('an_activity_timer_armed_before_the_effect_is_not_orphaned', async () => {
+    // The review found an orphaned timer in Chrome: a `bumpActivity` timer armed through the ref
+    // between a render's commit and its passive effect, and the effect body arming its own over
+    // it with nothing clearing the first. jsdom's `act` flushes the effects per event and a
+    // continuous event's commit and passive effect run in one scheduler task, so that exact order
+    // cannot be forced; the invariant is read back instead with a spy on the two timer calls: a
+    // hide timer (delay `CHROME_HIDE_MS`) is live from the call that armed it until it fires or
+    // is cleared, and across play, pointer moves, pause and play again at most one is ever live.
+    const live = new Set<number>()
+    let peak = 0
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    const fakeSetTimeout = window.setTimeout
+    const fakeClearTimeout = window.clearTimeout
+    vi.stubGlobal('setTimeout', (fn: () => void, ms?: number): number => {
+      const id = fakeSetTimeout(() => {
+        live.delete(id)
+        fn()
+      }, ms)
+      if (ms === CHROME_HIDE_MS) {
+        live.add(id)
+        peak = Math.max(peak, live.size)
+      }
+      return id
+    })
+    vi.stubGlobal('clearTimeout', (id: number): void => {
+      live.delete(id)
+      fakeClearTimeout(id)
+    })
+    try {
+      h.play()
+      h.enter()
+      // Pointer moves: each restarts the one live timer and never adds a second.
+      fireEvent.pointerMove(h.frame, { clientX: 10, clientY: 20 })
+      fireEvent.pointerMove(h.frame, { clientX: 30, clientY: 40 })
+      fireEvent.pointerMove(h.frame, { clientX: 50, clientY: 60 })
+      // Pause and play again: the effect's cleanup and its arm take the one timer down and up.
+      act(() => {
+        h.video.dispatchEvent(new Event('pause'))
+      })
+      act(() => {
+        h.video.dispatchEvent(new Event('play'))
+      })
+      expect(peak, 'no hide timer was ever armed').toBeGreaterThan(0)
+      expect(peak, 'two hide timers were live at once').toBeLessThanOrEqual(1)
+    } finally {
+      // The globals come off before the real timers go back on: the afterEach's
+      // `unstubAllGlobals` would otherwise put the fake `setTimeout` back over the real one the
+      // next test's settle needs.
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('activity_right_after_the_timer_fires_shows_the_chrome', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      // The timer fires and the activity lands in the same tick: the hide is queued and React
+      // has not committed it when the move's handler runs, and the activity must still show the
+      // chrome. A synchronous act with a raw dispatch: the timer fires inside it, the move's
+      // handler runs before the act's flush commits the hide.
+      act(() => {
+        vi.advanceTimersByTime(CHROME_HIDE_MS)
+        h.frame.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 10, clientY: 20 }))
+      })
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'activity in the same tick as the hide was lost').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+})
+
+describe('the player can be walked with a TV remote', () => {
+  // The owner's TV feedback: "On tv its hard to navigate play controls since the up and down
+  // buttons on remote control are automatically bound to volume controls, so you can't cycle
+  // buttons on the player." A TV remote has a D-pad and OK, no Tab: with the focus on one of the
+  // player's controls the arrows walk the controls, and with a pointer they stay the seek and
+  // volume shortcuts. The modality is set with `setInputModalityForTest`: the watcher itself is
+  // started once from `main.tsx`, and the player tests never start it, so every key below reads
+  // the answer the test put there.
+
+  /** The remuxed player mounted and settled, on the given input modality: `true` is the remote's
+      keys, `false` the pointer. */
+  async function mountWalkedPlayer(keys: boolean): Promise<HTMLVideoElement> {
+    setInputModalityForTest(keys)
+    const t = await renderRemux()
+    return t.video
+  }
+
+  afterEach(() => {
+    setInputModalityForTest(false)
+  })
+
+  const button = (name: string): HTMLButtonElement =>
+    screen.getByRole('button', { name }) as HTMLButtonElement
+  const slider = (name: string): HTMLInputElement =>
+    screen.getByRole('slider', { name }) as HTMLInputElement
+
+  it('arrow_right_moves_from_play_to_the_next_control', async () => {
+    await mountWalkedPlayer(true)
+    const play = button('Play')
+    play.focus()
+    fireEvent.keyDown(play, { key: 'ArrowRight' })
+    expect(
+      document.activeElement === button('Back 5 seconds'),
+      'ArrowRight did not move the focus to the next control',
+    ).toBe(true)
+  })
+
+  it('arrow_left_on_the_first_button_goes_to_the_seek_bar', async () => {
+    await mountWalkedPlayer(true)
+    const play = button('Play')
+    play.focus()
+    fireEvent.keyDown(play, { key: 'ArrowLeft' })
+    expect(
+      document.activeElement === slider('Seek'),
+      'ArrowLeft on the first control did not reach the Seek bar',
+    ).toBe(true)
+  })
+
+  it('arrow_left_past_a_disabled_first_control_reaches_the_seek_bar', async () => {
+    await mountWalkedPlayer(true)
+    // A failed backward walk always means the start of the row, whether the first control took
+    // the focus or an earlier one is disabled or hidden: the walk ends at the Seek bar.
+    const play = button('Play')
+    play.disabled = true
+    const back = button('Back 5 seconds')
+    back.focus()
+    fireEvent.keyDown(back, { key: 'ArrowLeft' })
+    expect(
+      document.activeElement === slider('Seek'),
+      'ArrowLeft stopped before the Seek bar',
+    ).toBe(true)
+  })
+
+  it('arrow_up_on_a_button_goes_to_the_seek_bar_and_leaves_the_volume_alone', async () => {
+    const video = await mountWalkedPlayer(true)
+    video.volume = 0.5
+    const play = button('Play')
+    play.focus()
+    fireEvent.keyDown(play, { key: 'ArrowUp' })
+    expect(
+      document.activeElement === slider('Seek'),
+      'ArrowUp on a focused control did not reach the Seek bar',
+    ).toBe(true)
+    expect(video.volume, 'ArrowUp on a focused control changed the volume').toBe(0.5)
+  })
+
+  it('arrow_down_on_a_button_leaves_the_volume_alone', async () => {
+    const video = await mountWalkedPlayer(true)
+    video.volume = 0.5
+    const play = button('Play')
+    play.focus()
+    const notPrevented = fireEvent.keyDown(play, { key: 'ArrowDown' })
+    expect(notPrevented, 'ArrowDown on a focused control was not prevented').toBe(false)
+    expect(video.volume, 'ArrowDown on a focused control changed the volume').toBe(0.5)
+    expect(document.activeElement === play, 'ArrowDown on a focused control moved the focus').toBe(true)
+  })
+
+  it('arrow_down_from_the_seek_bar_returns_to_the_last_control', async () => {
+    await mountWalkedPlayer(true)
+    const mute = button('Mute')
+    mute.focus()
+    const seek = slider('Seek')
+    seek.focus()
+    fireEvent.keyDown(seek, { key: 'ArrowDown' })
+    expect(
+      document.activeElement === mute,
+      'ArrowDown from the Seek bar did not return to the last control',
+    ).toBe(true)
+  })
+
+  it('arrow_down_from_the_seek_bar_skips_a_remembered_control_that_is_gone', async () => {
+    await mountWalkedPlayer(true)
+    // The remembered control can no longer take the focus - disabled or hidden since it held it:
+    // the walk goes on to the Play control, and then to the first control that can take it.
+    const mute = button('Mute')
+    mute.focus()
+    mute.disabled = true
+    const seek = slider('Seek')
+    seek.focus()
+    fireEvent.keyDown(seek, { key: 'ArrowDown' })
+    expect(
+      document.activeElement === button('Play'),
+      'ArrowDown from the Seek bar went nowhere',
+    ).toBe(true)
+  })
+
+  it('arrow_up_from_the_seek_bar_reaches_close_and_does_not_seek', async () => {
+    await mountWalkedPlayer(true)
+    const seek = slider('Seek')
+    seek.focus()
+    const notPrevented = fireEvent.keyDown(seek, { key: 'ArrowUp' })
+    expect(notPrevented, 'ArrowUp on the Seek bar was not prevented').toBe(false)
+    expect(
+      document.activeElement === button('Close player'),
+      'ArrowUp on the Seek bar did not reach the Close button',
+    ).toBe(true)
+  })
+
+  it('arrows_left_and_right_on_the_seek_bar_seek_by_the_seek_step', async () => {
+    // A remote's D-pad: one press of right or left on the Seek bar moves the playhead a whole
+    // SEEK_STEP - five seconds - in both modalities. The range input's own step of 0.1 s is a
+    // tenth of what a press should move. The fixture's four-second file would clamp the step at
+    // the end of the file, so the test runs on a longer one.
+    setInputModalityForTest(true)
+    const longProbe = { ...PROBE, duration_ms: 60_000 }
+    const t = await renderRemux(longProbe)
+    const video = t.video
+    video.currentTime = 2
+    const seek = slider('Seek')
+    seek.focus()
+    fireEvent.keyDown(seek, { key: 'ArrowRight' })
+    expect(video.currentTime - 2, 'the Seek bar did not seek by SEEK_STEP').toBe(5)
+    fireEvent.keyDown(seek, { key: 'ArrowLeft' })
+    expect(video.currentTime - 7, 'the Seek bar did not seek back by SEEK_STEP').toBe(-5)
+    // The same in pointer mode: the seek shortcuts are the mouse user's too.
+    setInputModalityForTest(false)
+    seek.focus()
+    fireEvent.keyDown(seek, { key: 'ArrowRight' })
+    expect(video.currentTime - 2, 'the Seek bar did not seek by SEEK_STEP for a mouse user').toBe(5)
+  })
+
+  it('arrows_left_and_right_on_the_volume_slider_move_the_focus', async () => {
+    const video = await mountWalkedPlayer(true)
+    const volume = slider('Volume')
+    volume.focus()
+    fireEvent.keyDown(volume, { key: 'ArrowRight' })
+    expect(
+      document.activeElement === button('Audio'),
+      'the Volume slider kept ArrowRight for itself',
+    ).toBe(true)
+    volume.focus()
+    fireEvent.keyDown(volume, { key: 'ArrowLeft' })
+    expect(
+      document.activeElement === button('Mute'),
+      'the Volume slider kept ArrowLeft for itself',
+    ).toBe(true)
+    expect(video.volume, 'the Volume slider changed its own value').toBe(1)
+  })
+
+  it('a_control_that_cannot_take_the_focus_is_skipped', async () => {
+    await mountWalkedPlayer(true)
+    const back = button('Back 5 seconds')
+    // The Volume slider at phone width is the real case of a control that cannot take the focus;
+    // a disabled button is the same shape in a test: jsdom's `focus()` on it does not land, and
+    // the walk goes on to the control after it.
+    back.disabled = true
+    const play = button('Play')
+    play.focus()
+    fireEvent.keyDown(play, { key: 'ArrowRight' })
+    expect(
+      document.activeElement === button('Forward 5 seconds'),
+      'the focus stopped at a control that cannot take it',
+    ).toBe(true)
+  })
+
+  it('with_a_pointer_the_arrows_stay_shortcuts_on_a_focused_button', async () => {
+    const video = await mountWalkedPlayer(false)
+    video.volume = 0.5
+    const play = button('Play')
+    play.focus()
+    fireEvent.keyDown(play, { key: 'ArrowUp' })
+    expect(video.volume, 'ArrowUp on a clicked button no longer changes the volume').toBeGreaterThan(0.5)
+    expect(document.activeElement === play, 'the pointer press moved the focus').toBe(true)
+  })
+
+  it('after_a_click_the_arrows_stay_shortcuts_even_after_a_key_press', async () => {
+    // The owner's mouse case: click Mute, then press ArrowUp - the volume rises and the focus
+    // stays, right after the click. The real watcher runs here, as on the page: the click is a
+    // pointerdown, and the arrows that follow are keydowns the watcher sees through the document -
+    // and must not let them end pointer mode. Only Tab returns the page to key navigation.
+    const t = await renderRemux()
+    const video = t.video
+    video.volume = 0.5
+    const mute = button('Mute')
+    mute.focus()
+    const stop = watchInputModality()
+    try {
+      fireEvent.pointerDown(document.body)
+      expect(lastInputWasKeyboard(), 'the click did not put the page in pointer mode').toBe(false)
+      fireEvent.keyDown(mute, { key: 'ArrowUp' })
+      expect(video.volume, 'the first arrow after a click did not raise the volume').toBeGreaterThan(0.5)
+      fireEvent.keyDown(mute, { key: 'ArrowUp' })
+      expect(video.volume, 'the second arrow after a click did not raise the volume again').toBeGreaterThan(0.6)
+      expect(document.activeElement === mute, 'an arrow after a click moved the focus').toBe(true)
+    } finally {
+      stop()
+    }
+  })
+
+  it('an_arrow_on_hidden_chrome_only_shows_it', async () => {
+    setInputModalityForTest(true)
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CHROME_HIDE_MS)
+      })
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      const mute = button('Mute')
+      mute.focus()
+      const notPrevented = fireEvent.keyDown(mute, { key: 'ArrowRight' })
+      expect(notPrevented, 'the arrow on hidden chrome was not swallowed').toBe(false)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the arrow on hidden chrome did not show it').toBeNull()
+      expect(
+        document.activeElement === mute,
+        'an arrow moved the focus under hidden chrome',
+      ).toBe(true)
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('a_mouse_users_arrow_on_hidden_chrome_still_seeks', async () => {
+    // The controller's Chrome finding: under hidden chrome every arrow was swallowed, whatever the
+    // modality, so a mouse user watching a film could not seek. The capture handler swallows an
+    // arrow only when navigation would really take it; in pointer mode it does not, and the arrow
+    // seeks by SEEK_STEP and shows the chrome.
+    setInputModalityForTest(false)
+    const h = await mountChromePlayer(undefined, { ...PROBE, duration_ms: 60_000 })
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CHROME_HIDE_MS)
+      })
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      h.video.currentTime = 2
+      const seek = slider('Seek')
+      seek.focus()
+      fireEvent.keyDown(seek, { key: 'ArrowRight' })
+      expect(h.video.currentTime - 2, 'an arrow was swallowed for a mouse user').toBe(5)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the arrow did not show the chrome').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('an_arrow_on_hidden_chrome_with_the_focus_on_the_video_still_acts', async () => {
+    // An arrow off the controls - the focus on the video - is navigation's not to take, in any
+    // modality: it seeks (the 'Seek forward' shortcut) and shows the chrome.
+    setInputModalityForTest(true)
+    const h = await mountChromePlayer(undefined, { ...PROBE, duration_ms: 60_000 })
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CHROME_HIDE_MS)
+      })
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      h.video.currentTime = 2
+      fireEvent.keyDown(h.video, { key: 'ArrowRight' })
+      expect(h.video.currentTime - 2, 'an arrow was swallowed off the controls').toBe(5)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the arrow did not show the chrome').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('volume_up_on_the_slider_under_hidden_chrome_still_changes_the_volume', async () => {
+    // Up and down on the Volume slider are the slider's own, under hidden chrome as everywhere:
+    // the key is not swallowed, it reaches the input, and the volume changes.
+    setInputModalityForTest(true)
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      const volume = slider('Volume')
+      // Put the volume off its maximum through the slider's own commit, the way a drag or the
+      // engine's own listener would: the player takes the value and the slider shows it.
+      fireEvent.input(volume, { target: { value: '0.5' } })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CHROME_HIDE_MS)
+      })
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome did not hide in fullscreen').toBe('true')
+      volume.focus()
+      const notPrevented = fireEvent.keyDown(volume, { key: 'ArrowUp' })
+      expect(notPrevented, 'the Volume slider lost its key under hidden chrome').toBe(true)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the arrow on the slider did not show the chrome').toBeNull()
+      // jsdom does not step a range input on a key the way Chrome does, so the test runs the step
+      // and the commit the browser would: the input moves by its `step` and the player takes the
+      // value. The volume rises.
+      volume.stepUp()
+      fireEvent.input(volume, { target: { value: volume.value } })
+      expect(h.video.volume, 'the Volume slider stopped changing the volume').toBeGreaterThan(0.5)
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('player_controls_show_a_focus_ring', async () => {
+    await mountWalkedPlayer(true)
+    for (const control of [button('Play'), button('Close player'), slider('Seek')]) {
+      expect(control.className.split(' '), 'a player control has no focus ring').toContain('focus-visible:ring-2')
+    }
   })
 })

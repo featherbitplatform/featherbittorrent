@@ -7,11 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.5.8] - 2026-12-07
+## [0.5.8] - 2026-12-12
 
 ### Changed
 
+- The player in fullscreen hides its title and controls after three seconds of playback without input, and shows them again when the pointer moves or a key is pressed. ([#116](https://github.com/featherbitplatform/featherbittorrent/pull/116))
+- The player can be driven from a TV remote: once a control has the focus, the arrow keys move between the controls instead of changing the volume, and every control shows a focus ring. With a mouse the arrows remain the seek and volume shortcuts. ([#116](https://github.com/featherbitplatform/featherbittorrent/pull/116))
 - The engine moves from fbt-lib `v0.15.0` to `v0.15.2`. Neither fbt-lib release changes the library's code: 0.15.1 added coverage measurement to its CI and 0.15.2 carries the `serde_json` update and a shorter README. ([#115](https://github.com/featherbitplatform/featherbittorrent/pull/115))
+
+### Fixed
+
+- The Sign in card has its padding back: the labels, the fields and the button no longer touch the card's border. ([#116](https://github.com/featherbitplatform/featherbittorrent/pull/116))
+- Menus (the player's Audio and Subtitles, a torrent's More, the desktop app's instance list) measure the room around their button: a menu near an edge moves to stay on screen, and one taller than the room scrolls instead of being cut off. ([#116](https://github.com/featherbitplatform/featherbittorrent/pull/116))
 
 ## [0.5.7] - 2026-12-07
 
