@@ -14,10 +14,11 @@
  * audio, `c` for the next subtitle, and Escape for the way out.
  *
  * In fullscreen the title and the controls become overlays over the video: they hide themselves
- * after `CHROME_HIDE_MS` of playback with no activity and come back on a pointer move or any key,
- * staying while the video is paused, while a menu is open or while the pointer is over them. The
- * hiding is visual only: the hidden chrome stays in the accessibility tree, and a key press
- * brings it back.
+ * after `CHROME_HIDE_MS` of playback with no activity and come back on a pointer move, a pointer
+ * press or any key, staying while the video is paused, while a menu is open or while the pointer is
+ * over them. The hiding is visual only: the hidden chrome stays in the accessibility tree, and a
+ * key press brings it back. With a file the browser plays on its own the browser hides its own
+ * controls, and only the title is ours to hide: it hides and comes back the same way.
  *
  * @module player/Player
  */
@@ -596,16 +597,19 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
   // The fullscreen chrome's state (the owner's TV feedback: "the title and the player controls
   // should auto-hide ... and reappear if you move your cursor"). `fullscreen` is whether the frame
   // is the fullscreen element, kept current by the `fullscreenchange` listener below;
-  // `chromeHidden` is the hidden state itself; `activity` is the counter every activity bumps, and
-  // it is what restarts the hide timer; `chromeHovered` is the pointer over either chrome overlay;
-  // and `seekDragging` is a Seek drag in progress. The last pointer position is a ref: a pointer
-  // move with unchanged coordinates is not activity, and the position is read inside the handler
-  // only, never drawn.
+  // `chromeHidden` is the hidden state itself; `chromeHovered` is the pointer over either chrome
+  // overlay; and `seekDragging` is a Seek drag in progress. The hide timer and the last pointer
+  // position are refs, not state: the timer is restarted from the activity handlers in place (a
+  // TV box, the pointer's rate - a move must not re-render the player), and a pointer move with
+  // unchanged coordinates is not activity.
   const [fullscreen, setFullscreen] = useState(false)
   const [chromeHidden, setChromeHidden] = useState(false)
-  const [activity, setActivity] = useState(0)
   const [chromeHovered, setChromeHovered] = useState(false)
   const [seekDragging, setSeekDragging] = useState(false)
+  // The hide timer's handle. The effect owns it while the conditions run; `bumpActivity` restarts
+  // it in place. Null when no timer runs - which includes after one fired, not only while the
+  // conditions keep the chrome up.
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null)
 
   // The frame's fullscreen state: the document's `fullscreenchange` keeps it current. The frame,
@@ -1021,21 +1025,28 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
   // chosen: while a replacement plays, the sound is back and the notice has said its piece.
   const audioNotice = audioRetry !== null && audioRetry.selected === null && audioTrack !== null
 
-  // The chrome's hide timer: one `setTimeout`, restarted by the activity counter and by every
-  // condition it watches. While any condition says the chrome must stay - windowed, paused, a menu
-  // open, a drag in progress, the pointer over the chrome, a failure up - no timer runs, and the
-  // cleanup of the previous run is what shows the chrome (a cleanup may set state, which the
-  // effect body may not): a condition change or an activity is the chrome showing at once and the
-  // timer running afresh. The timer's own callback is the one state only it can set: after
-  // `CHROME_HIDE_MS` with every condition holding and no activity, the chrome hides.
+  // The chrome's hide timer: one `setTimeout` in `timerRef`, restarted by every condition it
+  // watches and by `bumpActivity` in place (a ref write, no re-render). While any condition says
+  // the chrome must stay - windowed, paused, a menu open, a drag in progress, the pointer over the
+  // chrome, a failure up - no timer runs, and the cleanup of the previous run is what shows the
+  // chrome (a cleanup may set state, which the effect body may not): a condition change is the
+  // chrome showing at once and the timer running afresh. The timer's own callback is the one state
+  // only it can set: after `CHROME_HIDE_MS` with every condition holding and no activity, the
+  // chrome hides.
   useEffect(() => {
     if (!fullscreen || paused || menuOpen || seekDragging || chromeHovered || failed) return
-    const timer = setTimeout(() => setChromeHidden(true), CHROME_HIDE_MS)
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null
+      setChromeHidden(true)
+    }, CHROME_HIDE_MS)
     return () => {
-      clearTimeout(timer)
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current)
+        timerRef.current = null
+      }
       setChromeHidden(false)
     }
-  }, [activity, fullscreen, paused, menuOpen, seekDragging, chromeHovered, failed])
+  }, [fullscreen, paused, menuOpen, seekDragging, chromeHovered, failed])
 
   function togglePlay(): void {
     const video = videoRef.current
@@ -1321,12 +1332,21 @@ export default function Player({ id, file, name, client: given, onClose }: Playe
     dialogRef.current = modalRef.current
   })
 
-  // One activity: the counter the hide timer's effect restarts on, and the cleanup of that effect
-  // is what shows the chrome at once. Pointer moves, pointer downs and every key in the dialog are
-  // the activities; the condition changes (a pause, a menu, fullscreen) arrive as the effect's own
-  // dependencies and show the chrome the same way.
+  // One activity: a pointer move with changed coordinates, a pointer press on the frame, or any
+  // key in the dialog. Outside fullscreen, and while any condition keeps the chrome up, there is
+  // no timer to restart and nothing hidden to show: activity is nothing to do, and the player does
+  // not re-render for it - a TV box, the pointer's rate. In fullscreen with the chrome shown,
+  // activity only restarts the timer through the ref: no state change, no re-render. Only activity
+  // while the chrome is hidden sets state, to show it. The condition changes (a pause, a menu,
+  // fullscreen) arrive as the hide effect's dependencies and show the chrome the same way.
   function bumpActivity(): void {
-    setActivity((current) => current + 1)
+    if (!fullscreen || paused || menuOpen || seekDragging || chromeHovered || failed) return
+    if (chromeHidden) setChromeHidden(false)
+    if (timerRef.current !== null) clearTimeout(timerRef.current)
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null
+      setChromeHidden(true)
+    }, CHROME_HIDE_MS)
   }
 
   // A pointer move on the frame: activity only when the coordinates moved. Chrome fires a move with

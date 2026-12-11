@@ -177,9 +177,11 @@ The remuxed player shows the following controls by their exact labels:
 always includes `Off`.
 
 In fullscreen the title and the controls fade out after three seconds of playback with no input,
-and come back on a pointer move or any key. They stay while the video is paused, while a menu is
-open and while the pointer is over them. When they are hidden, `Enter` only brings them back: the
-control that has focus is not activated.
+and come back on a pointer move, a pointer press or any key. They stay while the video is paused,
+while a menu is open and while the pointer is over them. When they are hidden, `Enter` only brings
+them back: the control that has focus is not activated. With a file the browser plays on its own,
+the browser hides its own controls and only the title is ours to hide: it fades out and comes back
+the same way.
 
 ### Keys
 

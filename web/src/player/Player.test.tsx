@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { useState } from 'react'
+import { Profiler, useState } from 'react'
+import type { ReactNode } from 'react'
 import Files from '../components/detail/Files'
 import { createClient } from '../api/client'
 import type { Api, FileInfo, MediaProbe, MediaTrack } from '../api/client'
@@ -3082,6 +3083,7 @@ async function renderNative(
 async function renderRemux(
   probe: MediaProbe = PROBE,
   beforeRender?: (recorder: ReturnType<typeof fakeFetch>) => void,
+  wrap?: (player: ReactNode) => ReactNode,
 ): Promise<{
   container: HTMLElement
   recorder: ReturnType<typeof fakeFetch>
@@ -3098,7 +3100,8 @@ async function renderRemux(
   beforeRender?.(recorder)
   vi.stubGlobal('fetch', recorder.fetch)
   const { client } = probeClient(probe)
-  const { container } = render(<Player id="a" file={0} name="movie.mkv" client={client} onClose={() => {}} />)
+  const player = <Player id="a" file={0} name="movie.mkv" client={client} onClose={() => {}} />
+  const { container } = render(wrap === undefined ? player : wrap(player))
   await settle()
   const video = container.querySelector('video') as HTMLVideoElement
   const dialog = container.querySelector('dialog') as HTMLDialogElement
@@ -4473,7 +4476,9 @@ describe('the desktop remux stream', () => {
  * `fullscreenchange` event. `restore` takes the stub back off. The tests run everything on fake
  * timers, so the chrome's own timer is scheduled on the clock they drive.
  */
-async function mountChromePlayer(): Promise<{
+async function mountChromePlayer(
+  wrap?: (player: ReactNode) => ReactNode,
+): Promise<{
   dialog: HTMLDialogElement
   video: HTMLVideoElement
   frame: HTMLElement
@@ -4483,7 +4488,7 @@ async function mountChromePlayer(): Promise<{
   leave(): void
   restore(): void
 }> {
-  const t = await renderRemux()
+  const t = await renderRemux(PROBE, undefined, wrap)
   const frame = t.container.querySelector('[data-player-frame]') as HTMLElement
   const bottom = t.container.querySelector('[data-player-chrome="bottom"]') as HTMLElement
   expect(frame, 'the player renders no [data-player-frame] element').not.toBeNull()
@@ -4720,6 +4725,140 @@ describe('the fullscreen chrome hides itself', () => {
       expect(seek.className.split(' '), 'the seek bar kept the full-row classes after fullscreen').not.toContain(
         'order-first',
       )
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('pointer_moves_do_not_re_render_the_player_while_the_chrome_is_shown', async () => {
+    // The pointer's rate is the player's rate on a slow TV box: with the chrome shown in
+    // fullscreen, a move only restarts the hide timer through a ref, and the player does not
+    // re-render for it at all.
+    let commits = 0
+    const h = await mountChromePlayer(
+      (player) => (
+        <Profiler
+          id="player"
+          onRender={() => {
+            commits += 1
+          }}
+        >
+          {player}
+        </Profiler>
+      ),
+    )
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      // The baseline: the commits the mount, the play and the fullscreen entry made.
+      const baseline = commits
+      // 20 moves with changing coordinates, an advance between each: every one restarts the
+      // timer, so the hide lands CHROME_HIDE_MS after the LAST move, not after the first.
+      for (let i = 0; i < 20; i += 1) {
+        fireEvent.pointerMove(h.frame, { clientX: 100 + i, clientY: 200 })
+        await advance(500)
+      }
+      expect(commits - baseline, 'a pointer move re-rendered the player').toBe(0)
+      // The last move was 2000 ms ago: its timer (CHROME_HIDE_MS out) has not run, while the one
+      // the fullscreen entry or an earlier move started has.
+      await advance(2_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the timer was not restarted by the last move').toBeNull()
+      // One ms before the last move's timer (9500 + 3000 = 12500): still shown.
+      await advance(499)
+      expect(h.frame.getAttribute('data-chrome-hidden'), "the chrome hid before the last move's timer ran").toBeNull()
+      await advance(1)
+      expect(h.frame.getAttribute('data-chrome-hidden')).toBe('true')
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('windowed_pointer_moves_do_not_re_render_the_player', async () => {
+    // Outside fullscreen nothing can hide: a move is nothing to do, and the player does not
+    // re-render for it.
+    let commits = 0
+    const h = await mountChromePlayer(
+      (player) => (
+        <Profiler
+          id="player"
+          onRender={() => {
+            commits += 1
+          }}
+        >
+          {player}
+        </Profiler>
+      ),
+    )
+    vi.useFakeTimers()
+    try {
+      h.play()
+      const baseline = commits
+      for (let i = 0; i < 20; i += 1) {
+        fireEvent.pointerMove(h.frame, { clientX: 100 + i, clientY: 200 })
+        await advance(500)
+      }
+      expect(commits - baseline, 'a windowed pointer move re-rendered the player').toBe(0)
+      // Windowed, the chrome never hides, and the moves start no timer either.
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(
+        h.frame.getAttribute('data-chrome-hidden'),
+        'the chrome hid outside fullscreen while the pointer moved',
+      ).toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('a_failed_playback_keeps_the_chrome', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      act(() => {
+        setElementError(h.video, 'PIPELINE_ERROR_DECODE', true)
+      })
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid over a failure').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('a_seek_drag_keeps_the_chrome', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      const seek = screen.getByRole('slider', { name: 'Seek' })
+      fireEvent.pointerDown(seek)
+      await advance(CHROME_HIDE_MS + 1_000)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'the chrome hid during a seek drag').toBeNull()
+    } finally {
+      vi.useRealTimers()
+      h.restore()
+    }
+  })
+
+  it('enter_on_shown_chrome_is_left_alone', async () => {
+    const h = await mountChromePlayer()
+    vi.useFakeTimers()
+    try {
+      h.play()
+      h.enter()
+      const mute = screen.getByRole('button', { name: 'Mute' })
+      mute.focus()
+      // The capture phase swallows Enter only while the chrome is hidden: with it shown, Enter is
+      // the person's key, not defaultPrevented, and it does what it did before the chrome.
+      const notPrevented = fireEvent.keyDown(mute, { key: 'Enter' })
+      expect(notPrevented, 'Enter was swallowed while the chrome was shown').toBe(true)
+      expect(h.frame.getAttribute('data-chrome-hidden'), 'Enter on shown chrome hid it').toBeNull()
     } finally {
       vi.useRealTimers()
       h.restore()
