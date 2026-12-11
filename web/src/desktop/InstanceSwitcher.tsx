@@ -13,6 +13,7 @@
  */
 import { useEffect, useId, useRef, useState } from 'react'
 import { Check, ChevronDown, Settings2 } from 'lucide-react'
+import { useMenuFit } from '../useMenuFit'
 import type { InstanceItem } from './bridge'
 import { inSwitcherOrder } from './instanceOrder'
 
@@ -32,9 +33,19 @@ const ITEM =
 export function InstanceSwitcher({ instances, current, onSwitch, onManage }: InstanceSwitcherProps) {
   const [open, setOpen] = useState(false)
   const root = useRef<HTMLDivElement>(null)
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
   const menuId = useId()
   const ordered = inSwitcherOrder(instances)
   const connected = ordered.find((item) => item.id === current)
+
+  // The menu measures the room around its button: it opens below, its left edge on the
+  // button's, and it shrinks to the width the room has (`w-72` stays its natural width, and
+  // its rows truncate).
+  const menuStyle = useMenuFit(open, root, buttonRef, menuRef, {
+    side: 'below',
+    align: 'start',
+  })
 
   // A click anywhere else, or Escape, closes the menu.
   useEffect(() => {
@@ -61,6 +72,7 @@ export function InstanceSwitcher({ instances, current, onSwitch, onManage }: Ins
   return (
     <div ref={root} className="relative">
       <button
+        ref={buttonRef}
         type="button"
         className="flex min-h-8 max-w-64 items-center gap-1.5 rounded-control px-2.5 text-[13px] font-medium text-strong hover:bg-ink-700"
         aria-haspopup="menu"
@@ -75,12 +87,14 @@ export function InstanceSwitcher({ instances, current, onSwitch, onManage }: Ins
       {open && (
         <div
           id={menuId}
+          ref={menuRef}
           role="menu"
           aria-label="Instances"
           // The title bar's group around the switcher drags the window from anywhere inside it ("deep");
           // the open menu is not part of the bar, so pressing its padding or separator must not drag.
           data-tauri-drag-region="false"
-          className="absolute left-0 top-full z-50 mt-1 flex w-72 flex-col gap-0.5 rounded-overlay border border-rule bg-raised p-1 shadow-lg"
+          style={menuStyle}
+          className="absolute z-50 flex w-72 flex-col gap-0.5 overflow-auto rounded-overlay border border-rule bg-raised p-1 shadow-lg"
         >
           {ordered.map((item) => (
             <button

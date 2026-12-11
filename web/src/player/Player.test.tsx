@@ -36,6 +36,75 @@ installDialogShim()
 
 afterEach(cleanup)
 
+/**
+ * The menu-fit hook reads the natural size of an open menu from `offsetWidth` and the scroll
+ * metrics, and jsdom lays out nothing: it reports 0 for all of them. The getters below stand in
+ * for the laid-out size: an element reports the size a test gave it through its
+ * `data-natural-width` / `data-natural-height` attributes, or the fixture sizes a test armed
+ * below, and every other element reports 0, which is what jsdom reports anyway. The vertical
+ * border (`offsetHeight - clientHeight`) is zero in these stubs, so the natural height the hook
+ * reads is the `scrollHeight`.
+ */
+let menuNaturalWidth = 0
+let menuNaturalHeight = 0
+Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
+  configurable: true,
+  get(this: HTMLElement): number {
+    return Number(this.getAttribute('data-natural-width') ?? menuNaturalWidth)
+  },
+})
+Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+  configurable: true,
+  get(this: HTMLElement): number {
+    return Number(this.getAttribute('data-natural-height') ?? menuNaturalHeight)
+  },
+})
+Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+  configurable: true,
+  get(this: HTMLElement): number {
+    return Number(this.getAttribute('data-natural-height') ?? menuNaturalHeight)
+  },
+})
+Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
+  configurable: true,
+  get(this: HTMLElement): number {
+    return Number(this.getAttribute('data-natural-height') ?? menuNaturalHeight)
+  },
+})
+
+/** The rect a test gives an element: jsdom lays out nothing, so every rect is zero unless a
+ *  test stands in for the one Chrome would compute. The closure reads the stub object. */
+function stubRect(
+  element: HTMLElement,
+  stub: { left: number; top: number; right: number; bottom: number },
+): void {
+  element.getBoundingClientRect = (): DOMRect => {
+    const rect = {
+      left: stub.left,
+      top: stub.top,
+      right: stub.right,
+      bottom: stub.bottom,
+      x: stub.left,
+      y: stub.top,
+      width: stub.right - stub.left,
+      height: stub.bottom - stub.top,
+      toJSON(): Record<string, number> {
+        return {
+          left: stub.left,
+          top: stub.top,
+          right: stub.right,
+          bottom: stub.bottom,
+          x: stub.left,
+          y: stub.top,
+          width: stub.right - stub.left,
+          height: stub.bottom - stub.top,
+        }
+      },
+    }
+    return rect as DOMRect
+  }
+}
+
 // jsdom's `URL.createObjectURL` takes a `Blob` and will not take a `MediaSource`, so the engine's
 // object-URL path is stood in for: it makes a `blob:` url and remembers it so a test can read it back.
 const objectUrls: string[] = []
@@ -51,6 +120,8 @@ beforeEach(() => {
   objectUrls.length = 0
   revokeObjectUrls.length = 0
   mediaSources.length = 0
+  menuNaturalWidth = 0
+  menuNaturalHeight = 0
   // jsdom has no `MediaSource`, so the player's `chooseTracks` would answer `unplayable` for
   // everything. The stub is a `FakeMediaSource` with a browser-shaped `isTypeSupported`: it takes
   // the codecs a real browser takes (h264, aac, opus, vp8, vp9) and refuses the rest (hevc), which
@@ -380,6 +451,46 @@ describe('the player', () => {
       (pgs?.textContent ?? '').includes('Image subtitles cannot be shown here.'),
       'the PGS track does not say why it cannot be shown',
     ).toBe(true)
+  })
+
+  it('the_subtitles_menu_stays_inside_the_player_when_its_button_is_at_the_right_edge', async () => {
+    const { client } = probeClient()
+    const { container } = render(
+      <Player id="a" file={0} name="movie.mkv" client={client} onClose={() => {}} />,
+    )
+    await settle()
+    const dialog = container.querySelector('dialog') as HTMLElement
+    const frame = dialog.querySelector('[data-player-frame]') as HTMLElement
+    const subtitles = screen.getByRole('button', { name: 'Subtitles' })
+    const wrapper = subtitles.parentElement as HTMLElement
+    // The TV case: the player is 960 wide (frame and dialog alike), the Subtitles button sits
+    // at its right edge (880..960), and the menu is 320 wide - wider than the room to the
+    // button's left. The dialog clips what leaves it (`overflow-hidden`, a Tailwind class
+    // jsdom's computed style does not know, so the test puts it on the element), and the
+    // viewport is the browser's 1024 by 768.
+    stubRect(dialog, { left: 0, top: 0, right: 960, bottom: 700 })
+    stubRect(frame, { left: 0, top: 0, right: 960, bottom: 700 })
+    const wrapperStub = { left: 880, top: 640, right: 960, bottom: 672 }
+    stubRect(wrapper, wrapperStub)
+    stubRect(subtitles, wrapperStub)
+    dialog.style.overflow = 'hidden'
+    Object.defineProperty(document.documentElement, 'clientWidth', {
+      configurable: true,
+      get: () => 1024,
+    })
+    Object.defineProperty(document.documentElement, 'clientHeight', {
+      configurable: true,
+      get: () => 768,
+    })
+    menuNaturalWidth = 320
+    menuNaturalHeight = 120
+    fireEvent.click(subtitles)
+    await settle()
+    const listbox = screen.getByRole('listbox', { name: 'Subtitles' })
+    // The menu opens above the button, its right edge kept inside the dialog's margin: the
+    // listbox's left, the wrapper's left and the menu's width together reach at most 952.
+    const rightEdge = parseFloat(listbox.style.left) + wrapperStub.left + 320
+    expect(rightEdge <= 960 - 8, 'the subtitles menu is cut off on the right').toBe(true)
   })
 
   it('unplayable shows the message and Download', async () => {

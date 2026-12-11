@@ -25,6 +25,7 @@ import { matches } from '../keys'
 import type { KeyboardEvent } from 'react'
 import type { Api, TorrentInfo } from '../api/client'
 import { MODAL_DIALOG, useModalDialog } from '../modal'
+import { useMenuFit } from '../useMenuFit'
 import Button from './Button'
 import FolderPicker from './FolderPicker'
 import TorrentLimits from './TorrentLimits'
@@ -131,10 +132,19 @@ export function TorrentActions({
   const menuRef = useRef<HTMLDivElement>(null)
   const dialogWasOpen = useRef(false)
   const rootRef = useRef<HTMLDivElement>(null)
+  // The More button's own ref: the menu's anchor, the box the hook measures the room against.
+  const moreRef = useRef<HTMLButtonElement>(null)
   const id = torrent.id
   // -1 would mean "not in the queue" (libtorrent's convention); the server sends a place from 0, so this only guards the odd one out.
   const queued = torrent.auto_managed && torrent.queue_position >= 0
   const atTop = torrent.queue_position === 0
+
+  // The More menu measures the room around its button: it opens below, its right edge on the
+  // button's, and it moves and caps itself to the room that is really there.
+  const menuStyle = useMenuFit(menuOpen, rootRef, moreRef, menuRef, {
+    side: 'below',
+    align: 'end',
+  })
 
   useEffect(() => {
     if (!menuOpen) return
@@ -149,9 +159,9 @@ export function TorrentActions({
     }
   }, [menuOpen])
 
-  /** The More button, found from the wrapper: the shared Button takes no ref. */
+  /** The More button: the menu's anchor, the same element the hook's `anchorRef` holds. */
   function moreButton(): HTMLElement | null {
-    return rootRef.current?.querySelector<HTMLElement>('[aria-haspopup="menu"]') ?? null
+    return moreRef.current
   }
 
   // The first item takes the focus when the menu opens.
@@ -227,6 +237,7 @@ export function TorrentActions({
       }}
     >
       <Button
+        ref={moreRef}
         size="sm"
         variant="secondary"
         aria-haspopup="menu"
@@ -266,7 +277,8 @@ export function TorrentActions({
               setMenuOpen(false)
             }
           }}
-          className="absolute right-0 z-20 mt-1 flex min-w-44 flex-col rounded-card border border-rule bg-raised py-1 shadow-[0_12px_32px_rgba(0,0,0,0.45)]"
+          className="absolute z-20 flex min-w-44 flex-col overflow-auto rounded-card border border-rule bg-raised py-1 shadow-[0_12px_32px_rgba(0,0,0,0.45)]"
+          style={menuStyle}
         >
           {queued && (
             <>

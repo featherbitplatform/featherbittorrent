@@ -40,6 +40,7 @@ import { displaySafe, formatBytes, formatPercent } from '../format'
 import { matches } from '../keys'
 import { announcePolite } from '../live'
 import { MODAL_CENTRED, useModalDialog } from '../modal'
+import { useMenuFit } from '../useMenuFit'
 import { mergeCues, nextWindow } from './cues'
 import { createEngine } from './engine'
 import type { Engine, EngineFailure, EngineState } from './engine'
@@ -209,6 +210,14 @@ function ChoiceMenu({
   const buttonRef = useRef<HTMLButtonElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const wrapperRef = useRef<HTMLDivElement>(null)
+  // The menu measures the room around its button and is placed inside it (the dialog clips
+  // what leaves it): it opens above the button, its left edge on the button's, and it moves
+  // and caps itself to the room that is really there. The placement runs in a layout effect,
+  // so the focus that lands inside the menu when it opens finds it placed already.
+  const menuStyle = useMenuFit(open, wrapperRef, buttonRef, listRef, {
+    side: 'above',
+    align: 'start',
+  })
   // The latest report, for the listener below: it is added once per open, not once per render.
   const onMenuChangeRef = useRef(onMenuChange)
   useEffect(() => {
@@ -317,7 +326,8 @@ function ChoiceMenu({
           ref={listRef}
           role="listbox"
           aria-label={label}
-          className="absolute bottom-full z-10 mb-1 max-h-72 min-w-44 overflow-auto rounded-card border border-rule bg-raised p-1 shadow-[0_16px_40px_rgba(0,0,0,0.5)]"
+          style={menuStyle}
+          className="absolute z-10 min-w-44 overflow-auto rounded-card border border-rule bg-raised p-1 shadow-[0_16px_40px_rgba(0,0,0,0.5)]"
         >
           {options.map((option) => (
             <button
@@ -333,7 +343,7 @@ function ChoiceMenu({
                 onChoose(option.key)
                 close()
               }}
-              className={`block w-full cursor-pointer rounded-control px-2.5 py-1.5 text-left text-[13px] ${
+              className={`block w-full cursor-pointer whitespace-normal break-words rounded-control px-2.5 py-1.5 text-left text-[13px] ${
                 option.disabled === true
                   ? 'cursor-default text-muted'
                   : option.key === selected

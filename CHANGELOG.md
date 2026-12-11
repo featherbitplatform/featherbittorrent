@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The Sign in card has its padding back: the labels, the fields and the button no longer touch the card's border. ([#116](https://github.com/featherbitplatform/featherbittorrent/pull/116))
+- Menus (the player's Audio and Subtitles, a torrent's More, the desktop app's instance list) measure the room around their button: a menu near an edge moves to stay on screen, and one taller than the room scrolls instead of being cut off. ([#116](https://github.com/featherbitplatform/featherbittorrent/pull/116))
 
 ## [0.5.7] - 2026-12-07
 
