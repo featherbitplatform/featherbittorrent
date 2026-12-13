@@ -250,8 +250,11 @@ describe('the question', () => {
 
   it('the_observer_stops_once_the_question_opens', async () => {
     // The watch over the screen runs only while there is a question still to show: once the
-    // question has opened, its observer is disconnected.
-    const disconnects = vi.spyOn(MutationObserver.prototype, 'disconnect')
+    // question has opened, the observer that watched for it is disconnected. The spies count
+    // every observer in the page, so the assertion names the host's own: the one that watched
+    // the document, and the only one that must be gone by the time the question is up.
+    const observeSpy = vi.spyOn(MutationObserver.prototype, 'observe')
+    const disconnectSpy = vi.spyOn(MutationObserver.prototype, 'disconnect')
     const other = otherDialog()
     const client = makeClient({ check: null, version: '0.5.8', available: null }, vi.fn())
     render(<UpdateQuestionHost client={client} />)
@@ -259,8 +262,10 @@ describe('the question', () => {
     expect(asked(), 'the question opened over another dialog').toBe(false)
     other.remove()
     expect(await screen.findByText(QUESTION), 'the question never opened after the other dialog went').toBeTruthy()
-    await waitFor(() =>
-      expect(disconnects, 'the observer outlived the question').toHaveBeenCalled(),
+    const watched = observeSpy.mock.calls.findIndex((call) => call[0] === document.documentElement)
+    expect(watched, 'the host never watched the document').toBeGreaterThanOrEqual(0)
+    expect(disconnectSpy.mock.instances, 'the observer outlived the question').toContain(
+      observeSpy.mock.instances[watched],
     )
   })
 })
