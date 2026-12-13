@@ -1777,6 +1777,41 @@ fn a_second_backend_is_asked_once_too() {
 }
 
 #[test]
+fn the_question_on_a_server_says_this_server() {
+    // On a server reached over the network it is the server's own engine that asks GitHub, and
+    // the question says so: the first sentence names the server, not this client.
+    let mut server = settings_of(Some(updates_view(None, None)));
+    server.connection = Connection::Remote {
+        name: "bit.example".to_string(),
+        secure: false,
+        auth: "password".to_string(),
+        state: LinkState::Connected,
+    };
+    let model = model_of(&server);
+    assert!(
+        matches!(model.modal, Some(Modal::UpdateQuestion { .. })),
+        "the question did not open on the server: {:?}",
+        model.modal
+    );
+    // The box is drawn with the server's own words: the server's engine asks GitHub, and the
+    // question says so.
+    let body = Screen::new(&model, &server, 100, 30).text();
+    assert!(
+        body.contains("This server can ask GitHub"),
+        "the question on a server does not say who asks:\n{body}"
+    );
+
+    // On the local library it is this client's own engine that asks, and the question says so.
+    let local = settings_of(Some(updates_view(None, None)));
+    let model = model_of(&local);
+    let body = Screen::new(&model, &local, 100, 30).text();
+    assert!(
+        body.contains("featherbittorrent can ask GitHub"),
+        "the question on the library does not say who asks:\n{body}"
+    );
+}
+
+#[test]
 fn the_question_waits_for_another_modal_to_close() {
     let snap = settings_of(Some(updates_view(None, None)));
     // Another dialog holds the screen: the question waits for it to close.
