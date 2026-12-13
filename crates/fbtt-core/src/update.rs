@@ -508,14 +508,18 @@ async fn run_with<F>(
             schedule.due = started_at + interval;
             // The answer is applied only while the period it started in is still the one in
             // force: a newer period (the switch off, or off and on again) arrived while the
-            // check ran. The compare and the publish happen inside one borrow of the requests,
-            // with no await between, so a `set` either lands before the compare (the answer is
-            // dropped by the period) or after the publish (an off `set` has already cleared what
-            // was known), never in between. A failed check keeps what was known, said with its
-            // reason alone: the person is never shown an error, and nothing retries before the
-            // next interval.
-            let current = requests.borrow();
-            if current.0 == started_period {
+            // check ran. The decision is made inside one borrow of the requests, with no await
+            // between, so a `set` either lands before the decision (the answer is dropped by the
+            // period) or after the publish (an off `set` has already cleared what was known),
+            // never in between; the borrow is dropped before anything is published or logged, so
+            // no lock is held across a watch send or a log call. A failed check keeps what was
+            // known, said with its reason alone: the person is never shown an error, and nothing
+            // retries before the next interval.
+            let applied = {
+                let current = requests.borrow();
+                current.0 == started_period
+            };
+            if applied {
                 match outcome {
                     Ok(found) => {
                         published.send_replace(found);
