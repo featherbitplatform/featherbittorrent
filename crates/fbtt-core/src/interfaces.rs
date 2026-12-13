@@ -140,6 +140,11 @@ pub struct EngineOptions {
     /// loopback server. Only [`with_blocklist_from`](Self::with_blocklist_from) sets it, and that needs
     /// the `test-support` feature, so a release build always has `None` here.
     blocklist_exempt: Option<SocketAddr>,
+    /// The address the update check asks in place of [`crate::update::LATEST_URL`]: a test's
+    /// loopback server. Only [`with_updates_at`](Self::with_updates_at) sets it, and that needs the
+    /// `test-support` feature, so a release build always has `None` here and only ever asks
+    /// GitHub.
+    updates_at: Option<SocketAddr>,
 }
 
 impl EngineOptions {
@@ -150,6 +155,7 @@ impl EngineOptions {
             interfaces: Arc::new(SystemInterfaces),
             watch_every: WATCH_EVERY,
             blocklist_exempt: None,
+            updates_at: None,
         }
     }
 
@@ -174,9 +180,27 @@ impl EngineOptions {
         self
     }
 
+    /// The same options with the update check pointed at `addr` (a test's loopback server, by
+    /// address and port) instead of [`crate::update::LATEST_URL`]. The address is still allowed
+    /// although it is not public only when [`with_blocklist_from`](Self::with_blocklist_from)
+    /// allows it too, so a test that stands one server up for both sets both. Needs the
+    /// `test-support` feature.
+    #[cfg(feature = "test-support")]
+    pub fn with_updates_at(mut self, addr: SocketAddr) -> EngineOptions {
+        self.updates_at = Some(addr);
+        self
+    }
+
     /// The one non-public address a blocklist may come from: `None` outside tests.
     pub fn blocklist_exempt(&self) -> Option<SocketAddr> {
         self.blocklist_exempt
+    }
+
+    /// The address the update check asks in place of [`crate::update::LATEST_URL`]: `None` outside
+    /// tests, so a release build only ever asks GitHub. Only
+    /// [`with_updates_at`](Self::with_updates_at) sets it.
+    pub fn updates_at(&self) -> Option<SocketAddr> {
+        self.updates_at
     }
 
     /// Where the interface list comes from.

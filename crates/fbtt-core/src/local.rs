@@ -45,11 +45,12 @@ use crate::proxy::{apply_now, not_applied, not_rolled_back};
 use crate::settings::{
     AdvancedChange, AdvancedView, AltSpeedView, ConnectionChange, ConnectionView, DownloadsChange,
     DownloadsView, OnCompleteView, PasswordStorage, PrivacyView, ProxyChange, ProxyView,
-    SeedingView, SettingsView, next_base, port_change, port_not_free, privacy_base,
-    validate_advanced, validate_alt_speed, validate_connection, validate_downloads,
+    SeedingView, SettingsView, UpdatesChange, UpdatesView, next_base, port_change, port_not_free,
+    privacy_base, validate_advanced, validate_alt_speed, validate_connection, validate_downloads,
     validate_privacy, validate_seeding,
 };
 use crate::stream::local::{Choice, LocalEndpoint, choose_file, local_source};
+use crate::update::{Available, Checker};
 
 /// How often the snapshot is rebuilt, and with it the watched pane. Short enough that
 /// a rate looks alive, long enough that nobody pays for it.
@@ -399,6 +400,25 @@ where
     }
     let blocklist_progress = blocklist.subscribe();
 
+    // The update checker, beside the blocklist loader and stopped the same way. It starts
+    // switched off and takes its switch and network from the config's `check_updates` key and this
+    // run's network; the address asked is `LATEST_URL` unless a test's options pointed it at a
+    // loopback server (see [`EngineOptions::updates_at`]), so a run only ever asks GitHub.
+    let latest = match options.updates_at() {
+        Some(addr) => format!("http://{addr}"),
+        None => crate::update::LATEST_URL.to_owned(),
+    };
+    let (checker, checker_task) = Checker::spawn(options.blocklist_exempt(), &latest);
+    checker.set(
+        config.check_updates == Some(true),
+        crate::blocklist::Network {
+            proxy: config.proxy.clone(),
+            binding: binding.clone(),
+            offline: options.offline,
+        },
+    );
+    let updates = checker.subscribe();
+
     let backend = Backend {
         engine,
         base_settings,
@@ -411,6 +431,9 @@ where
         blocklist,
         blocklist_task,
         blocklist_progress,
+        checker,
+        checker_task,
+        updates,
         config,
         paths: paths.clone(),
         watching: None,
@@ -561,6 +584,13 @@ struct Backend {
     blocklist_task: JoinHandle<()>,
     /// The loader's progress, so a finished load publishes a snapshot at once.
     blocklist_progress: watch::Receiver<crate::blocklist::Progress>,
+    /// The update checker's handle: its switch, and the newer release it knows for the view.
+    checker: Checker,
+    /// The checker's task ([`Checker::spawn`]), aborted and awaited on the way out like the
+    /// blocklist loader.
+    checker_task: JoinHandle<()>,
+    /// The checker's news, so a found or forgotten update publishes a snapshot at once.
+    updates: watch::Receiver<Option<Available>>,
     /// What the run started with, its download folder already rooted in the library
     /// (see [`Config::resolve`]), kept current so a missing config file has something
     /// sensible to fall back to.
@@ -648,6 +678,8 @@ impl Backend {
                 Interfaces,
                 /// The blocklist loader answered a load: only a new snapshot to publish.
                 Blocklist,
+                /// The update checker found or forgot an update: only a new snapshot to publish.
+                Updates,
             }
             let wake = tokio::select! {
                 command = commands.recv() => match command {
@@ -672,6 +704,14 @@ impl Backend {
                 changed = self.blocklist_progress.changed(), if !self.blocklist_task.is_finished() => {
                     match changed {
                         Ok(()) => Wake::Blocklist,
+                        Err(_) => Wake::Tick,
+                    }
+                }
+                // A check finished. Once the checker's task is gone its sender is too, and the
+                // branch is switched off rather than spun on.
+                changed = self.updates.changed(), if !self.checker_task.is_finished() => {
+                    match changed {
+                        Ok(()) => Wake::Updates,
                         Err(_) => Wake::Tick,
                     }
                 }
@@ -710,6 +750,10 @@ impl Backend {
                     // The blocklist loader too: no filter lands on a session being saved and closed.
                     self.blocklist_task.abort();
                     let _ = (&mut self.blocklist_task).await;
+                    // The update checker too: a check in flight must not land on a session being
+                    // saved and closed, and the next start asks the switch's answer again anyway.
+                    self.checker_task.abort();
+                    let _ = (&mut self.checker_task).await;
                     if let Some(endpoint) = self.stream.take() {
                         endpoint.shutdown().await;
                     }
@@ -718,7 +762,7 @@ impl Backend {
                 Wake::Command(command) => self.handle(command).await,
                 Wake::AltSpeed(active) => self.set_alt_speed(active).await,
                 Wake::Interfaces => self.rebind().await,
-                Wake::Blocklist | Wake::Tick => {}
+                Wake::Blocklist | Wake::Updates | Wake::Tick => {}
                 Wake::Save => {
                     if let Some(problem) = self.engine.save_periodic().await {
                         self.notify(problem);
@@ -1021,6 +1065,12 @@ impl Backend {
                     self.notify(Notice::Info(SAVED.to_owned()));
                 }
             }
+            SettingsCommand::Save(SettingsChange::Updates(change)) => {
+                self.settings_loaded = true;
+                if self.save_updates(change).await {
+                    self.notify(Notice::Info(SAVED.to_owned()));
+                }
+            }
         }
     }
 
@@ -1079,6 +1129,24 @@ impl Backend {
                 false
             }
         }
+    }
+
+    /// An Updates section saved: the switch written into `config.yaml`, then the checker given the
+    /// new switch and this run's network, in that order, so a save the file refused switches
+    /// nothing. The answer to switching on does not wait for the check: the checker runs it on its
+    /// own task, and `available` arrives with a later read - the publish that follows this save
+    /// already carries the file's new switch.
+    async fn save_updates(&mut self, change: UpdatesChange) -> bool {
+        let check = change.check;
+        if !self
+            .save_config(move |config| config.check_updates = Some(check))
+            .await
+        {
+            return false;
+        }
+        self.config.check_updates = Some(check);
+        self.set_updates_network();
+        true
     }
 
     /// The media player this TUI starts a file in, saved: checked with the same rule a file is read
@@ -1158,6 +1226,8 @@ impl Backend {
         )
         .await;
         let Err(problem) = applied else {
+            // The engine is on the new proxy: the checker's next check goes out the same way.
+            self.set_updates_network();
             return true;
         };
         tracing::warn!(error = %problem, "the saved proxy could not be applied to the engine");
@@ -1170,6 +1240,7 @@ impl Backend {
         {
             // Failed closed: the engine holds the new proxy under its binding and sends nothing until
             // it can build its network on it. That is the setting in force, so it stays saved.
+            self.set_updates_network();
             self.notify(Notice::Error(saved_not_applied(&problem)));
             return false;
         }
@@ -1490,6 +1561,9 @@ impl Backend {
                 if reload {
                     self.load_blocklist();
                 }
+                // Failed closed: the engine holds the new binding, so the checker's next check
+                // goes out the same way.
+                self.set_updates_network();
                 self.notify(Notice::Error(saved_not_applied(&reason)));
                 return false;
             }
@@ -1514,6 +1588,9 @@ impl Backend {
                 if reload {
                     self.load_blocklist();
                 }
+                // The engine is on the new binding: the checker's next check goes out the same
+                // way.
+                self.set_updates_network();
                 self.notify(Notice::Error(saved_partly(&reason)));
                 return false;
             }
@@ -1539,6 +1616,8 @@ impl Backend {
             if reload {
                 self.load_blocklist();
             }
+            // The engine is on the new network: the checker's next check goes out the same way.
+            self.set_updates_network();
             return true;
         };
         // The engine kept what it had: so do the file and this run's view.
@@ -1687,8 +1766,11 @@ impl Backend {
                 )
             },
             advanced: AdvancedView::of(&self.config),
-            // Filled by the update check once it is wired into the backend (Task 2).
-            updates: None,
+            updates: Some(UpdatesView {
+                check: self.config.check_updates,
+                version: crate::update::running_version().into(),
+                available: self.checker.available(),
+            }),
         }
     }
 
@@ -1704,6 +1786,25 @@ impl Backend {
                 offline: self.offline,
             },
         );
+    }
+
+    /// How the update check reaches the network now: the proxy this run's engine is on, the
+    /// interface binding it holds and `--offline` - the same network the blocklist fetch goes out
+    /// on.
+    fn updates_network(&self) -> crate::blocklist::Network {
+        crate::blocklist::Network {
+            proxy: self.config.proxy.clone(),
+            binding: self.binding.clone(),
+            offline: self.offline,
+        }
+    }
+
+    /// Gives the checker the network the blocklist fetches go out on, with the switch as this run's
+    /// file has it: called after every save that moves that network - a proxy or a privacy save -
+    /// so the next check goes out the way the engine does.
+    fn set_updates_network(&self) {
+        let on = self.config.check_updates == Some(true);
+        self.checker.set(on, self.updates_network());
     }
 
     /// Writes the config file after `change` has been made to it, leaving everything else in it alone: it

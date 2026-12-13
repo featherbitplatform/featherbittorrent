@@ -11,7 +11,11 @@
 //! instead of a hung test job.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -348,6 +352,67 @@ fn http() -> reqwest::Client {
         .no_proxy()
         .build()
         .expect("an http client")
+}
+
+/// A web server on `127.0.0.1:0` answering every request with one body, counting the connections it
+/// accepted: the stand-in GitHub the update check asks. A std thread, so the server's own timing
+/// never holds up an answer.
+struct UpdatesServer {
+    addr: SocketAddr,
+    accepted: Arc<AtomicUsize>,
+}
+
+impl UpdatesServer {
+    fn start(body: Vec<u8>) -> UpdatesServer {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let addr = listener.local_addr().expect("its address");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                count.fetch_add(1, Ordering::SeqCst);
+                let body = body.clone();
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() {
+                        return;
+                    }
+                    loop {
+                        let mut header = String::new();
+                        match reader.read_line(&mut header) {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) if header == "\r\n" || header == "\n" => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    let stream = reader.into_inner();
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                });
+            }
+        });
+        UpdatesServer { addr, accepted }
+    }
+
+    /// How many connections the server has accepted: the checker asking is the proof the switch
+    /// reached it.
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+}
+
+/// The answer the stand-in GitHub gives: a release newer than any this workspace ships at, and a
+/// plain release page as its link.
+fn newer_release() -> Vec<u8> {
+    format!(
+        r#"{{"tag_name":"v9.0.0","html_url":"{}tag/v9.0.0"}}"#,
+        fbtt_core::update::RELEASES_PREFIX
+    )
+    .into_bytes()
 }
 
 /// A `GET` with the bearer token.
@@ -5295,4 +5360,228 @@ async fn an_engine_refusal_puts_the_advanced_settings_back() {
     let Served { dir, server, .. } = served;
     let _ = within(server.shutdown()).await;
     drop(dir);
+}
+
+/// `GET /api/v1/settings` carries the Updates section, unanswered: `check` is null, the version is
+/// the running one, and nothing is known. A server from before the section answers without it; this
+/// one has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_settings_has_the_updates_section_unanswered() {
+    let served = Served::start("settings-updates-unanswered", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+    let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+    let updates = &view["updates"];
+    assert!(updates.is_object(), "the section is there: {view}");
+    assert!(
+        updates["check"].is_null(),
+        "never answered is null, not off: {updates}"
+    );
+    assert_eq!(
+        updates["version"],
+        fbtt_core::update::running_version(),
+        "the version is the running one"
+    );
+    assert!(
+        updates["available"].is_null(),
+        "nothing is known: {updates}"
+    );
+    served.stop().await;
+}
+
+/// A PUT saves the switch and answers with the view: 200, `updates.check` in the answer, in a
+/// following GET, and in the file - both ways round.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_updates_saves_and_answers_with_the_view() {
+    let served = Served::start("settings-updates-save", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/updates"),
+        &token,
+        json!({ "check": true }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = body(response).await;
+    assert_eq!(
+        view["updates"]["check"],
+        json!(true),
+        "the answer carries the saved switch: {view}"
+    );
+    assert_eq!(
+        view["updates"]["version"],
+        fbtt_core::update::running_version(),
+        "{view}"
+    );
+
+    let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+    assert_eq!(
+        view["updates"]["check"],
+        json!(true),
+        "a following GET says so: {view}"
+    );
+
+    let file = Config::load_for_edit(&served.file())
+        .expect("the config reads back")
+        .expect("a file was written");
+    assert_eq!(file.check_updates, Some(true), "the file holds the switch");
+
+    // And off again: the same route, the same answers.
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/updates"),
+        &token,
+        json!({ "check": false }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = body(response).await;
+    assert_eq!(view["updates"]["check"], json!(false), "{view}");
+
+    let file = Config::load_for_edit(&served.file())
+        .expect("the config reads back")
+        .expect("a file was written");
+    assert_eq!(file.check_updates, Some(false), "the file holds the switch");
+
+    served.stop().await;
+}
+
+/// A body missing `check`, carrying a non-boolean one, or carrying an extra key is a badly shaped
+/// request: the status the Advanced route gives a bad body, and the file unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_updates_refuses_a_bad_body() {
+    let served = Served::start("settings-updates-bad-body", with_alice).await;
+    served.save_config(&with_alice(served.dir.path()));
+    let client = http();
+    let token = bearer(&served).await;
+    let before = bytes(&served.file());
+
+    for body in [
+        json!({}),
+        json!({ "check": "yes" }),
+        json!({ "check": true, "x": 1 }),
+    ] {
+        let response = put_bearer(
+            &client,
+            &served.url("/api/v1/settings/updates"),
+            &token,
+            body.clone(),
+        )
+        .await;
+        let (status, code, _) = error_of(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(code, "invalid_request", "{body}");
+    }
+    assert_eq!(bytes(&served.file()), before, "nothing was written");
+
+    served.stop().await;
+}
+
+/// The route needs a login: without the bearer the answer is 401 and nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_updates_needs_a_login() {
+    let served = Served::start("settings-updates-login", with_alice).await;
+    served.save_config(&with_alice(served.dir.path()));
+    let client = http();
+    let before = bytes(&served.file());
+
+    let response = within(
+        client
+            .put(served.url("/api/v1/settings/updates"))
+            .json(&json!({ "check": true }))
+            .send(),
+    )
+    .await
+    .expect("the server answered");
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "the route needs a login"
+    );
+    assert_eq!(bytes(&served.file()), before, "nothing was written");
+
+    served.stop().await;
+}
+
+/// A found update shows in the view and goes when the switch goes off: the stand-in GitHub answers
+/// a newer release, and the server's options point its checker at it - the way the blocklist tests
+/// reach a loopback server, with both test fields set.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_found_update_shows_in_the_view_and_goes_when_switched_off() {
+    let server = UpdatesServer::start(newer_release());
+    let options = EngineOptions::new(false)
+        .with_blocklist_from(server.addr)
+        .with_updates_at(server.addr);
+    let served =
+        Served::start_with_options("settings-updates-found", options, loopback, with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/updates"),
+        &token,
+        json!({ "check": true }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = body(response).await;
+    assert_eq!(view["updates"]["check"], json!(true), "{view}");
+
+    // The check runs on the server's own task: the answer arrives with a later read.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let available = loop {
+        let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+        if view["updates"]["available"].is_object() {
+            break view["updates"]["available"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the found update never showed: {view}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(
+        available["version"],
+        json!("9.0.0"),
+        "the newer release is the parsed one: {available}"
+    );
+    assert_eq!(
+        available["url"],
+        json!(format!("{}tag/v9.0.0", fbtt_core::update::RELEASES_PREFIX)),
+        "the link is the release page: {available}"
+    );
+    assert!(
+        server.accepted() >= 1,
+        "the checker asked the stand-in GitHub: {}",
+        server.accepted()
+    );
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/updates"),
+        &token,
+        json!({ "check": false }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Switching off stops the schedule and forgets a known update; a read confirms it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+        if view["updates"]["available"].is_null() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the known update never went: {view}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    served.stop().await;
 }

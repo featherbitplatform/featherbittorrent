@@ -58,9 +58,9 @@ use fbtt_core::{
     AdvancedChange, AdvancedView, AltSpeedConfig, Binding, Config, ConnectionChange,
     ConnectionView, DownloadsChange, DownloadsView, LiveLimits, OnCompleteView, PrivacyConfig,
     PrivacyView, ProxyChange, ProxyProblem, ProxySetting, ProxyType, ProxyView, SeedingConfig,
-    SettingsProblem, SettingsView, engine_network, next_base, port_change, port_not_free,
-    privacy_base, validate_advanced, validate_alt_speed, validate_connection, validate_downloads,
-    validate_privacy, validate_seeding,
+    SettingsProblem, SettingsView, UpdatesView, engine_network, next_base, port_change,
+    port_not_free, privacy_base, validate_advanced, validate_alt_speed, validate_connection,
+    validate_downloads, validate_privacy, validate_seeding,
 };
 use serde::Deserialize;
 
@@ -364,6 +364,9 @@ pub(super) async fn put_proxy(
             move |config: &Config| {
                 // The proxy as the file now holds it: what this run reports once the engine holds it.
                 let saved_proxy = config.proxy.clone();
+                // The switch as the file now holds it: the checker's next check goes out on the
+                // proxy this save leaves the engine with, whichever way the save ends.
+                let on = config.check_updates == Some(true);
                 async move {
                 let (engine, keychain_before, keychain_now) = {
                     let previous = locked(&previous);
@@ -415,6 +418,8 @@ pub(super) async fn put_proxy(
                 .await
                 else {
                     applying.set_engine_proxy(engine);
+                    // The engine is on the new proxy: the checker's next check goes out the same way.
+                    applying.set_updates(on);
                     return Ok(());
                 };
                 tracing::warn!(problem = %problem, "the saved proxy could not be applied");
@@ -430,6 +435,8 @@ pub(super) async fn put_proxy(
                     // the file, the keychain and this run's view keep it.
                     applying.set_running_proxy(saved_proxy);
                     applying.set_engine_proxy(engine);
+                    // The engine holds the new proxy: the checker's next check goes out the same way.
+                    applying.set_updates(on);
                     return Err(RouteError::new(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "interface_not_applied",
@@ -693,8 +700,11 @@ async fn view(
             )
         },
         advanced: AdvancedView::of(config),
-        // Filled by the update check once it is wired into the server (Task 2).
-        updates: None,
+        updates: Some(UpdatesView {
+            check: config.check_updates,
+            version: fbtt_core::update::running_version().to_owned(),
+            available: shared.checker().available(),
+        }),
     })
 }
 
@@ -1148,6 +1158,48 @@ pub(super) async fn put_advanced(
     Ok(Json(view(&shared, &config, &headers).await?))
 }
 
+/// The body `PUT /api/v1/settings/updates` takes: the switch, and nothing else. A body that leaves
+/// it out or carries one this route does not know is a badly shaped request, not a section with a
+/// value guessed for it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UpdatesBody {
+    /// Whether this server asks GitHub once a day for a newer version.
+    check: bool,
+}
+
+/// `PUT /api/v1/settings/updates`: the update check's switch, saved to `config.yaml` and handed to
+/// this server's own checker, answering the view the save left behind.
+///
+/// The switch going on starts a check at once, but the answer does not wait for it: the checker
+/// runs the check on its own task, and `available` arrives with a later read. The switch going off
+/// stops the schedule and forgets a known update at once, inside the same write.
+pub(super) async fn put_updates(
+    State(shared): State<Arc<Shared>>,
+    headers: HeaderMap,
+    given: Result<Json<UpdatesBody>, JsonRejection>,
+) -> Result<Json<SettingsView>, RouteError> {
+    let Json(body) = given?;
+    let check = body.check;
+    let applying = Arc::clone(&shared);
+    let config = shared
+        .write_config(
+            move |config| {
+                config.check_updates = Some(check);
+                Ok(())
+            },
+            move |config| {
+                // The checker follows the file: on, one check at once and then every day; off, no
+                // more checks and a known update forgotten. The check itself runs on the
+                // checker's own task, so this does not wait for it.
+                applying.set_updates(config.check_updates == Some(true));
+            },
+        )
+        .await
+        .map_err(|error| error.named(CONFIG_UNREADABLE))?;
+    Ok(Json(view(&shared, &config, &headers).await?))
+}
+
 /// `GET /api/v1/settings/interfaces`: the network interfaces the engine's machine has now, each with its
 /// addresses (`[{"name": "...", "addresses": ["..."]}]`), names display-safe: what a surface offers
 /// beside `Any` for the Privacy section's interface.
@@ -1234,10 +1286,13 @@ pub(super) async fn put_privacy(
                 config.privacy = saved;
                 Ok(config)
             },
-            move |_config: &Config| {
+            move |config: &Config| {
                 // The proxy the engine holds, password included: the file's copy has none on the
                 // desktop app's engine, and the engine would be handed a login without its password.
                 let proxy = applying.engine_proxy();
+                // The switch as the file now holds it: the checker's next check goes out on the
+                // binding this save leaves the engine with, whichever way the save ends.
+                let on = config.check_updates == Some(true);
                 async move {
                     // A source that changed is loaded once the save stands: asked for here, under the
                     // lock, and loaded on the loader's own task, so the answer does not wait for it.
@@ -1284,6 +1339,9 @@ pub(super) async fn put_privacy(
                             if reload {
                                 applying.request_blocklist(change.blocklist.clone());
                             }
+                            // Failed closed: the engine holds the new binding, so the checker's
+                            // next check goes out the same way.
+                            applying.set_updates(on);
                             return Err(RouteError::new(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "interface_not_applied",
@@ -1311,6 +1369,9 @@ pub(super) async fn put_privacy(
                             if reload {
                                 applying.request_blocklist(change.blocklist.clone());
                             }
+                            // The engine is on the new binding: the checker's next check goes out
+                            // the same way.
+                            applying.set_updates(on);
                             return Err(RouteError::new(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "privacy_not_applied",
@@ -1337,6 +1398,9 @@ pub(super) async fn put_privacy(
                         if reload {
                             applying.request_blocklist(change.blocklist.clone());
                         }
+                        // The engine is on the new network: the checker's next check goes out the
+                        // same way.
+                        applying.set_updates(on);
                         return Ok(());
                     };
                     // The engine kept what it had: so do the file and this run's view.

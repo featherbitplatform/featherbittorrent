@@ -193,6 +193,10 @@ pub struct Server {
     /// The blocklist loader ([`fbtt_core::blocklist::Blocklist::spawn`]). Aborted and awaited in
     /// [`shutdown`](Self::shutdown) beside the watcher, so no filter lands on a session being written out.
     blocklist: JoinHandle<()>,
+    /// The update checker's task ([`fbtt_core::update::Checker::spawn`]). Aborted and awaited in
+    /// [`shutdown`](Self::shutdown) beside the blocklist loader, so a check in flight does not land
+    /// on a session being written out.
+    updates: JoinHandle<()>,
 }
 
 impl Server {
@@ -582,6 +586,18 @@ impl Server {
             options.blocklist_exempt(),
         );
         let start_blocklist = config.privacy.blocklist.clone();
+        // The update checker, beside the blocklist loader and stopped the same way. It starts
+        // switched off and takes its switch and network from the config's `check_updates` key and
+        // this run's network; the address asked is `LATEST_URL` unless a test's options pointed it
+        // at a loopback server (see `fbtt_core::EngineOptions::updates_at`), so a run only ever
+        // asks GitHub.
+        let latest = match options.updates_at() {
+            Some(addr) => format!("http://{addr}"),
+            None => fbtt_core::update::LATEST_URL.to_owned(),
+        };
+        let (checker, checker_task) =
+            fbtt_core::update::Checker::spawn(options.blocklist_exempt(), &latest);
+        let check_updates = config.check_updates;
         let shared = Arc::new(Shared::new(
             config,
             paths.clone(),
@@ -598,11 +614,17 @@ impl Server {
             &options,
             binding,
             blocklist,
+            checker,
         ));
         // The first load, now that the engine is up. A list that fails to load does not stop the start: it
         // is logged and the state's problem says so.
         if start_blocklist.is_some() {
             shared.request_blocklist(start_blocklist);
+        }
+        // The checker's first switch, now that the routes know it: a file that says
+        // `check_updates: true` starts a check at once, exactly as a save that turns it on does.
+        if check_updates == Some(true) {
+            shared.set_updates(true);
         }
 
         // The interface watcher lists; the task below applies each list under the config lock, the way
@@ -715,6 +737,7 @@ impl Server {
             watcher,
             rebinding,
             blocklist: blocklist_task,
+            updates: checker_task,
         })
     }
 
@@ -890,6 +913,7 @@ impl Server {
             watcher,
             rebinding,
             blocklist,
+            updates,
         } = self;
         shared.automation().shutdown();
         api.shutdown().await;
@@ -911,6 +935,10 @@ impl Server {
         let _ = rebinding.await;
         blocklist.abort();
         let _ = blocklist.await;
+        // The update checker too: a check in flight must not land on a session being written out,
+        // and the next start asks the switch's answer again anyway.
+        updates.abort();
+        let _ = updates.await;
         let _ = alt_edges.await;
         // The save task's cue to do the last one. A full queue means it has already been told, or the
         // task is gone; either way the send has nothing to wait for.

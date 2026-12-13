@@ -17,14 +17,25 @@
 //!
 //! The network is never contacted here: [`check`] takes its fetch as a parameter, so tests answer
 //! themselves, and [`check_with`] is the one place a run's fetcher is handed in.
+//!
+//! A running program drives the check through [`Checker`], the handle beside the blocklist loader's:
+//! it owns the schedule (one check at once when the switch goes on, then one every [`INTERVAL`]),
+//! drops an answer a newer request supersedes, and publishes what the last successful check found
+//! on a `watch` channel. Its task takes the address to ask as a parameter - [`LATEST_URL`] in a run,
+//! a test's loopback server when the run's options point it there - and no config key or environment
+//! variable moves it, so a release build only ever asks GitHub.
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
-use crate::blocklist::fetch::{Fetcher, Limits};
+use crate::blocklist::fetch::{Fetcher, Limits, Network};
+use crate::settings::UpdatesView;
 
 /// The address the check asks: GitHub's latest release of this repository.
 pub const LATEST_URL: &str =
@@ -188,21 +199,227 @@ where
     parse_release(&body, running)
 }
 
-/// What [`check`] says when its own address does not parse, which a constant address never does.
+/// What a check says when the address it was told to ask does not parse, which a constant address
+/// never does.
 const LATEST_URL_BROKEN: &str = "the check has no address to ask";
 
 /// The same check through a run's fetcher: the proxy, the interface binding and `--offline` as that
 /// run has them.
 pub async fn check_with(fetcher: &Fetcher, running: &str) -> Result<Option<Available>, String> {
-    check(running, |url, limits| async move {
-        fetcher.fetch_with(&url, &limits).await
-    })
-    .await
+    check_with_at(fetcher, LATEST_URL, running).await
+}
+
+/// The same check through a run's fetcher, asking `latest` in place of [`LATEST_URL`]: the address a
+/// run's options point the checker at when a test stands a loopback server up for it, and
+/// [`LATEST_URL`] in a run. Nothing in a release build changes the address asked (no config key, no
+/// environment variable), so a run only ever asks GitHub.
+pub async fn check_with_at(
+    fetcher: &Fetcher,
+    latest: &str,
+    running: &str,
+) -> Result<Option<Available>, String> {
+    let url = Url::parse(latest).map_err(|_| LATEST_URL_BROKEN)?;
+    let body = fetcher.fetch_with(&url, &limits()).await?;
+    parse_release(&body, running)
+}
+
+/// A remote server's Updates section, cleaned: the server's answer is remote input like any other
+/// here. The link goes through [`release_link`], so it is a plain release page or [`FALLBACK_URL`];
+/// each version is kept only when it parses as a version and is then printed from the parsed value,
+/// an `available` whose version does not parse is dropped (`None`), and a `version` that does not
+/// parse becomes the empty string. The switch is the server's own answer and travels as it is.
+pub fn cleaned(view: UpdatesView) -> UpdatesView {
+    UpdatesView {
+        check: view.check,
+        version: version_of(&view.version)
+            .map(|version| version.to_string())
+            .unwrap_or_default(),
+        available: view.available.and_then(|found| {
+            let version = version_of(&found.version)?;
+            Some(Available {
+                version: version.to_string(),
+                url: release_link(&found.url),
+            })
+        }),
+    }
+}
+
+/// What one [`Checker::set`] asked for: the switch, and the network the checks go out on from now on.
+#[derive(Debug, Clone)]
+struct Request {
+    /// Whether the check runs: on, one check at once (when the switch just went on) and one every
+    /// [`INTERVAL`]; off, no more checks and a known update is forgotten.
+    on: bool,
+    /// How the check reaches the network: the proxy, the interface binding and `--offline` the run
+    /// has. A request that moves it gives the next check the new network.
+    network: Network,
+}
+
+/// The update checker's handle: switch it, and read what it knows.
+#[derive(Debug, Clone)]
+pub struct Checker {
+    requests: watch::Sender<(u64, Option<Request>)>,
+    published: watch::Receiver<Option<Available>>,
+}
+
+impl Checker {
+    /// Starts the checker's task, switched off. `exempt` is the one non-public address a test allowed
+    /// (the same value the blocklist loader takes); `latest` is the address asked, [`LATEST_URL`] in
+    /// a run. The task ends when this handle is dropped; a run aborts and awaits it at shutdown.
+    pub fn spawn(exempt: Option<SocketAddr>, latest: &str) -> (Checker, JoinHandle<()>) {
+        let (requests, receiver) = watch::channel((0, None));
+        let (published, available) = watch::channel(None);
+        let task = tokio::spawn(run(exempt, latest.to_owned(), receiver, published));
+        (
+            Checker {
+                requests,
+                published: available,
+            },
+            task,
+        )
+    }
+
+    /// Switches the check on or off, with the network it must use from now on (proxy, binding,
+    /// offline). On: one check at once, then one every [`INTERVAL`]. Off: no more checks, and a known
+    /// update is forgotten at once. Calling it again while on with a changed network uses the new
+    /// network for the next check and does NOT check again at once; switching off then on checks at
+    /// once.
+    pub fn set(&self, on: bool, network: Network) {
+        self.requests.send_modify(|value| {
+            value.0 += 1;
+            value.1 = Some(Request {
+                on,
+                network: network.clone(),
+            });
+        });
+    }
+
+    /// The newer release the last successful check found, if any.
+    pub fn available(&self) -> Option<Available> {
+        self.published.borrow().clone()
+    }
+
+    /// Wakes when [`available`](Self::available) changes, like the blocklist loader's
+    /// [`subscribe`](crate::blocklist::Blocklist::subscribe): a backend reads it to publish a new
+    /// snapshot the moment an update is found or forgotten.
+    pub fn subscribe(&self) -> watch::Receiver<Option<Available>> {
+        self.published.clone()
+    }
+}
+
+/// One on period of the checker: the network the checks go out on, when the next one is due, and
+/// whether the period has run its first check yet (the at-once check of a switch that just went on).
+/// A request that arrives while on replaces the network and keeps the rest, so the new network is
+/// used by the next check and no check runs at once.
+struct Schedule {
+    network: Network,
+    due: tokio::time::Instant,
+    started: bool,
+}
+
+/// The checker's task: the schedule [`Checker::set`] asks for. An answer is applied only while the
+/// request that set the period in force is still the newest one - the blocklist loader's generation
+/// rule, so a check that finishes after the switch went off (or moved) sets nothing - and a failed
+/// check is logged at info level with its reason alone, keeping what was known and never retrying
+/// before the next interval. The task ends when the handle's sender is dropped.
+async fn run(
+    exempt: Option<SocketAddr>,
+    latest: String,
+    mut requests: watch::Receiver<(u64, Option<Request>)>,
+    published: watch::Sender<Option<Available>>,
+) {
+    let mut available: Option<Available> = None;
+    let mut schedule: Option<Schedule> = None;
+    loop {
+        let request = requests.borrow_and_update().1.clone().unwrap_or(Request {
+            on: false,
+            network: Network::default(),
+        });
+        if !request.on {
+            // Off: no more checks, and a known update is forgotten at once.
+            schedule = None;
+            if available.is_some() {
+                available = None;
+                published.send_replace(None);
+            }
+            if requests.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        // On: a switch that just went on gets a schedule whose first check runs at once; one that
+        // was already on keeps its schedule, and the new network is used by its next check.
+        match &mut schedule {
+            Some(schedule) => schedule.network = request.network,
+            None => {
+                schedule = Some(Schedule {
+                    network: request.network,
+                    due: tokio::time::Instant::now(),
+                    started: false,
+                })
+            }
+        }
+        // The on period: checks every INTERVAL, until a newer request takes the switch off or moves
+        // its network, or the handle is dropped.
+        loop {
+            let due_now = {
+                let Some(schedule) = schedule.as_ref() else {
+                    break;
+                };
+                !schedule.started || tokio::time::Instant::now() >= schedule.due
+            };
+            if !due_now {
+                // Wait for the deadline or for a newer request, whichever comes first: a newer
+                // request ends the period, and the outer loop answers it (the schedule keeps its
+                // deadline and takes the new network for its next check).
+                let due = schedule.as_ref().expect("the period is on").due;
+                tokio::select! {
+                    changed = requests.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    _ = tokio::time::sleep_until(due) => {}
+                }
+            }
+            // One check, under the network the period carries. The next one is due a full
+            // interval after this one STARTS: the anchor is the start, not the answer, so a
+            // check whose answer arrives after the clock jumped does not move the schedule.
+            let asked = requests.borrow().0;
+            let started_at = tokio::time::Instant::now();
+            let network = schedule.as_ref().expect("the period is on").network.clone();
+            let fetcher = Fetcher::for_run(network, exempt);
+            let outcome = check_with_at(&fetcher, &latest, running_version()).await;
+            let Some(schedule) = schedule.as_mut() else {
+                break;
+            };
+            schedule.started = true;
+            schedule.due = started_at + INTERVAL;
+            // The answer is applied only while this period is still the one in force: a newer
+            // request (the switch off, or its network moved) arrived while the check ran. A failed
+            // check keeps what was known, said with its reason alone: the person is never shown an
+            // error, and nothing retries before the next interval.
+            if requests.borrow().0 == asked {
+                match outcome {
+                    Ok(found) => {
+                        available = found.clone();
+                        published.send_replace(found);
+                    }
+                    Err(reason) => {
+                        tracing::info!(reason = %reason, "the update check could not reach GitHub");
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, Write as _};
+    use std::sync::Arc;
 
     /// One release answer: the keys this check reads, with the rest left to the caller.
     fn answer(tag: &str) -> String {
@@ -478,5 +695,392 @@ mod tests {
             "the fetch's reason is the check's error"
         );
         assert_eq!(asks.load(Ordering::SeqCst), 1, "the check asks once");
+    }
+
+    /// A gate a held answer waits at, and the mark it leaves once it has answered (the blocklist
+    /// test's, in miniature).
+    #[derive(Default)]
+    struct Gate {
+        state: std::sync::Mutex<(bool, bool)>,
+        changed: std::sync::Condvar,
+    }
+
+    impl Gate {
+        fn open(&self) {
+            self.state.lock().expect("the gate").0 = true;
+            self.changed.notify_all();
+        }
+
+        /// Waits until the gate is open, for at most thirty seconds.
+        fn wait_open(&self) {
+            let guard = self.state.lock().expect("the gate");
+            let _ = self
+                .changed
+                .wait_timeout_while(guard, Duration::from_secs(30), |state| !state.0);
+        }
+
+        fn mark_answered(&self) {
+            self.state.lock().expect("the gate").1 = true;
+            self.changed.notify_all();
+        }
+
+        fn answered(&self) -> bool {
+            self.state.lock().expect("the gate").1
+        }
+    }
+
+    /// What the stand-in GitHub answers the next request with.
+    #[derive(Clone)]
+    enum Reply {
+        /// `200` and these bytes.
+        Body(Vec<u8>),
+        /// `500`: a failed check, the fetch's own error.
+        Refused,
+        /// `200` and these bytes, but only after the gate opens.
+        Held(Vec<u8>, Arc<Gate>),
+    }
+
+    /// A web server on `127.0.0.1:0` answering every request from a queue of [`Reply`]s (the last
+    /// one repeats), counting the connections it accepted: the stand-in GitHub the checker is
+    /// pointed at. A std thread, so a paused clock never holds up its answering.
+    struct CheckServer {
+        addr: SocketAddr,
+        accepted: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CheckServer {
+        fn start(replies: Vec<Reply>) -> CheckServer {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+            let addr = listener.local_addr().expect("its address");
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let replies = Arc::new(std::sync::Mutex::new(replies));
+            let (count, queue) = (Arc::clone(&accepted), Arc::clone(&replies));
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { continue };
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let queue = Arc::clone(&queue);
+                    std::thread::spawn(move || serve_one(stream, &queue));
+                }
+            });
+            CheckServer { addr, accepted }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn accepted(&self) -> usize {
+            self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn serve_one(stream: std::net::TcpStream, queue: &std::sync::Mutex<Vec<Reply>>) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut reader = std::io::BufReader::new(stream);
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() {
+            return;
+        }
+        loop {
+            let mut header = String::new();
+            match reader.read_line(&mut header) {
+                Ok(0) | Err(_) => return,
+                Ok(_) if header == "\r\n" || header == "\n" => break,
+                Ok(_) => {}
+            }
+        }
+        // The last reply repeats: a queue of one answers every request with it.
+        let reply = {
+            let mut queue = queue.lock().expect("the reply queue");
+            if queue.len() > 1 {
+                queue.remove(0)
+            } else {
+                queue[0].clone()
+            }
+        };
+        let mut stream = reader.into_inner();
+        match reply {
+            Reply::Body(body) => {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+            Reply::Refused => {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 500 Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+            }
+            Reply::Held(body, gate) => {
+                gate.wait_open();
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+                gate.mark_answered();
+            }
+        }
+    }
+
+    /// A release answer newer than any this workspace ships at.
+    fn newer_answer() -> Vec<u8> {
+        format!(r#"{{"tag_name":"v9.0.0","html_url":"{RELEASES_PREFIX}tag/v9.0.0"}}"#).into_bytes()
+    }
+
+    /// The checker pointed at `server`: its address allowed (the fetcher's one exemption, so the
+    /// plain `http` loopback address works) and asked instead of [`LATEST_URL`].
+    fn checker_at(server: &CheckServer) -> (Checker, JoinHandle<()>) {
+        Checker::spawn(Some(server.addr), &server.url())
+    }
+
+    /// How long a real-time wait in these tests may take. The paused clock's sleeps spend almost
+    /// none of it, and the stand-in server and the checker's answers need real time.
+    const REAL_WAIT: Duration = Duration::from_secs(10);
+
+    /// Waits until `ready` holds, for at most `within` of real time, and answers whether it held.
+    /// The bound is real time, not the paused clock: the stand-in server is std threads and the
+    /// checker's answers travel over real sockets, while the clock's sleeps spend almost none of
+    /// it. Each iteration advances the clock by a millisecond, so the checker's own timers are not
+    /// starved of it.
+    async fn wait_for_within(within: Duration, mut ready: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        while !ready() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        true
+    }
+
+    /// Advances the paused clock by `by` in steps, stopping as soon as `enough` holds. A single
+    /// big jump would expire a fetch's 15-second deadline while the machine does nothing: the
+    /// checker's connection and the stand-in server's answering need real time, and each step
+    /// parks the runtime, which gives it. The step is coarse because each idle step costs real
+    /// time; a fetch still gets every park between its start and its deadline.
+    async fn advance_by_steps(by: Duration, mut enough: impl FnMut() -> bool) {
+        let step = Duration::from_millis(100);
+        let mut left = by;
+        while left > step && !enough() {
+            tokio::time::sleep(step).await;
+            left -= step;
+        }
+    }
+
+    /// Spawned and left off, two days pass and nothing is asked: the schedule runs only while the
+    /// switch is on.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn off_means_no_request() {
+        let server = CheckServer::start(vec![Reply::Body(newer_answer())]);
+        let (checker, task) = checker_at(&server);
+        tokio::time::sleep(INTERVAL * 2).await;
+        // A wrongly switched-on checker asks at once: give it a bounded moment in real time to,
+        // so the assertion is about the schedule and never about a race.
+        wait_for_within(Duration::from_millis(500), || server.accepted() > 0).await;
+        assert_eq!(
+            server.accepted(),
+            0,
+            "a checker left off asks nothing, however long passes"
+        );
+        assert_eq!(checker.available(), None, "and knows nothing");
+        drop(checker);
+        let _ = task.await;
+    }
+
+    /// One request right after `set(true)`, and the next only a full [`INTERVAL`] later: the schedule
+    /// checks at once and then daily, and not before.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn switching_on_checks_at_once_then_daily() {
+        let server = CheckServer::start(vec![Reply::Body(newer_answer())]);
+        let (checker, task) = checker_at(&server);
+        checker.set(true, Network::default());
+        wait_for_within(REAL_WAIT, || server.accepted() >= 1).await;
+        assert_eq!(
+            server.accepted(),
+            1,
+            "switching on checks at once, and only once"
+        );
+        // Inside the interval: nothing more.
+        tokio::time::sleep(INTERVAL - Duration::from_secs(60)).await;
+        assert_eq!(
+            server.accepted(),
+            1,
+            "the second check is not before the interval is up"
+        );
+        // Past it: the daily check runs. The clock moves in steps, so the checker's connection
+        // gets real time between them (see `advance_by_steps`).
+        advance_by_steps(Duration::from_secs(120), || server.accepted() >= 2).await;
+        wait_for_within(REAL_WAIT, || server.accepted() >= 2).await;
+        assert_eq!(server.accepted(), 2, "then one check every interval");
+        drop(checker);
+        let _ = task.await;
+    }
+
+    /// A newer release is known from the moment the check answers, and forgotten the moment the
+    /// switch goes off.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_newer_release_is_known_until_switched_off() {
+        let server = CheckServer::start(vec![Reply::Body(newer_answer())]);
+        let (checker, task) = checker_at(&server);
+        checker.set(true, Network::default());
+        wait_for_within(REAL_WAIT, || server.accepted() >= 1).await;
+        wait_for_within(REAL_WAIT, || checker.available().is_some()).await;
+        let found = checker
+            .available()
+            .expect("the check answered inside the real-time wait");
+        assert_eq!(
+            found.version, "9.0.0",
+            "the newer release is the parsed one: {found:?}"
+        );
+        assert_eq!(
+            found.url,
+            format!("{RELEASES_PREFIX}tag/v9.0.0"),
+            "the link is the release page: {found:?}"
+        );
+        checker.set(false, Network::default());
+        // The forget happens on the checker's task: give it a bounded moment, then judge it.
+        wait_for_within(REAL_WAIT, || checker.available().is_none()).await;
+        assert_eq!(
+            checker.available(),
+            None,
+            "switching off forgets a known update at once"
+        );
+        drop(checker);
+        let _ = task.await;
+    }
+
+    /// A check that fails keeps what the last successful one found: the answer an error gets is
+    /// nothing changed, never nothing known.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_failed_check_keeps_what_was_known() {
+        let server = CheckServer::start(vec![Reply::Body(newer_answer()), Reply::Refused]);
+        let (checker, task) = checker_at(&server);
+        checker.set(true, Network::default());
+        wait_for_within(REAL_WAIT, || server.accepted() >= 1).await;
+        wait_for_within(REAL_WAIT, || checker.available().is_some()).await;
+        // The next interval's check is refused. The clock moves in steps, so the checker's
+        // connection gets real time between them (see `advance_by_steps`).
+        advance_by_steps(INTERVAL + Duration::from_secs(60), || {
+            server.accepted() >= 2
+        })
+        .await;
+        wait_for_within(REAL_WAIT, || server.accepted() >= 2).await;
+        // The refused check finishes on the checker's task: give it real time to finish, then
+        // judge what it kept.
+        wait_for_within(Duration::from_secs(2), || false).await;
+        assert_eq!(
+            checker.available().map(|found| found.version),
+            Some("9.0.0".to_owned()),
+            "a failed check keeps what was known"
+        );
+        drop(checker);
+        let _ = task.await;
+    }
+
+    /// A check that finishes after the switch went off sets nothing: its answer arrives under a
+    /// generation the newer request has already moved past, so it is dropped, and nothing is
+    /// published in between - not even for a moment.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_late_answer_after_switching_off_is_dropped() {
+        let gate = Arc::new(Gate::default());
+        let server = CheckServer::start(vec![Reply::Held(newer_answer(), Arc::clone(&gate))]);
+        let (checker, task) = checker_at(&server);
+        let watched = checker.subscribe();
+        checker.set(true, Network::default());
+        wait_for_within(REAL_WAIT, || server.accepted() >= 1).await;
+        // The switch goes off while the answer is still held, and the answer arrives after it.
+        checker.set(false, Network::default());
+        gate.open();
+        wait_for_within(REAL_WAIT, || gate.answered()).await;
+        assert!(
+            gate.answered(),
+            "the held answer was sent, after the switch went off"
+        );
+        assert_eq!(
+            checker.available(),
+            None,
+            "the late answer is dropped: the switch went off while it ran"
+        );
+        // The watch is version-based, so even a Some followed by a None counts as published: a
+        // transient answer cannot hide from it. Give the checker a bounded moment in real time to
+        // process the late answer, then judge what it published.
+        wait_for_within(Duration::from_millis(500), || {
+            watched.has_changed().unwrap_or(true)
+        })
+        .await;
+        assert!(
+            !watched.has_changed().expect("the watch is open"),
+            "nothing was published after the switch went off: the late answer is dropped"
+        );
+        drop(checker);
+        let _ = task.await;
+    }
+
+    /// A remote server's link that is not a plain release page becomes the fallback, and a plain
+    /// release page is kept as the server spelled it.
+    #[test]
+    fn a_remote_servers_link_elsewhere_is_replaced() {
+        let replaced = cleaned(UpdatesView {
+            check: None,
+            version: "1.0.0".to_owned(),
+            available: Some(Available {
+                version: "9.0.0".to_owned(),
+                url: "https://example.com/elsewhere".to_owned(),
+            }),
+        });
+        let found = replaced.available.expect("the notice stays");
+        assert_eq!(
+            found.url, FALLBACK_URL,
+            "a link elsewhere is replaced: {found:?}"
+        );
+        let kept = cleaned(UpdatesView {
+            check: None,
+            version: "1.0.0".to_owned(),
+            available: Some(Available {
+                version: "9.0.0".to_owned(),
+                url: format!("{RELEASES_PREFIX}tag/v9.0.0"),
+            }),
+        });
+        assert_eq!(
+            kept.available.map(|found| found.url),
+            Some(format!("{RELEASES_PREFIX}tag/v9.0.0")),
+            "a plain release page is kept"
+        );
+    }
+
+    /// A remote server's version is printed from the parsed value: one that does not parse drops the
+    /// notice and empties the section's version, and a parseable one comes back printed again.
+    #[test]
+    fn a_remote_servers_version_is_printed_from_the_parsed_value() {
+        let dropped = cleaned(UpdatesView {
+            check: Some(true),
+            version: "9.0.0\u{1b}[31m".to_owned(),
+            available: Some(Available {
+                version: "9.0.0\u{1b}[31m".to_owned(),
+                url: format!("{RELEASES_PREFIX}tag/v9.0.0"),
+            }),
+        });
+        assert_eq!(
+            dropped.available, None,
+            "an available version that does not parse drops the notice"
+        );
+        assert_eq!(
+            dropped.version, "",
+            "a version that does not parse becomes the empty string"
+        );
+        assert_eq!(dropped.check, Some(true), "the switch travels as it is");
+        let printed = cleaned(UpdatesView {
+            check: None,
+            version: "9.0.0".to_owned(),
+            available: Some(Available {
+                version: "9.0.0".to_owned(),
+                url: "https://example.com/x".to_owned(),
+            }),
+        });
+        assert_eq!(
+            printed.available.map(|found| found.version),
+            Some("9.0.0".to_owned()),
+            "a parseable version is printed from the parsed value"
+        );
     }
 }
