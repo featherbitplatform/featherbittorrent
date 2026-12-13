@@ -4,9 +4,9 @@
  * `Back to torrents` stays fixed at the top. Groups: Torrents (Downloads, Speed, Proxy, Seeding,
  * Connection, Privacy, Advanced, Updates), Access (Devices, Keyboard
  * shortcuts) and, inside the desktop app only, This app (Window, Serve the web UI, Instances, supplied
- * by {@link useDesktopSettings}); a section that is not built yet is not listed, and the `Updates`
- * section is listed only when the loaded settings carry the server's `updates` section, because an
- * older server has none. Each section has its
+ * by {@link useDesktopSettings}); a section that is not built yet is not listed. The `Updates` section
+ * is listed on every server, like its neighbours: on a server from before the feature it says the
+ * server is too old. Each section has its
  * own Save and tells the page when it holds changes (`useSectionDirty`): switching section, pressing
  * `Back to torrents` or unloading the tab then asks to keep or discard them. The page opens on the
  * section a link asked for (`section`: a section id or an old element id), else the last one used. Below
@@ -65,33 +65,7 @@ export function Settings({ client: given, onExitGuard, onBack, section = null }:
   const desktop = useDesktopSettings()
   const client = given ?? connection.api
   const isDesktop = desktop !== null
-  // Whether the server answers the updates section: an older one has none, and the section is then
-  // not listed. It is the one section whose listing depends on the answer, so the page reads the
-  // settings once for it; every section still reads its own.
-  const [hasUpdates, setHasUpdates] = useState(false)
-  useEffect(() => {
-    let cancelled = false
-    client.settings().then(
-      (all) => {
-        if (cancelled) return
-        const next = all?.updates
-        setHasUpdates(typeof next === 'object' && next !== null)
-      },
-      () => {
-        // A read that failed leaves the section out; the page works without it.
-      },
-    )
-    return () => {
-      cancelled = true
-    }
-  }, [client])
-  const sections = useMemo(
-    () =>
-      visibleSections({ desktop: isDesktop, built: BUILT_SECTIONS }).filter(
-        (s) => s.id !== 'updates' || hasUpdates,
-      ),
-    [isDesktop, hasUpdates],
-  )
+  const sections = useMemo(() => visibleSections({ desktop: isDesktop, built: BUILT_SECTIONS }), [isDesktop])
   const [current, setCurrent] = useState<SectionId>(() => resolveSection(section, sections))
   // What the page does once the person has answered the unsaved-changes question.
   const [pending, setPending] = useState<(() => void) | null>(null)

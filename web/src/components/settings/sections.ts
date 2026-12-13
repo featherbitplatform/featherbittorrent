@@ -6,10 +6,10 @@
  * appears only inside the app. The page opens on a section a link asked for (the old element ids of the
  * single long page still resolve, `LEGACY_IDS`), else the last one used, else Downloads.
  *
- * One section's listing also depends on the server's answer: `Updates` is listed only when the loaded
- * settings carry the server's `updates` section, because an older server has none. That filter lives in
- * `Settings.tsx`, which is where the settings are read; nothing in this file hides a section for an
- * older server today.
+ * The `Updates` section is listed on every server, like its neighbours: on a server from before the
+ * feature it says the server is too old (`UpdatesSection`), the way the Advanced section does. The
+ * question and the dot do not appear on an older server; the host and the header read the answer
+ * themselves.
  *
  * @module components/settings/sections
  */
