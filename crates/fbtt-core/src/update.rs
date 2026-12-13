@@ -256,6 +256,10 @@ struct Request {
     network: Network,
 }
 
+/// The shape of one check as [`run_with`] takes it: the network a check goes out on, answered with
+/// the newer release or the reason there was none, as a boxed future.
+type CheckFuture = Pin<Box<dyn Future<Output = Result<Option<Available>, String>> + Send>>;
+
 /// The update checker's handle: switch it, and read what it knows.
 #[derive(Debug, Clone)]
 pub struct Checker {
@@ -370,9 +374,7 @@ async fn run_with<F>(
     published: watch::Sender<Option<Available>>,
     check: F,
 ) where
-    F: Fn(Network) -> Pin<Box<dyn Future<Output = Result<Option<Available>, String>> + Send>>
-        + Send
-        + 'static,
+    F: Fn(Network) -> CheckFuture + Send + 'static,
 {
     let mut schedule: Option<Schedule> = None;
     loop {
@@ -795,13 +797,7 @@ mod tests {
         }
 
         /// The check function: one call per check, the answers in order (the last one repeats).
-        fn check(
-            &self,
-        ) -> impl Fn(
-            Network,
-        )
-            -> Pin<Box<dyn Future<Output = Result<Option<Available>, String>> + Send>>
-        + 'static {
+        fn check(&self) -> impl Fn(Network) -> CheckFuture + 'static {
             let script = self.clone();
             move |_network: Network| {
                 script.calls.fetch_add(1, Ordering::SeqCst);
