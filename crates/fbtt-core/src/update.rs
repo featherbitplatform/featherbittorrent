@@ -55,6 +55,12 @@ pub const DEADLINE: Duration = Duration::from_secs(15);
 /// The most bytes of the answer a check reads: GitHub's release answer is a few kilobytes, so a
 /// megabyte is room for a much bigger one and no room for an endless one.
 pub const MAX_BYTES: u64 = 1024 * 1024;
+/// The longest version [`cleaned`] keeps from a remote server's answer: a version longer than this
+/// is not one this product would show, however it parses.
+const MAX_CLEANED_VERSION_CHARS: usize = 64;
+/// The longest link [`cleaned`] keeps from a remote server's answer: a longer one becomes the
+/// fallback instead of travelling.
+const MAX_CLEANED_LINK_CHARS: usize = 2048;
 
 /// What a check says when the answer is not the JSON it was asked for.
 const NOT_JSON: &str = "the answer is not the one that was asked for";
@@ -226,24 +232,47 @@ pub(crate) async fn check_with_at(
 }
 
 /// A remote server's Updates section, cleaned: the server's answer is remote input like any other
-/// here. The link goes through [`release_link`], so it is a plain release page or [`FALLBACK_URL`];
-/// each version is kept only when it parses as a version and is then printed from the parsed value,
-/// an `available` whose version does not parse is dropped (`None`), and a `version` that does not
-/// parse becomes the empty string. The switch is the server's own answer and travels as it is.
+/// here. The link goes through [`clean_link`], so it is a plain release page or [`FALLBACK_URL`];
+/// each version goes through [`clean_version`], so it is the parsed value printed again with its
+/// build metadata dropped, an `available` whose version does not parse is dropped (`None`), and a
+/// `version` that does not parse becomes the empty string. The switch is the server's own answer
+/// and travels as it is.
 pub fn cleaned(view: UpdatesView) -> UpdatesView {
     UpdatesView {
         check: view.check,
-        version: version_of(&view.version)
-            .map(|version| version.to_string())
-            .unwrap_or_default(),
+        version: clean_version(&view.version).unwrap_or_default(),
         available: view.available.and_then(|found| {
-            let version = version_of(&found.version)?;
+            let version = clean_version(&found.version)?;
             Some(Available {
-                version: version.to_string(),
-                url: release_link(&found.url),
+                version,
+                url: clean_link(&found.url),
             })
         }),
     }
+}
+
+/// One version from a remote server's answer: the parsed value printed again, with build metadata
+/// dropped, or `None` when it is not a version this product would show - one that does not parse,
+/// one with a prerelease part, or one longer than [`MAX_CLEANED_VERSION_CHARS`].
+fn clean_version(text: &str) -> Option<String> {
+    if text.chars().count() > MAX_CLEANED_VERSION_CHARS {
+        return None;
+    }
+    let mut version = version_of(text)?;
+    if !version.pre.is_empty() {
+        return None;
+    }
+    version.build = semver::BuildMetadata::EMPTY;
+    Some(version.to_string())
+}
+
+/// One link from a remote server's answer: [`release_link`]'s judgement, with a length bound of its
+/// own, so a megabyte-long link becomes the fallback instead of travelling.
+fn clean_link(text: &str) -> String {
+    if text.chars().count() > MAX_CLEANED_LINK_CHARS {
+        return FALLBACK_URL.to_owned();
+    }
+    release_link(text)
 }
 
 /// What one [`Checker::set`] asked for: the switch, and the network the checks go out on from now on.
@@ -1152,6 +1181,65 @@ mod tests {
             printed.available.map(|found| found.version),
             Some("9.0.0".to_owned()),
             "a parseable version is printed from the parsed value"
+        );
+        // A prerelease version is not one this product would show: the notice drops, as one that
+        // does not parse does.
+        let prerelease = cleaned(UpdatesView {
+            check: None,
+            version: "9.0.0-rc1".to_owned(),
+            available: Some(Available {
+                version: "9.0.0-rc1".to_owned(),
+                url: format!("{RELEASES_PREFIX}tag/v9.0.0-rc1"),
+            }),
+        });
+        assert_eq!(
+            prerelease.available, None,
+            "a prerelease version drops the notice"
+        );
+        assert_eq!(
+            prerelease.version, "",
+            "a prerelease version is not shown either"
+        );
+        // Build metadata is dropped from what is printed, as the check's own parse drops it.
+        let built = cleaned(UpdatesView {
+            check: None,
+            version: "9.0.0+build7".to_owned(),
+            available: Some(Available {
+                version: "9.0.0+build7".to_owned(),
+                url: format!("{RELEASES_PREFIX}tag/v9.0.0"),
+            }),
+        });
+        assert_eq!(
+            built.available.map(|found| found.version),
+            Some("9.0.0".to_owned()),
+            "the build metadata is dropped from the printed version"
+        );
+        // A version longer than the bound is not one this product would show, however it parses.
+        let long = cleaned(UpdatesView {
+            check: None,
+            version: "9.0.0".to_owned(),
+            available: Some(Available {
+                version: format!("9.0.0+{}", "x".repeat(MAX_CLEANED_VERSION_CHARS)),
+                url: format!("{RELEASES_PREFIX}tag/v9.0.0"),
+            }),
+        });
+        assert_eq!(
+            long.available, None,
+            "a version over the bound drops the notice"
+        );
+        // A link longer than the bound becomes the fallback.
+        let long_link = cleaned(UpdatesView {
+            check: None,
+            version: "9.0.0".to_owned(),
+            available: Some(Available {
+                version: "9.0.0".to_owned(),
+                url: format!("{}{}", RELEASES_PREFIX, "x".repeat(MAX_CLEANED_LINK_CHARS)),
+            }),
+        });
+        assert_eq!(
+            long_link.available.map(|found| found.url),
+            Some(FALLBACK_URL.to_owned()),
+            "a link over the bound becomes the fallback"
         );
     }
 }
