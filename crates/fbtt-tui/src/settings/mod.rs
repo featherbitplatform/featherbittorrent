@@ -2178,11 +2178,16 @@ impl SettingsScreen {
     /// section the list still has, the keys go back to the list, and the hidden form holds
     /// nothing unsaved: Down from where it stands must not jump over a section the list no
     /// longer has, and a hidden form must not hold a toggle nobody can see.
+    ///
+    /// The unsaved-changes question goes with the section it asks about: the form it was asked
+    /// of is clean now, and a question left up would name the section the selection moved to
+    /// and say that section holds changes it does not hold.
     fn leave_a_section_that_went_away(&mut self) {
         if let Some(last) = self.sections().last() {
             self.section = *last;
         }
         self.updates.discard();
+        self.confirm = None;
         self.editing = false;
         self.focus = Focus::List;
     }

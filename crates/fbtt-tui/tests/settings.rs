@@ -4973,3 +4973,33 @@ fn the_toggled_updates_switch_is_an_unsaved_change() {
     assert!(model.handle_key(letter('d'), &snap).is_empty());
     assert!(model.settings.is_none());
 }
+
+#[test]
+fn the_unsaved_question_goes_with_the_section() {
+    let snap = with_updates(Some(updates_view(Some(false), None)));
+    let mut model = open_at(&snap, 7, "Check for updates automatically");
+    press(&mut model, &snap, KeyCode::Char(' '));
+    // Esc asks about the toggled switch: the question is up while the section is open, and it
+    // names that section.
+    press(&mut model, &snap, KeyCode::Esc);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("You have unsaved changes in Updates."),
+        "the unsaved-changes question is not up:\n{text}"
+    );
+    // A view without the section takes it away: the question goes with the section it asks
+    // about - the form it was asked of is clean now - and the screen is left on the list with
+    // nothing asked, so Esc leaves at once.
+    let without = with_updates(None);
+    model.sync_selection(&without);
+    let text = Screen::new(&model, &without, 120, 40).text();
+    assert!(
+        !text.contains("You have unsaved changes"),
+        "the question outlived the section it asked about:\n{text}"
+    );
+    assert!(press(&mut model, &without, KeyCode::Esc).is_empty());
+    assert!(
+        model.settings.is_none(),
+        "Esc did not leave the settings screen"
+    );
+}
