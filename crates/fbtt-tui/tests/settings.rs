@@ -4786,6 +4786,20 @@ fn the_updates_section_toggles_and_saves() {
         fbtt_core::UpdatesChange { check: true },
         "the Save row did not send the section"
     );
+
+    // A view that carries no version shows no `Version` line at all, rather than one with
+    // nothing after it.
+    let no_version = with_updates(Some(fbtt_core::UpdatesView {
+        check: Some(false),
+        version: String::new(),
+        available: None,
+    }));
+    let model = open_at(&no_version, 7, "Check for updates automatically");
+    let text = Screen::new(&model, &no_version, 120, 40).text();
+    assert!(
+        !text.contains("Version"),
+        "an empty version still shows a Version line:\n{text}"
+    );
 }
 
 #[test]

@@ -1001,7 +1001,12 @@ fn updates_lines(
         on(UpdatesRow::Check),
     ));
     lines.extend(wrapped(UPDATES_HELP, width, theme::INK_400));
-    lines.push(muted(&format!("  Version {}", format::safe(&form.version))));
+    // A view that carries no version - an old server's answer, or a hand-written one - shows no
+    // `Version` line at all, rather than one with nothing after it.
+    let version = format::safe(&form.version);
+    if !version.is_empty() {
+        lines.push(muted(&format!("  Version {version}")));
+    }
     if let Some(found) = &form.available {
         lines.push(Line::from(Span::styled(
             format!("  Version {} is available.", format::safe(&found.version)),
