@@ -508,26 +508,29 @@ async fn run_with<F>(
             schedule.due = started_at + interval;
             // The answer is applied only while the period it started in is still the one in
             // force: a newer period (the switch off, or off and on again) arrived while the
-            // check ran. The decision is made inside one borrow of the requests, with no await
-            // between, so a `set` either lands before the decision (the answer is dropped by the
-            // period) or after the publish (an off `set` has already cleared what was known),
-            // never in between; the borrow is dropped before anything is published or logged, so
-            // no lock is held across a watch send or a log call. A failed check keeps what was
-            // known, said with its reason alone: the person is never shown an error, and nothing
-            // retries before the next interval.
-            let applied = {
+            // check ran. The compare and the publish happen under one guard of the requests,
+            // with no await between, so a `set` on another thread lands either before the
+            // compare (the answer is dropped by the period) or after the publish (an off `set`
+            // has already cleared what was known), never in between; the borrow is dropped
+            // before the log call, so nothing is logged under the guard. A failed check keeps
+            // what was known, said with its reason alone: the person is never shown an error,
+            // and nothing retries before the next interval.
+            let failed = {
                 let current = requests.borrow();
-                current.0 == started_period
-            };
-            if applied {
-                match outcome {
-                    Ok(found) => {
-                        published.send_replace(found);
-                    }
-                    Err(reason) => {
-                        tracing::info!(reason = %reason, "the update check could not reach GitHub");
+                if current.0 != started_period {
+                    None
+                } else {
+                    match outcome {
+                        Ok(found) => {
+                            published.send_replace(found);
+                            None
+                        }
+                        Err(reason) => Some(reason),
                     }
                 }
+            };
+            if let Some(reason) = failed {
+                tracing::info!(reason = %reason, "the update check could not reach GitHub");
             }
         }
     }
