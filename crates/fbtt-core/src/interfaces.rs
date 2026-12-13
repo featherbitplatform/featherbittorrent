@@ -197,11 +197,12 @@ impl EngineOptions {
     }
 
     /// The same options with the update check's interval set to `every` instead of
-    /// [`crate::update::INTERVAL`]: a test whose schedule must run often enough to watch. Needs
-    /// the `test-support` feature.
+    /// [`crate::update::INTERVAL`], clamped to at least 100 ms and at most [`crate::update::INTERVAL`]:
+    /// a test whose schedule must run often enough to watch, and never one that spins. Needs the
+    /// `test-support` feature.
     #[cfg(feature = "test-support")]
     pub fn with_update_interval(mut self, every: Duration) -> EngineOptions {
-        self.update_interval = every;
+        self.update_interval = every.clamp(Duration::from_millis(100), crate::update::INTERVAL);
         self
     }
 
