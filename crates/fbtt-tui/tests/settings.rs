@@ -4888,8 +4888,7 @@ fn a_too_old_updates_answer_says_so_in_place_of_the_section() {
 fn the_selection_leaves_a_section_that_went_away() {
     // A view without the Updates section, arriving while the section is open and holding
     // something unsaved: the section leaves the list, the selection moves to the last section
-    // the list still has, the keys go back to the list, and the hidden form holds nothing
-    // unsaved.
+    // the list still has, and the keys go back to the list.
     let snap = with_updates(Some(updates_view(Some(false), None)));
     let mut model = open_at(&snap, 7, "Check for updates automatically");
     press(&mut model, &snap, KeyCode::Char(' '));
@@ -4906,13 +4905,30 @@ fn the_selection_leaves_a_section_that_went_away() {
         text.contains("> Advanced"),
         "the selection did not leave the section that went away:\n{text}"
     );
+    // The view that carries the section again - the same one the run started on, switch off -
+    // brings it back drawn off, and the screen holds nothing unsaved: the hidden form's toggle
+    // was thrown away when the section went away, and a dirty form is left alone by `fill`, so
+    // the stale toggle would come back with the section.
+    model.sync_selection(&snap);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Tab);
+    let text = Screen::new(&model, &snap, 120, 40).text();
     assert!(
-        !is_dirty(&mut model, &without),
-        "the hidden section still holds something unsaved"
+        text.contains("Check for updates automatically"),
+        "the section did not come back:\n{text}"
+    );
+    assert!(
+        text.contains("[ ]"),
+        "the hidden form kept its unsaved toggle:\n{text}"
+    );
+    assert!(
+        !is_dirty(&mut model, &snap),
+        "the screen still holds something unsaved"
     );
 
     // A server that turns out to have no settings routes at all does the same.
     let mut model = open_at(&snap, 7, "Check for updates automatically");
+    press(&mut model, &snap, KeyCode::Char(' '));
     let mut unsupported = library();
     unsupported.settings = SettingsState::Unsupported;
     model.sync_selection(&unsupported);
@@ -4924,6 +4940,18 @@ fn the_selection_leaves_a_section_that_went_away() {
     assert!(
         text.contains("> Advanced"),
         "the selection did not leave the section on a server with no settings routes:\n{text}"
+    );
+    model.sync_selection(&snap);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Tab);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("[ ]"),
+        "the hidden form kept its unsaved toggle:\n{text}"
+    );
+    assert!(
+        !is_dirty(&mut model, &snap),
+        "the screen still holds something unsaved"
     );
 }
 
