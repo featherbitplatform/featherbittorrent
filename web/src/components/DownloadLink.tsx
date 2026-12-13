@@ -11,7 +11,7 @@
  */
 import { useContext } from 'react'
 import { ExternalLinkContext, releaseLink } from '../updates'
-import Button from './Button'
+import Button, { buttonClasses } from './Button'
 
 export interface DownloadLinkProps {
   /** The release page's address as the server answered it; checked through `releaseLink`. */
@@ -29,13 +29,9 @@ export default function DownloadLink({ url }: DownloadLinkProps) {
       </Button>
     )
   }
+  // The anchor draws the small secondary button's own classes, so the two cannot drift.
   return (
-    <a
-      href={href}
-      target="_blank"
-      rel="noopener noreferrer"
-      className="inline-flex min-h-9 cursor-pointer items-center justify-center rounded-control border border-rule bg-raised px-3 text-[13px] font-medium text-strong hover:bg-ink-700"
-    >
+    <a href={href} target="_blank" rel="noopener noreferrer" className={buttonClasses('sm', 'secondary')}>
       Download
     </a>
   )
