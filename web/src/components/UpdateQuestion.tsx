@@ -6,9 +6,16 @@
  * - the level that renders the header - reads the settings once after sign-in, and shows the
  * question while no other dialog is open and the player is not in full screen: the blocking dialogs
  * are the page's own and most of them are not this screen's state, so the host watches the DOM
- * (`dialog[open]` and the Fullscreen API) instead of being handed a list. It is not shown on the
- * sign-in screen (the host lives in the workspace) and not while Settings covers the page (the
- * screen hands it `hidden`). After an answer the page uses the returned settings, and the question
+ * (`dialog[open]` and the Fullscreen API) instead of being handed a list. The watch runs only while
+ * there is a question still to show: installed when the answer says `check: null` and the question
+ * has not opened, removed the moment it does, and never installed on an older server or an answered
+ * one - so the once-a-second table never pays for a question that is already over.
+ *
+ * It is not shown on the sign-in screen (the host lives in the workspace) and not while Settings
+ * covers the page (the screen hands it `hidden`, which only delays the opening, like the other two
+ * conditions). Once the question has opened it stays on screen until it is answered or walked away
+ * from: a dialog that opens later does not unmount it, so that dialog's opener is still in the
+ * document when it closes. After an answer the page uses the returned settings, and the question
  * is never asked twice in one page load.
  *
  * The dialog is the desktop first-close question's own: the same classes, the same
@@ -51,13 +58,20 @@ export interface UpdateQuestionHostProps {
 export function UpdateQuestionHost({ client: given, hidden = false }: UpdateQuestionHostProps) {
   const connection = useConnection()
   const client = given ?? connection.api
-  const [asking, setAsking] = useState(false)
+  // The settings answered `check: null`: there is a question to ask. Set once, with the wait
+  // conditions read at the same moment, and never again in this page load.
+  const [want, setWant] = useState(false)
+  // The question has opened. Once it has, it stays on screen until it is answered or walked away
+  // from: a dialog that opens later does not unmount it.
+  const [shown, setShown] = useState(false)
+  // The answer is in: saved, or the person walked away from it.
+  const [answered, setAnswered] = useState(false)
+  // Something else holds the screen: another dialog open, or the document in full screen. Kept
+  // current by the observer below only while there is a question still to show.
+  const [blocked, setBlocked] = useState(false)
   // Asked once per page load: a person who walks away from the question, or a server that could not
   // save the answer, is not asked again in this load. The question comes back on the next one.
   const asked = useRef(false)
-  // Whether something else holds the screen: read from the DOM and kept current by an observer,
-  // because the dialogs that block the question belong to the page, not to this component.
-  const [elsewhereOpen, setElsewhereOpen] = useState(() => anotherDialogIsOpen())
 
   useEffect(() => {
     let cancelled = false
@@ -69,7 +83,10 @@ export function UpdateQuestionHost({ client: given, hidden = false }: UpdateQues
         // section and no dot. `check: null` is the server that never got an answer.
         if (updates !== undefined && updates !== null && updates.check === null && !asked.current) {
           asked.current = true
-          setAsking(true)
+          // The wait conditions are read once now, with the question's decision, so a dialog open
+          // at this moment holds the question even before the observer below is watching.
+          setBlocked(anotherDialogIsOpen())
+          setWant(true)
         }
       },
       () => {
@@ -81,8 +98,23 @@ export function UpdateQuestionHost({ client: given, hidden = false }: UpdateQues
     }
   }, [client])
 
+  // The question opens the moment nothing else holds the screen; once `shown`, the condition holds
+  // whatever happens to the screen afterwards.
+  const showQuestion = want && !answered && !hidden && (shown || !blocked)
+  // The watch runs only while there is a question still to show.
+  const watching = want && !answered && !shown
+
+  // The opening is this component's own state, set while rendering: the commit that mounts the
+  // dialog already carries `shown`, so the watch below is never installed for a question that
+  // opened at once, and a dialog opening in the same moment cannot unmount it again.
+  if (showQuestion && !shown) setShown(true)
+
   useEffect(() => {
-    const recompute = (): void => setElsewhereOpen(anotherDialogIsOpen())
+    if (!watching) return
+    const recompute = (): void => setBlocked(anotherDialogIsOpen())
+    // The current state first: a dialog that closed between the answer and this effect must not
+    // leave the question waiting on a screen that is already free.
+    recompute()
     const observer = new MutationObserver(recompute)
     observer.observe(document.documentElement, {
       childList: true,
@@ -95,10 +127,10 @@ export function UpdateQuestionHost({ client: given, hidden = false }: UpdateQues
       observer.disconnect()
       document.removeEventListener('fullscreenchange', recompute)
     }
-  }, [])
+  }, [watching])
 
-  if (!asking || elsewhereOpen || hidden) return null
-  return <UpdateQuestion client={client} onDone={() => setAsking(false)} />
+  if (!showQuestion) return null
+  return <UpdateQuestion client={client} onDone={() => setAnswered(true)} />
 }
 
 export interface UpdateQuestionProps {

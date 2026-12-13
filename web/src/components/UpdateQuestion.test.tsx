@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 /**
  * The update question: asked once per server when the settings say nobody answered, its answer
- * saved through `saveUpdates`, and a refused save said in place with the dialog kept open.
+ * saved through `saveUpdates`, and a refused save said in place with the dialog kept open. The
+ * question waits while another dialog is open, the player is in full screen or Settings covers the
+ * page, and it stays once it has opened; the host's watch over the screen stops with the opening.
  *
  * The fake client answers the shape the server's real route answers (`updates` with `check`,
  * `version` and `available`), and a server from before the feature answers without the key.
@@ -17,7 +19,10 @@ import { UpdateQuestionHost } from './UpdateQuestion'
 
 installDialogShim()
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
 
 const SPEED = { download_kib: null, upload_kib: null, active_downloads: null, active_seeds: null, active_total: null }
 const DOWNLOADS = {
@@ -52,6 +57,14 @@ async function flush(): Promise<void> {
 }
 
 const asked = (): boolean => screen.queryByText(QUESTION) !== null
+
+/** A stand-in for one of the page's own dialogs: open in the document, so the host's watch sees it. */
+function otherDialog(): HTMLDialogElement {
+  const dialog = document.createElement('dialog')
+  dialog.setAttribute('open', '')
+  document.body.append(dialog)
+  return dialog
+}
 
 describe('the question', () => {
   it('asks_when_the_server_never_answered', async () => {
@@ -147,35 +160,107 @@ describe('the question', () => {
   })
 
   it('a_failed_save_says_why_and_stays_open', async () => {
-    let reject: (cause: unknown) => void = () => {}
-    const saveUpdates = vi.fn(
-      () =>
-        new Promise<ProductSettings>((_resolve, r) => {
-          reject = r
-        }),
-    )
-    const client = makeClient({ check: null, version: '0.5.8', available: null }, saveUpdates)
+    // The walk away works through either dismissal - a second Escape or the close X - and saves
+    // nothing: the question comes back on the next load.
+    for (const dismiss of ['Escape', 'Close'] as const) {
+      let reject: (cause: unknown) => void = () => {}
+      const saveUpdates = vi.fn(
+        () =>
+          new Promise<ProductSettings>((_resolve, r) => {
+            reject = r
+          }),
+      )
+      const client = makeClient({ check: null, version: '0.5.8', available: null }, saveUpdates)
+      render(<UpdateQuestionHost client={client} />)
+      await flush()
+      fireEvent.click(screen.getByRole('button', { name: 'Check automatically' }))
+      await waitFor(() => expect(saveUpdates).toHaveBeenCalledTimes(1))
+      // While the save is on the wire the buttons are disabled: a second press cannot start a second save.
+      expect(
+        screen.getByRole<HTMLButtonElement>('button', { name: 'Check automatically' }).disabled,
+        'the button was live while the save was on the wire',
+      ).toBe(true)
+      expect(
+        screen.getByRole<HTMLButtonElement>('button', { name: 'Not now' }).disabled,
+        'the other button was live while the save was on the wire',
+      ).toBe(true)
+      await act(async () => {
+        reject(new ApiError(500, null, 'the server refused'))
+      })
+      expect(await screen.findByText('the server refused'), 'the refusal was not shown').toBeTruthy()
+      expect(asked(), 'the failed save closed the question').toBe(true)
+      // The second dismissal walks away without saving.
+      if (dismiss === 'Escape') fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+      else fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+      await waitFor(() => expect(asked()).toBe(false))
+      expect(saveUpdates, `the ${dismiss} walk away saved`).toHaveBeenCalledTimes(1)
+      cleanup()
+    }
+  })
+
+  it('waits_while_another_dialog_is_open', async () => {
+    // The question waits while a dialog of the page's own is open, and opens the moment it is gone.
+    const other = otherDialog()
+    const client = makeClient({ check: null, version: '0.5.8', available: null }, vi.fn())
     render(<UpdateQuestionHost client={client} />)
     await flush()
-    fireEvent.click(screen.getByRole('button', { name: 'Check automatically' }))
-    await waitFor(() => expect(saveUpdates).toHaveBeenCalledTimes(1))
-    // While the save is on the wire the buttons are disabled: a second press cannot start a second save.
-    expect(
-      screen.getByRole<HTMLButtonElement>('button', { name: 'Check automatically' }).disabled,
-      'the button was live while the save was on the wire',
-    ).toBe(true)
-    expect(
-      screen.getByRole<HTMLButtonElement>('button', { name: 'Not now' }).disabled,
-      'the other button was live while the save was on the wire',
-    ).toBe(true)
-    await act(async () => {
-      reject(new ApiError(500, null, 'the server refused'))
+    expect(asked(), 'the question opened over another dialog').toBe(false)
+    other.remove()
+    expect(await screen.findByText(QUESTION), 'the question never opened after the other dialog went').toBeTruthy()
+  })
+
+  it('waits_while_full_screen', async () => {
+    // The player in full screen holds the screen: the question waits, and opens when it leaves.
+    const frame = document.createElement('div')
+    Object.defineProperty(document, 'fullscreenElement', { value: frame, configurable: true })
+    const client = makeClient({ check: null, version: '0.5.8', available: null }, vi.fn())
+    render(<UpdateQuestionHost client={client} />)
+    await flush()
+    expect(asked(), 'the question opened in full screen').toBe(false)
+    Object.defineProperty(document, 'fullscreenElement', { value: null, configurable: true })
+    act(() => {
+      document.dispatchEvent(new Event('fullscreenchange'))
     })
-    expect(await screen.findByText('the server refused'), 'the refusal was not shown').toBeTruthy()
-    expect(asked(), 'the failed save closed the question').toBe(true)
-    // A second Escape walks away without saving: the question comes back on the next load.
-    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
-    await waitFor(() => expect(asked()).toBe(false))
-    expect(saveUpdates, 'the walk away saved').toHaveBeenCalledTimes(1)
+    expect(await screen.findByText(QUESTION), 'the question never opened after full screen ended').toBeTruthy()
+  })
+
+  it('waits_while_hidden', async () => {
+    // Settings covers the page: the question waits for the screen back, and opens when it comes.
+    const client = makeClient({ check: null, version: '0.5.8', available: null }, vi.fn())
+    const { rerender } = render(<UpdateQuestionHost client={client} hidden />)
+    await flush()
+    expect(asked(), 'the question opened under Settings').toBe(false)
+    rerender(<UpdateQuestionHost client={client} hidden={false} />)
+    expect(await screen.findByText(QUESTION), 'the question never opened when Settings went').toBeTruthy()
+  })
+
+  it('stays_when_a_dialog_opens_later', async () => {
+    // Once open the question stays: a dialog that opens later does not unmount it, so that dialog's
+    // opener is still in the document when it closes.
+    const client = makeClient({ check: null, version: '0.5.8', available: null }, vi.fn())
+    render(<UpdateQuestionHost client={client} />)
+    await flush()
+    expect(await screen.findByText(QUESTION), 'the question never opened').toBeTruthy()
+    const other = otherDialog()
+    await flush()
+    expect(asked(), 'the question left when another dialog opened').toBe(true)
+    other.remove()
+    expect(asked(), 'the question left with the dialog that opened later').toBe(true)
+  })
+
+  it('the_observer_stops_once_the_question_opens', async () => {
+    // The watch over the screen runs only while there is a question still to show: once the
+    // question has opened, its observer is disconnected.
+    const disconnects = vi.spyOn(MutationObserver.prototype, 'disconnect')
+    const other = otherDialog()
+    const client = makeClient({ check: null, version: '0.5.8', available: null }, vi.fn())
+    render(<UpdateQuestionHost client={client} />)
+    await flush()
+    expect(asked(), 'the question opened over another dialog').toBe(false)
+    other.remove()
+    expect(await screen.findByText(QUESTION), 'the question never opened after the other dialog went').toBeTruthy()
+    await waitFor(() =>
+      expect(disconnects, 'the observer outlived the question').toHaveBeenCalled(),
+    )
   })
 })
