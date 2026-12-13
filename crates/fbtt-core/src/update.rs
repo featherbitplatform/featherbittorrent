@@ -232,8 +232,8 @@ pub(crate) async fn check_with_at(
 }
 
 /// A remote server's Updates section, cleaned: the server's answer is remote input like any other
-/// here. The link goes through [`clean_link`], so it is a plain release page or [`FALLBACK_URL`];
-/// each version goes through [`clean_version`], so it is the parsed value printed again with its
+/// here. The link goes through `clean_link`, so it is a plain release page or [`FALLBACK_URL`];
+/// each version goes through `clean_version`, so it is the parsed value printed again with its
 /// build metadata dropped, an `available` whose version does not parse is dropped (`None`), and a
 /// `version` that does not parse becomes the empty string. The switch is the server's own answer
 /// and travels as it is.
