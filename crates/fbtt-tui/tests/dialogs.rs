@@ -1814,6 +1814,45 @@ fn a_second_backend_is_asked_once_too() {
 }
 
 #[test]
+fn a_link_state_change_does_not_ask_the_same_server_again() {
+    // A server snapshot, connected: the box opens, and Esc answers it. The answer's save is
+    // refused - every snapshot below still says never answered - and the link's state moving,
+    // lost with one retry and then another, then held again, is the same server all along.
+    let server = |state: LinkState| {
+        let mut snap = settings_of(Some(updates_view(None, None)));
+        snap.connection = Connection::Remote {
+            name: "bit.example".to_string(),
+            secure: false,
+            auth: "password".to_string(),
+            state,
+        };
+        snap
+    };
+    let mut model = model_of(&server(LinkState::Connected));
+    assert!(
+        matches!(model.modal, Some(Modal::UpdateQuestion { .. })),
+        "the server was not asked: {:?}",
+        model.modal
+    );
+    let actions = model.handle_key(key(KeyCode::Esc), &server(LinkState::Connected));
+    assert_eq!(actions, vec![save_updates(false)]);
+    for state in [
+        LinkState::Lost { retry_in_secs: 2 },
+        LinkState::Lost { retry_in_secs: 4 },
+        LinkState::Connected,
+    ] {
+        let snap = server(state);
+        model.sync_selection(&snap);
+        model.handle_key(letter('j'), &snap);
+        assert!(
+            model.modal.is_none(),
+            "the same server was asked again at {state:?}: {:?}",
+            model.modal
+        );
+    }
+}
+
+#[test]
 fn the_question_on_a_server_says_this_server() {
     // On a server reached over the network it is the server's own engine that asks GitHub, and
     // the question says so: the first sentence names the server, not this client.
