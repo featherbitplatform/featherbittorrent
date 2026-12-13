@@ -51,6 +51,10 @@
  * detail pane and of which row is selected, so playing never changes the selection, and a torrent
  * with nothing to play says so in the banner above the filters and through the polite region.
  *
+ * The update question ({@link UpdateQuestionHost}) is mounted here, beside the header: it asks once
+ * per server after sign-in, and waits while another dialog is open, the player is in full screen, or
+ * Settings covers the page (`hidden`).
+ *
  * @module screens/Torrents
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -67,6 +71,7 @@ import StateFilters from '../components/StateFilters'
 import TorrentCards from '../components/TorrentCards'
 import TorrentFullView from '../components/TorrentFullView'
 import TorrentTable from '../components/TorrentTable'
+import { UpdateQuestionHost } from '../components/UpdateQuestion'
 import { errorMessage } from '../api/client'
 import { useConnection } from '../connection'
 import type { Api, SessionInfo } from '../api/client'
@@ -494,6 +499,7 @@ export default function Torrents({
           setAddOpen(true)
         }}
       />
+      <UpdateQuestionHost client={client} hidden={hidden} />
       {(signOutError !== null || actionError !== null) && (
         <div inert={fullOpen} className="flex shrink-0 flex-col gap-2 px-5 pt-3">
           {signOutError !== null && <Banner tone="danger">{signOutError}</Banner>}

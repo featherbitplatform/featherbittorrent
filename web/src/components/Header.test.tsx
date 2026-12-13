@@ -351,3 +351,33 @@ it('a_failed_read_keeps_the_last_shown_state', async () => {
     vi.useRealTimers()
   }
 })
+
+/** The settings body of a server whose last check found a newer release. */
+const UPDATE_BODY = {
+  speed: SETTINGS_BODY.speed,
+  downloads: SETTINGS_BODY.downloads,
+  updates: {
+    check: true,
+    version: '0.5.8',
+    available: { version: '0.6.0', url: 'https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0' },
+  },
+}
+
+it('the_settings_button_says_when_an_update_is_available', async () => {
+  const client = { settings: async () => UPDATE_BODY } as unknown as import('../api/client').Api
+  render(<Header {...headerPropsAlt(client)} />)
+  await flush()
+  const button = screen.getByRole('button', { name: 'Settings, update available' })
+  expect(button.querySelector('[data-update-dot]'), 'the dot is missing from the Settings button').not.toBeNull()
+})
+
+it('no_dot_without_an_update', async () => {
+  // An answer without the `updates` key is an older server's, and `available: null` is the server
+  // that knows none: neither lights the dot, and the button keeps its plain name.
+  const client = { settings: async () => SETTINGS_BODY } as unknown as import('../api/client').Api
+  render(<Header {...headerPropsAlt(client)} />)
+  await flush()
+  const button = screen.getByRole('button', { name: 'Settings' })
+  expect(button.querySelector('[data-update-dot]'), 'a dot showed without an update').toBeNull()
+  expect(screen.queryByRole('button', { name: 'Settings, update available' })).toBeNull()
+})

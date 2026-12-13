@@ -1,0 +1,60 @@
+/**
+ * The one address the update notice may open, and the way an app opens it.
+ *
+ * The server's answer carries the release page's address it found, and a page must not put a
+ * server's string into an `href` unjudged: a look-alike host, a query, a fragment, plain `http`, a
+ * login in the address or a `javascript:` script would otherwise travel as the link a person
+ * clicks. {@link releaseLink} keeps a link only when it is a plain release page under the project's
+ * releases directory, and answers the fallback latest page for anything else - the same rule the
+ * server's own `update::release_link` applies, so what the page opens and what the check judged are
+ * the same kind of address.
+ *
+ * {@link ExternalLinkContext} is how the desktop app opens an outside link: the shell hands the
+ * page a function that opens the system browser, and the Download control calls it with the checked
+ * link instead of navigating. The context is `null` in a browser, where the control is an anchor
+ * that opens the link in a new tab on its own; the desktop app provides a value in its own task.
+ *
+ * @module updates
+ */
+import { createContext } from 'react'
+
+/** The releases directory every plain release page lives under. */
+const RELEASES_PREFIX = 'https://github.com/featherbitplatform/featherbittorrent/releases/'
+
+/** The page opened instead of a link that is not a plain release page: the releases directory's own latest page. */
+export const LATEST_RELEASE_URL = `${RELEASES_PREFIX}latest`
+
+/** The path a plain release page carries under the host, without its leading slash. */
+const RELEASES_PATH = 'featherbitplatform/featherbittorrent/releases/'
+
+/**
+ * The release page to open for a link GitHub spelled: `url` when it is a plain release page under
+ * the project's releases directory, and {@link LATEST_RELEASE_URL} for anything else. The checks
+ * run on the parsed address as well as the raw one, because the parser folds `..` segments into the
+ * path and the raw text can hide a way out behind a prefix that looks right.
+ */
+export function releaseLink(url: string): string {
+  if (!url.startsWith(RELEASES_PREFIX)) return LATEST_RELEASE_URL
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    return LATEST_RELEASE_URL
+  }
+  if (parsed.protocol !== 'https:') return LATEST_RELEASE_URL
+  if (parsed.hostname !== 'github.com') return LATEST_RELEASE_URL
+  if (parsed.username !== '' || parsed.password !== '') return LATEST_RELEASE_URL
+  if (parsed.search !== '' || parsed.hash !== '') return LATEST_RELEASE_URL
+  // The parsed path, not the raw one: `releases/../../other` parses to a path that leaves the
+  // releases directory, and the raw prefix check above does not see that.
+  if (!parsed.pathname.startsWith(`/${RELEASES_PATH}`)) return LATEST_RELEASE_URL
+  return url
+}
+
+/**
+ * How this page opens an outside link: `null` is a browser, and the Download control is then an
+ * anchor that opens the checked link in a new tab. A value - which only the desktop app provides -
+ * is the shell's own way of opening the system browser, and the control calls it with the checked
+ * link instead of navigating.
+ */
+export const ExternalLinkContext = createContext<((url: string) => void) | null>(null)

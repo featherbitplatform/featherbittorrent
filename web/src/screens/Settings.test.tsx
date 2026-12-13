@@ -146,6 +146,27 @@ it('leaving_advanced_with_unsaved_changes_asks', async () => {
   await waitFor(() => expect((screen.getByLabelText('Disk cache MiB') as HTMLInputElement).value).toBe('32'))
 })
 
+it('the_updates_section_is_listed_only_when_the_server_has_it', async () => {
+  // A server that answers the `updates` section: the section is listed and opens its form.
+  const { client } = fakeClient()
+  const updates = { check: false, version: '0.5.8', available: null }
+  ;(client as unknown as { settings: () => Promise<unknown> }).settings = () =>
+    Promise.resolve({ speed: { ...SPEED }, downloads: {}, updates })
+  render(<Settings client={client} onBack={vi.fn()} />)
+  await screen.findByLabelText('Download limit KiB/s')
+  await waitFor(() => expect(within(list()).getByRole('button', { name: 'Updates' })).toBeTruthy())
+  pick('Updates')
+  expect(await screen.findByLabelText('Check for updates automatically')).toBeTruthy()
+  expect(screen.getByRole('heading', { name: 'Updates', level: 2 })).toBeTruthy()
+  cleanup()
+
+  // An older server's answer has no `updates`: the section is never listed, and the remembered
+  // `updates` section falls back to the first listed one when the page opens.
+  render(<Settings client={fakeClient().client} onBack={vi.fn()} />)
+  expect(await screen.findByRole('heading', { name: 'Downloads', level: 2 })).toBeTruthy()
+  expect(within(list()).queryByRole('button', { name: 'Updates' })).toBeNull()
+})
+
 it('arrow_keys_move_and_focus_the_heading', async () => {
   await open()
   const speed = within(list()).getByRole('button', { name: 'Speed' })

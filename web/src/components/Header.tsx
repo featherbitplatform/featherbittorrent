@@ -24,6 +24,10 @@
  * A refused click on `Use alternative limits` shows the server's own words beside the toggle until the
  * next click; the settings are read again either way, so the toggle shows what the server holds.
  *
+ * While the settings the header already reads say the server knows a newer release, the Settings
+ * button carries a 6 px dot in the error colour at the icon's top right and its accessible name says
+ * `Settings, update available`. An answer without the `updates` section is an older server's: no dot.
+ *
  * @module components/Header
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -100,6 +104,10 @@ export default function Header({
   const [altBusy, setAltBusy] = useState(false)
   // The server's words for the last click it refused, until the next click.
   const [altProblem, setAltProblem] = useState<string | null>(null)
+  // Whether the server knows a newer release: the Settings button's dot. Only an answer that names
+  // one lights it; an older server's answer has no `updates` at all, and a failed read keeps
+  // whatever was last shown, like the toggle.
+  const [updateAvailable, setUpdateAvailable] = useState(false)
   // The mounted flag: a read that lands after the header left the screen does nothing. The id:
   // only the answer to the latest read is applied, so a slow read never overwrites a newer one.
   const mounted = useRef(false)
@@ -114,6 +122,9 @@ export default function Header({
       if (!mounted.current || id !== requestId.current) return
       // An answer without the alternative pair is not the pair: the toggle stays off.
       if (typeof all?.alt_speed === 'object' && all.alt_speed !== null) setAlt(all.alt_speed)
+      // The dot: only an answer that names a newer release lights it.
+      const available = all?.updates?.available
+      setUpdateAvailable(available !== undefined && available !== null)
     } catch {
       // A read that failed keeps whatever was last shown.
     }
@@ -217,8 +228,23 @@ export default function Header({
         <Plus className="h-4 w-4" aria-hidden="true" />
         Add torrent
       </Button>
-      <Button size={size} variant="secondary" data-settings-opener onClick={() => { onSettings() }}>
-        <Settings className="h-4 w-4" aria-hidden="true" />
+      <Button
+        size={size}
+        variant="secondary"
+        data-settings-opener
+        aria-label={updateAvailable ? 'Settings, update available' : undefined}
+        onClick={() => { onSettings() }}
+      >
+        <span className="relative inline-flex">
+          <Settings className="h-4 w-4" aria-hidden="true" />
+          {updateAvailable && (
+            <span
+              aria-hidden="true"
+              data-update-dot
+              className="absolute -top-1 -right-1 h-1.5 w-1.5 rounded-full bg-error"
+            />
+          )}
+        </span>
         Settings
       </Button>
       {signedIn && (

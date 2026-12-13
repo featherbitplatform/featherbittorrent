@@ -43,6 +43,8 @@ export const KEY_BINDINGS: readonly KeyBinding[] = [
   { where: 'Menus', action: 'Last option', keys: ['End'] },
   { where: 'Menus', action: 'Close the menu', keys: ['Escape'] },
   { where: 'Dialogs', action: 'Close the dialog', keys: ['Escape'] },
+  { where: 'Dialogs', action: 'Next choice', keys: ['ArrowRight'] },
+  { where: 'Dialogs', action: 'Previous choice', keys: ['ArrowLeft'] },
 ]
 
 /** A replacement key list for one default binding, as the desktop shell's settings file carries it. */
