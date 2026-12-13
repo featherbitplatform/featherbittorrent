@@ -3209,13 +3209,34 @@ fn file_proxy(served: &Served) -> Option<ProxySetting> {
         .proxy
 }
 
-/// A `PUT /api/v1/settings/proxy` of `body`, answered as the status and the body's text, so a test can look
-/// for the password in exactly what went over the wire.
-async fn put_proxy(served: &Served, token: &str, body: Value) -> (StatusCode, String) {
+/// A single `PUT /api/v1/settings/proxy` of `body`, answered as the status and the body's text, so a test
+/// can look for the password in exactly what went over the wire. A test that WANTS the bind refusal
+/// (see [`put_proxy`]) sends the save with this.
+async fn put_proxy_once(served: &Served, token: &str, body: Value) -> (StatusCode, String) {
     let response = put_bearer(&http(), &served.url("/api/v1/settings/proxy"), token, body).await;
     let status = response.status();
     let text = within(response.text()).await.expect("a body");
     (status, text)
+}
+
+/// A `PUT /api/v1/settings/proxy` of `body`, sent again when the engine refuses the save because another
+/// socket took its port. Under a proxy the engine reports a peer port it does not hold, another test of
+/// this binary can be handed that port, and the save's rebuild of the engine's network then cannot bind
+/// it and is refused with `500 proxy_not_applied`, the file and the keychain rolled back. The engine has
+/// no bound address left after such a refusal, so the same save sent again binds a new port and applies.
+/// Sends the save up to three times and returns the first answer that is not that refusal, or the last
+/// one when all three are. A test that WANTS the refusal uses [`put_proxy_once`].
+async fn put_proxy(served: &Served, token: &str, body: Value) -> (StatusCode, String) {
+    let mut answer = put_proxy_once(served, token, body.clone()).await;
+    for _ in 1..3 {
+        let refused = answer.0 == StatusCode::INTERNAL_SERVER_ERROR
+            && answer.1.contains("cannot bind the peer listener");
+        if !refused {
+            break;
+        }
+        answer = put_proxy_once(served, token, body.clone()).await;
+    }
+    answer
 }
 
 /// The stored proxy password is never sent back: the settings view says only that one is saved, and its
@@ -3378,6 +3399,67 @@ async fn put_proxy_keep_allowed_for_a_new_user_name() {
         served.server.network_settings().proxy.username.as_deref(),
         Some("carol"),
         "the engine logs in as the new user"
+    );
+
+    served.stop().await;
+}
+
+/// A proxy save the engine refuses because another test of this binary took the peer port the engine
+/// reports under a proxy is sent again: the refusal leaves the engine without a bound address, and the
+/// save sent again binds a new port and applies.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_proxy_is_sent_again_when_another_socket_took_the_engine_port() {
+    let proxy_port = closed_port();
+    let body = || json!({"type": "socks5", "host": "127.0.0.1", "port": proxy_port, "username": "carol", "password": "keep"});
+
+    // Half one: the engine's reported port is taken, so the first save is refused.
+    let served = Served::start("settings-proxy-port-taken-once", with_proxy(proxy_port)).await;
+    served.save_config(&with_proxy(proxy_port)(served.dir.path()));
+    let token = bearer(&served).await;
+    let engine_port = served
+        .server
+        .engine_local_addrs()
+        .first()
+        .expect("the engine bound its port")
+        .port();
+    let _squatter = std::net::TcpListener::bind(("127.0.0.1", engine_port))
+        .expect("under a proxy the engine does not hold its port");
+
+    let (status, text) = put_proxy_once(&served, &token, body()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+    assert!(
+        text.contains("cannot bind the peer listener"),
+        "a taken engine port refuses the first save: {text}"
+    );
+
+    served.stop().await;
+
+    // Half two: a new server, because the refusal left the first one without an address. Its engine
+    // port is taken the same way, and the retrying helper gets the save through on a new port.
+    let served = Served::start("settings-proxy-port-taken", with_proxy(proxy_port)).await;
+    served.save_config(&with_proxy(proxy_port)(served.dir.path()));
+    let token = bearer(&served).await;
+    let engine_port = served
+        .server
+        .engine_local_addrs()
+        .first()
+        .expect("the engine bound its port")
+        .port();
+    let _squatter = std::net::TcpListener::bind(("127.0.0.1", engine_port))
+        .expect("under a proxy the engine does not hold its port");
+
+    let (status, text) = put_proxy(&served, &token, body()).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the save is sent again and applies on a new port: {text}"
+    );
+    let stored = file_proxy(&served).expect("a proxy in the file");
+    assert_eq!(stored.username.as_deref(), Some("carol"));
+    assert_eq!(
+        served.server.network_settings().proxy.username.as_deref(),
+        Some("carol"),
+        "the engine logs in as the new user on the new port"
     );
 
     served.stop().await;

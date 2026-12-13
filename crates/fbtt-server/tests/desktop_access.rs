@@ -812,8 +812,9 @@ fn offline_before_proxy(config: &Config) -> fbt::Settings {
     settings
 }
 
-/// A `PUT /api/v1/settings/proxy` of `body` with the launch secret, answered as the status and the text.
-async fn put_proxy(served: &Served, body: Value) -> (StatusCode, String) {
+/// A single `PUT /api/v1/settings/proxy` of `body` with the launch secret, answered as the status and
+/// the text. A test that WANTS the bind refusal (see [`put_proxy`]) sends the save with this.
+async fn put_proxy_once(served: &Served, body: Value) -> (StatusCode, String) {
     let response = within(
         http()
             .put(served.url("/api/v1/settings/proxy"))
@@ -826,6 +827,27 @@ async fn put_proxy(served: &Served, body: Value) -> (StatusCode, String) {
     let status = response.status();
     let text = within(response.text()).await.expect("a body");
     (status, text)
+}
+
+/// A `PUT /api/v1/settings/proxy` of `body` with the launch secret, sent again when the engine refuses
+/// the save because another socket took its port. Under a proxy the engine reports a peer port it does
+/// not hold, another test of this binary can be handed that port, and the save's rebuild of the engine's
+/// network then cannot bind it and is refused with `500 proxy_not_applied`, the file and the keychain
+/// rolled back. The engine has no bound address left after such a refusal, so the same save sent again
+/// binds a new port and applies. Sends the save up to three times and returns the first answer that is
+/// not that refusal, or the last one when all three are. A test that WANTS the refusal uses
+/// [`put_proxy_once`].
+async fn put_proxy(served: &Served, body: Value) -> (StatusCode, String) {
+    let mut answer = put_proxy_once(served, body.clone()).await;
+    for _ in 1..3 {
+        let refused = answer.0 == StatusCode::INTERNAL_SERVER_ERROR
+            && answer.1.contains("cannot bind the peer listener");
+        if !refused {
+            break;
+        }
+        answer = put_proxy_once(served, body.clone()).await;
+    }
+    answer
 }
 
 /// `GET /api/v1/settings` with the launch secret, as text.
@@ -1073,7 +1095,7 @@ async fn desktop_failed_apply_puts_the_keychain_password_back() {
     let squatter = std::net::TcpListener::bind(("127.0.0.1", engine_port))
         .expect("the engine let its port go under an HTTP proxy");
 
-    let (status, text) = put_proxy(
+    let (status, text) = put_proxy_once(
         &served,
         json!({"type": "none", "host": "", "port": 0, "username": null, "password": "keep"}),
     )
@@ -1124,7 +1146,7 @@ async fn desktop_failed_apply_says_when_only_the_keychain_could_not_go_back() {
     // The clear before the save is taken; putting the password back afterwards is refused.
     *store.writes_left.lock().expect("the store's lock") = Some(1);
 
-    let (status, text) = put_proxy(
+    let (status, text) = put_proxy_once(
         &served,
         json!({"type": "none", "host": "", "port": 0, "username": null, "password": "keep"}),
     )
@@ -1224,7 +1246,7 @@ async fn desktop_rollback_rewrites_the_file_before_the_keychain() {
     let squatter = std::net::TcpListener::bind(("127.0.0.1", engine_port))
         .expect("the engine let its port go under an HTTP proxy");
 
-    let (status, text) = put_proxy(
+    let (status, text) = put_proxy_once(
         &served,
         json!({"type": "none", "host": "", "port": 0, "username": null, "password": "keep"}),
     )
