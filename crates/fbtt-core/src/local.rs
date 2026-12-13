@@ -404,11 +404,7 @@ where
     // switched off and takes its switch and network from the config's `check_updates` key and this
     // run's network; the address asked is `LATEST_URL` unless a test's options pointed it at a
     // loopback server (see [`EngineOptions::updates_at`]), so a run only ever asks GitHub.
-    let latest = match options.updates_at() {
-        Some(addr) => format!("http://{addr}"),
-        None => crate::update::LATEST_URL.to_owned(),
-    };
-    let (checker, checker_task) = Checker::spawn(options.blocklist_exempt(), &latest);
+    let (checker, checker_task) = Checker::spawn(&options);
     checker.set(
         config.check_updates == Some(true),
         crate::blocklist::Network {

@@ -591,12 +591,7 @@ impl Server {
         // this run's network; the address asked is `LATEST_URL` unless a test's options pointed it
         // at a loopback server (see `fbtt_core::EngineOptions::updates_at`), so a run only ever
         // asks GitHub.
-        let latest = match options.updates_at() {
-            Some(addr) => format!("http://{addr}"),
-            None => fbtt_core::update::LATEST_URL.to_owned(),
-        };
-        let (checker, checker_task) =
-            fbtt_core::update::Checker::spawn(options.blocklist_exempt(), &latest);
+        let (checker, checker_task) = fbtt_core::update::Checker::spawn(&options);
         let check_updates = config.check_updates;
         let shared = Arc::new(Shared::new(
             config,

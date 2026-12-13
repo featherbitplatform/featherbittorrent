@@ -36,6 +36,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::blocklist::fetch::{Fetcher, Limits, Network};
+use crate::interfaces::EngineOptions;
 use crate::settings::UpdatesView;
 
 /// The address the check asks: GitHub's latest release of this repository.
@@ -214,7 +215,7 @@ pub async fn check_with(fetcher: &Fetcher, running: &str) -> Result<Option<Avail
 /// run's options point the checker at when a test stands a loopback server up for it, and
 /// [`LATEST_URL`] in a run. Nothing in a release build changes the address asked (no config key, no
 /// environment variable), so a run only ever asks GitHub.
-pub async fn check_with_at(
+pub(crate) async fn check_with_at(
     fetcher: &Fetcher,
     latest: &str,
     running: &str,
@@ -271,13 +272,24 @@ pub struct Checker {
 }
 
 impl Checker {
-    /// Starts the checker's task, switched off. `exempt` is the one non-public address a test allowed
-    /// (the same value the blocklist loader takes); `latest` is the address asked, [`LATEST_URL`] in
-    /// a run. The task ends when this handle is dropped; a run aborts and awaits it at shutdown.
-    pub fn spawn(exempt: Option<SocketAddr>, latest: &str) -> (Checker, JoinHandle<()>) {
+    /// Starts the checker's task, switched off, on `options`: the one non-public address a test
+    /// allowed ([`EngineOptions::blocklist_exempt`]) and the address asked
+    /// ([`EngineOptions::updates_at`], [`LATEST_URL`] in a run). No public function in this crate
+    /// takes the address to ask, so a release build only ever asks GitHub. The task ends when this
+    /// handle is dropped; a run aborts and awaits it at shutdown.
+    pub fn spawn(options: &EngineOptions) -> (Checker, JoinHandle<()>) {
+        let latest = match options.updates_at() {
+            Some(addr) => format!("http://{addr}"),
+            None => LATEST_URL.to_owned(),
+        };
         let (requests, receiver) = watch::channel((0, None));
         let (published, available) = watch::channel(None);
-        let task = tokio::spawn(run(exempt, latest.to_owned(), receiver, published.clone()));
+        let task = tokio::spawn(run(
+            options.blocklist_exempt(),
+            latest,
+            receiver,
+            published.clone(),
+        ));
         (
             Checker {
                 requests,
