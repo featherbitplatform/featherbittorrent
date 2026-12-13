@@ -15,11 +15,49 @@ use std::time::Duration;
 
 use fbtt_core::{
     Client, Command, Config, EngineOptions, Interface, Interfaces, LibraryLock, LocalBackend,
-    SettingsChange, SettingsCommand, SettingsState, UpdatesChange, UpdatesView,
+    PrivacyConfig, SettingsChange, SettingsCommand, SettingsState, UpdatesChange, UpdatesView,
 };
 
 mod support;
 use support::{Library, loopback, shutdown, wait_for, within};
+
+/// The interface name the rebind test configures.
+const IFACE: &str = "fbtt-test0";
+
+/// How often the rebind test's watcher reads the interface list.
+const WATCH: Duration = Duration::from_millis(50);
+
+/// An interface list a test changes while the engine runs: the watcher reads it on its own period,
+/// and a changed list is a rebind.
+#[derive(Debug, Default)]
+struct FakeInterfaces(std::sync::Mutex<Vec<Interface>>);
+
+impl FakeInterfaces {
+    fn new(list: Vec<Interface>) -> Arc<FakeInterfaces> {
+        Arc::new(FakeInterfaces(std::sync::Mutex::new(list)))
+    }
+
+    fn set(&self, list: Vec<Interface>) {
+        *self.0.lock().expect("the fake's lock") = list;
+    }
+}
+
+impl Interfaces for FakeInterfaces {
+    fn list(&self) -> Vec<Interface> {
+        self.0.lock().expect("the fake's lock").clone()
+    }
+}
+
+/// The interface carrying `addresses`.
+fn iface(addresses: &[&str]) -> Interface {
+    Interface {
+        name: IFACE.to_string(),
+        addresses: addresses
+            .iter()
+            .map(|text| text.parse().expect("an address"))
+            .collect(),
+    }
+}
 
 /// The answer the stand-in GitHub gives: a release newer than any this workspace ships at, and a
 /// plain release page as its link.
@@ -263,6 +301,91 @@ async fn the_view_shows_a_found_update() {
     assert_eq!(
         updates.available, None,
         "the first snapshot after switching off carries no update"
+    );
+    shutdown(client, task).await;
+}
+
+/// A rebind hands the checker the new network: the interface comes back carrying an address the
+/// machine does not have, the watcher rebinds, and the check that follows fails at the bind instead
+/// of going on with the old network. Before the fix the checker kept the old binding, and the
+/// check after the rebind would have reached the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebind_hands_the_checker_the_new_network() {
+    let lib = Library::new("updates_rebind");
+    let server = UpdatesServer::start(newer_release());
+    let fake = FakeInterfaces::new(vec![iface(&["127.0.0.1"])]);
+    let config = Config {
+        privacy: PrivacyConfig {
+            interface: Some(IFACE.to_string()),
+            ..PrivacyConfig::default()
+        },
+        check_updates: Some(true),
+        ..lib.config.clone()
+    };
+    let options = EngineOptions::new(false)
+        .with_interfaces(Arc::clone(&fake) as Arc<dyn Interfaces>, WATCH)
+        .with_blocklist_from(server.addr)
+        .with_updates_at(server.addr);
+    let lock = LibraryLock::acquire(&lib.paths.lock_file()).expect("lock the library");
+    let (mut client, task, _session, _automation) =
+        within(LocalBackend::start_for_test_with_options(
+            loopback(&config),
+            config,
+            &lib.paths,
+            lock,
+            options,
+        ))
+        .await
+        .expect("the engine starts");
+
+    // The file says on, so the first check runs at once and reaches the server: the interface
+    // binds loopback, and the stand-in answers a newer release.
+    assert!(client.send(Command::Settings(SettingsCommand::Load)));
+    let snapshot = wait_for(&mut client, |snapshot| {
+        matches!(&snapshot.settings, SettingsState::Loaded(view)
+            if view.updates.as_ref().is_some_and(|u| u.available.is_some()))
+    })
+    .await;
+    let SettingsState::Loaded(view) = &snapshot.settings else {
+        unreachable!("waited for a loaded view")
+    };
+    let found = view
+        .updates
+        .as_ref()
+        .and_then(|updates| updates.available.clone())
+        .expect("the found update");
+    assert_eq!(
+        found.version, "9.0.0",
+        "the first check found it: {found:?}"
+    );
+    assert_eq!(
+        server.accepted(),
+        1,
+        "the first check reached the stand-in GitHub"
+    );
+
+    // The interface comes back carrying an address the machine does not have: the watcher reads
+    // the changed list and rebinds, and the checker gets the new network.
+    fake.set(vec![iface(&["192.0.2.1"])]);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Off, then on: the check that follows runs on the new binding, whose address the machine
+    // does not have, and never reaches the server. With the old binding it would have.
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Updates(UpdatesChange { check: false },)
+    ))));
+    assert!(client.send(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Updates(UpdatesChange { check: true },)
+    ))));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while server.accepted() < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        server.accepted(),
+        1,
+        "the check that follows a rebind to an address the machine does not have never reached \
+         the server"
     );
     shutdown(client, task).await;
 }

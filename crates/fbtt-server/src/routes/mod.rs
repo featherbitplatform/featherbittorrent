@@ -405,7 +405,13 @@ impl Shared {
         let wanted =
             fbtt_core::interfaces::rebound(&current, &self.base_settings(), &next, self.offline);
         let went_away = was.up() && !next.up();
+        let moved = was != next;
         self.set_binding(next);
+        // The binding moved: the checker's next check goes out on the new one, the same
+        // handover a privacy save makes.
+        if moved {
+            self.set_updates(self.current_config().check_updates == Some(true));
+        }
         if wanted == current {
             // The engine is where it should be (a save or its own retry got it there): a later
             // failure with the same words is news again.

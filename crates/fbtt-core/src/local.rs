@@ -1641,14 +1641,26 @@ impl Backend {
         let list = self.interface_lists.borrow_and_update().clone();
         let next = Binding::resolve(self.config.privacy.interface.as_deref(), &list);
         let Some(name) = next.name.clone() else {
+            let moved = self.binding != next;
             self.binding = next;
+            // The binding moved: the checker's next check goes out on the new one, the same
+            // handover a privacy save makes.
+            if moved {
+                self.set_updates_network();
+            }
             return;
         };
         let session = self.engine.session().clone();
         let current = session.network_settings();
         let wanted = rebound(&current, &self.base_settings, &next, self.offline);
         let went_away = self.binding.up() && !next.up();
+        let moved = self.binding != next;
         self.binding = next;
+        // The binding moved: the checker's next check goes out on the new one, the same
+        // handover a privacy save makes.
+        if moved {
+            self.set_updates_network();
+        }
         if wanted == current {
             // The engine is where it should be (a save or its own retry got it there): a later
             // failure with the same words is news again.

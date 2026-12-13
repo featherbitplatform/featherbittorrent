@@ -5591,3 +5591,94 @@ async fn a_found_update_shows_in_the_view_and_goes_when_switched_off() {
 
     served.stop().await;
 }
+
+/// A rebind hands the checker the new network: the interface comes back carrying an address the
+/// machine does not have, the watcher rebinds, and the check that follows fails at the bind instead
+/// of going on with the old network. Before the fix the checker kept the old binding, and the
+/// check after the rebind would have reached the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebind_hands_the_checker_the_new_network() {
+    let server = UpdatesServer::start(newer_release());
+    let fake = FakeInterfaces::new(vec![interface(IFACE, &["127.0.0.1"])]);
+    let options = EngineOptions::new(false)
+        .with_interfaces(
+            std::sync::Arc::clone(&fake) as std::sync::Arc<dyn Interfaces>,
+            WATCH,
+        )
+        .with_blocklist_from(server.addr)
+        .with_updates_at(server.addr);
+    let served =
+        Served::start_with_options("settings-updates-rebind", options, loopback, |scratch| {
+            Config {
+                privacy: PrivacyConfig {
+                    interface: Some(IFACE.to_string()),
+                    ..PrivacyConfig::default()
+                },
+                check_updates: Some(true),
+                ..with_alice(scratch)
+            }
+        })
+        .await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    // The file says on, so the first check runs at once and reaches the server.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let available = loop {
+        let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+        if view["updates"]["available"].is_object() {
+            break view["updates"]["available"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the first check never found the release: {view}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(
+        available["version"],
+        json!("9.0.0"),
+        "the first check found it: {available}"
+    );
+    assert_eq!(
+        server.accepted(),
+        1,
+        "the first check reached the stand-in GitHub"
+    );
+
+    // The interface comes back carrying an address the machine does not have: the watcher reads
+    // the changed list and rebinds, and the checker gets the new network.
+    fake.set(vec![interface(IFACE, &["192.0.2.7"])]);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Off, then on: the check that follows runs on the new binding, whose address the machine
+    // does not have, and never reaches the server. With the old binding it would have.
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/updates"),
+        &token,
+        json!({ "check": false }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/updates"),
+        &token,
+        json!({ "check": true }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while server.accepted() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        server.accepted(),
+        1,
+        "the check that follows a rebind to an address the machine does not have never reached \
+         the server"
+    );
+
+    served.stop().await;
+}
