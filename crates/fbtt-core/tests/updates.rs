@@ -325,7 +325,8 @@ async fn a_rebind_hands_the_checker_the_new_network() {
     let options = EngineOptions::new(false)
         .with_interfaces(Arc::clone(&fake) as Arc<dyn Interfaces>, WATCH)
         .with_blocklist_from(server.addr)
-        .with_updates_at(server.addr);
+        .with_updates_at(server.addr)
+        .with_update_interval(Duration::from_secs(2));
     let lock = LibraryLock::acquire(&lib.paths.lock_file()).expect("lock the library");
     let (mut client, task, _session, _automation) =
         within(LocalBackend::start_for_test_with_options(
@@ -365,19 +366,12 @@ async fn a_rebind_hands_the_checker_the_new_network() {
     );
 
     // The interface comes back carrying an address the machine does not have: the watcher reads
-    // the changed list and rebinds, and the checker gets the new network.
+    // the changed list and rebinds, and the checker gets the new network. The interval is two
+    // seconds, so the check that follows runs on the schedule - no save to hand it the network a
+    // second time - and fails at the bind instead of reaching the server. With the old binding it
+    // would have reached it.
     fake.set(vec![iface(&["192.0.2.1"])]);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // Off, then on: the check that follows runs on the new binding, whose address the machine
-    // does not have, and never reaches the server. With the old binding it would have.
-    assert!(client.send(Command::Settings(SettingsCommand::Save(
-        SettingsChange::Updates(UpdatesChange { check: false },)
-    ))));
-    assert!(client.send(Command::Settings(SettingsCommand::Save(
-        SettingsChange::Updates(UpdatesChange { check: true },)
-    ))));
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while server.accepted() < 2 && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

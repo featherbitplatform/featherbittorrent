@@ -5606,7 +5606,8 @@ async fn a_rebind_hands_the_checker_the_new_network() {
             WATCH,
         )
         .with_blocklist_from(server.addr)
-        .with_updates_at(server.addr);
+        .with_updates_at(server.addr)
+        .with_update_interval(Duration::from_secs(2));
     let served =
         Served::start_with_options("settings-updates-rebind", options, loopback, |scratch| {
             Config {
@@ -5647,29 +5648,12 @@ async fn a_rebind_hands_the_checker_the_new_network() {
     );
 
     // The interface comes back carrying an address the machine does not have: the watcher reads
-    // the changed list and rebinds, and the checker gets the new network.
+    // the changed list and rebinds, and the checker gets the new network. The interval is two
+    // seconds, so the check that follows runs on the schedule - no save to hand it the network a
+    // second time - and fails at the bind instead of reaching the server. With the old binding it
+    // would have reached it.
     fake.set(vec![interface(IFACE, &["192.0.2.7"])]);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // Off, then on: the check that follows runs on the new binding, whose address the machine
-    // does not have, and never reaches the server. With the old binding it would have.
-    let response = put_bearer(
-        &client,
-        &served.url("/api/v1/settings/updates"),
-        &token,
-        json!({ "check": false }),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let response = put_bearer(
-        &client,
-        &served.url("/api/v1/settings/updates"),
-        &token,
-        json!({ "check": true }),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while server.accepted() < 2 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

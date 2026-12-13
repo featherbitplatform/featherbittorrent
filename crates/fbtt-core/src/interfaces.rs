@@ -145,6 +145,10 @@ pub struct EngineOptions {
     /// `test-support` feature, so a release build always has `None` here and only ever asks
     /// GitHub.
     updates_at: Option<SocketAddr>,
+    /// How often the update check runs while the switch is on: [`crate::update::INTERVAL`] in a
+    /// run. Only [`with_update_interval`](Self::with_update_interval) sets it, and that needs the
+    /// `test-support` feature, so a release build always checks once a day.
+    update_interval: Duration,
 }
 
 impl EngineOptions {
@@ -156,6 +160,7 @@ impl EngineOptions {
             watch_every: WATCH_EVERY,
             blocklist_exempt: None,
             updates_at: None,
+            update_interval: crate::update::INTERVAL,
         }
     }
 
@@ -191,6 +196,15 @@ impl EngineOptions {
         self
     }
 
+    /// The same options with the update check's interval set to `every` instead of
+    /// [`crate::update::INTERVAL`]: a test whose schedule must run often enough to watch. Needs
+    /// the `test-support` feature.
+    #[cfg(feature = "test-support")]
+    pub fn with_update_interval(mut self, every: Duration) -> EngineOptions {
+        self.update_interval = every;
+        self
+    }
+
     /// The one non-public address a blocklist may come from: `None` outside tests.
     pub fn blocklist_exempt(&self) -> Option<SocketAddr> {
         self.blocklist_exempt
@@ -201,6 +215,13 @@ impl EngineOptions {
     /// [`with_updates_at`](Self::with_updates_at) sets it.
     pub fn updates_at(&self) -> Option<SocketAddr> {
         self.updates_at
+    }
+
+    /// How often the update check runs while the switch is on. Only
+    /// [`with_update_interval`](Self::with_update_interval) moves it, so a release build always
+    /// checks once a day.
+    pub fn update_interval(&self) -> Duration {
+        self.update_interval
     }
 
     /// Where the interface list comes from.

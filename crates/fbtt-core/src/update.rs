@@ -316,6 +316,7 @@ impl Checker {
         let task = tokio::spawn(run(
             options.blocklist_exempt(),
             latest,
+            options.update_interval(),
             receiver,
             published.clone(),
         ));
@@ -392,10 +393,11 @@ struct Schedule {
 async fn run(
     exempt: Option<SocketAddr>,
     latest: String,
+    interval: Duration,
     requests: watch::Receiver<(u64, Option<Request>)>,
     published: watch::Sender<Option<Available>>,
 ) {
-    run_with(requests, published, move |network| {
+    run_with(requests, published, interval, move |network| {
         let exempt = exempt;
         let latest = latest.clone();
         Box::pin(async move {
@@ -409,10 +411,13 @@ async fn run(
 /// The checker's task, generic over the check: `check` takes the network a check goes out on and
 /// answers with the newer release, or the reason there was none. A run passes the function that
 /// calls [`check_with_at`]; the module tests pass a scripted one, so the paused clock is the only
-/// clock and no socket is in the way.
+/// clock and no socket is in the way. `interval` is how often the checks run while the switch is
+/// on: [`INTERVAL`] in a run, a test's own spacing in an integration test that must watch a
+/// second check.
 async fn run_with<F>(
     mut requests: watch::Receiver<(u64, Option<Request>)>,
     published: watch::Sender<Option<Available>>,
+    interval: Duration,
     check: F,
 ) where
     F: Fn(Network) -> CheckFuture + Send + 'static,
@@ -500,7 +505,7 @@ async fn run_with<F>(
                 break;
             };
             schedule.started = true;
-            schedule.due = started_at + INTERVAL;
+            schedule.due = started_at + interval;
             // The answer is applied only while the period it started in is still the one in
             // force: a newer period (the switch off, or off and on again) arrived while the
             // check ran. The compare and the publish happen inside one borrow of the requests,
@@ -865,7 +870,12 @@ mod tests {
     fn start(script: &Script) -> (Checker, JoinHandle<()>) {
         let (requests, receiver) = watch::channel((0, None));
         let (published, available) = watch::channel(None);
-        let task = tokio::spawn(run_with(receiver, published.clone(), script.check()));
+        let task = tokio::spawn(run_with(
+            receiver,
+            published.clone(),
+            INTERVAL,
+            script.check(),
+        ));
         (
             Checker {
                 requests,
