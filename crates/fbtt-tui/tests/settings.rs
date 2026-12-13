@@ -4926,3 +4926,22 @@ fn the_selection_leaves_a_section_that_went_away() {
         "the selection did not leave the section on a server with no settings routes:\n{text}"
     );
 }
+
+#[test]
+fn the_toggled_updates_switch_is_an_unsaved_change() {
+    let snap = with_updates(Some(updates_view(Some(false), None)));
+    let mut model = open_at(&snap, 7, "Check for updates automatically");
+    press(&mut model, &snap, KeyCode::Char(' '));
+    // Esc asks instead of leaving: the toggled switch is an unsaved change like any other
+    // section's, and the question names the section it is about.
+    assert!(press(&mut model, &snap, KeyCode::Esc).is_empty());
+    assert!(model.settings.is_some(), "Esc left with unsaved changes");
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("You have unsaved changes in Updates."),
+        "the unsaved-changes question does not cover the switch:\n{text}"
+    );
+    // And `d` throws the toggle away and goes back to the torrents.
+    assert!(model.handle_key(letter('d'), &snap).is_empty());
+    assert!(model.settings.is_none());
+}

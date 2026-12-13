@@ -15,7 +15,7 @@ use fbtt_core::{
 };
 use fbtt_tui::keys::KEYS;
 use fbtt_tui::modal::Choice;
-use fbtt_tui::{Action, AddForm, Modal, Model};
+use fbtt_tui::{Action, AddForm, Modal, Model, theme};
 use ratatui::style::Color;
 
 mod support;
@@ -1712,6 +1712,43 @@ fn enter_on_check_automatically_saves_true() {
         actions,
         vec![save_updates(false)],
         "Left did not move back to the first choice"
+    );
+}
+
+#[test]
+fn tab_left_and_right_move_the_question_selection() {
+    let snap = settings_of(Some(updates_view(None, None)));
+    let mut model = model_of(&snap);
+    // The selected choice is the inverted one, which is what says Left and Right do something
+    // here. These presses go through the model the way the binary makes them - the whole
+    // `handle_key`, not the dialog's own `on_key` alone.
+    let selected = |model: &Model, snap: &Snapshot, choice: &str| {
+        let screen = Screen::new(model, snap, 100, 30);
+        let (column, row) = screen.find(choice).expect("the choice is drawn");
+        screen.bg(column, row)
+    };
+    assert_eq!(
+        selected(&model, &snap, "Not now"),
+        theme::INK_50,
+        "the first choice is not the selected one"
+    );
+    model.handle_key(key(KeyCode::Tab), &snap);
+    assert_eq!(
+        selected(&model, &snap, "Check automatically"),
+        theme::INK_50,
+        "Tab did not move the selection"
+    );
+    model.handle_key(key(KeyCode::Left), &snap);
+    assert_eq!(
+        selected(&model, &snap, "Not now"),
+        theme::INK_50,
+        "Left did not move the selection"
+    );
+    model.handle_key(key(KeyCode::Right), &snap);
+    assert_eq!(
+        selected(&model, &snap, "Check automatically"),
+        theme::INK_50,
+        "Right did not move the selection"
     );
 }
 
