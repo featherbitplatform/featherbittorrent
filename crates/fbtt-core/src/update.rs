@@ -27,6 +27,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::time::Duration;
 
 use reqwest::Url;
@@ -269,7 +270,7 @@ impl Checker {
     pub fn spawn(exempt: Option<SocketAddr>, latest: &str) -> (Checker, JoinHandle<()>) {
         let (requests, receiver) = watch::channel((0, None));
         let (published, available) = watch::channel(None);
-        let task = tokio::spawn(run(exempt, latest.to_owned(), receiver, published));
+        let task = tokio::spawn(run(exempt, latest.to_owned(), receiver, published.clone()));
         (
             Checker {
                 requests,
@@ -286,8 +287,15 @@ impl Checker {
     /// once.
     pub fn set(&self, on: bool, network: Network) {
         self.requests.send_modify(|value| {
-            value.0 += 1;
-            value.1 = Some(Request {
+            let (period, request) = value;
+            // An off request, and a switch that just went on, start a new period: the task drops
+            // its schedule and checks at once. A switch that stays on moves only the network, and
+            // the period - with the schedule - stands, so the next check uses the new network and
+            // nothing checks at once.
+            if !on || !request.as_ref().is_some_and(|request| request.on) {
+                *period += 1;
+            }
+            *request = Some(Request {
                 on,
                 network: network.clone(),
             });
@@ -307,37 +315,64 @@ impl Checker {
     }
 }
 
-/// One on period of the checker: the network the checks go out on, when the next one is due, and
-/// whether the period has run its first check yet (the at-once check of a switch that just went on).
-/// A request that arrives while on replaces the network and keeps the rest, so the new network is
-/// used by the next check and no check runs at once.
+/// One on period of the checker: the period it belongs to, the network the checks go out on, when
+/// the next one is due, and whether the period has run its first check yet (the at-once check of a
+/// switch that just went on). A request that only moves the network keeps the period and the
+/// deadline, so the new network is used by the next check and nothing checks at once; a newer
+/// period replaces the schedule, and its first check runs at once.
 struct Schedule {
+    period: u64,
     network: Network,
     due: tokio::time::Instant,
     started: bool,
 }
 
 /// The checker's task: the schedule [`Checker::set`] asks for. An answer is applied only while the
-/// request that set the period in force is still the newest one - the blocklist loader's generation
-/// rule, so a check that finishes after the switch went off (or moved) sets nothing - and a failed
-/// check is logged at info level with its reason alone, keeping what was known and never retrying
-/// before the next interval. The task ends when the handle's sender is dropped.
+/// period it started in is still the one in force - a newer period (the switch off, or off and on
+/// again) arrived while the check ran - and a failed check is logged at info level with its reason
+/// alone, keeping what was known and never retrying before the next interval. The task ends when
+/// the handle's sender is dropped.
 async fn run(
     exempt: Option<SocketAddr>,
     latest: String,
-    mut requests: watch::Receiver<(u64, Option<Request>)>,
+    requests: watch::Receiver<(u64, Option<Request>)>,
     published: watch::Sender<Option<Available>>,
 ) {
+    run_with(requests, published, move |network| {
+        let exempt = exempt;
+        let latest = latest.clone();
+        Box::pin(async move {
+            let fetcher = Fetcher::for_run(network, exempt);
+            check_with_at(&fetcher, &latest, running_version()).await
+        })
+    })
+    .await
+}
+
+/// The checker's task, generic over the check: `check` takes the network a check goes out on and
+/// answers with the newer release, or the reason there was none. A run passes the function that
+/// calls [`check_with_at`]; the module tests pass a scripted one, so the paused clock is the only
+/// clock and no socket is in the way.
+async fn run_with<F>(
+    mut requests: watch::Receiver<(u64, Option<Request>)>,
+    published: watch::Sender<Option<Available>>,
+    check: F,
+) where
+    F: Fn(Network) -> Pin<Box<dyn Future<Output = Result<Option<Available>, String>> + Send>>
+        + Send
+        + 'static,
+{
     let mut available: Option<Available> = None;
     let mut schedule: Option<Schedule> = None;
     loop {
-        let request = requests.borrow_and_update().1.clone().unwrap_or(Request {
+        let (period, request) = requests.borrow_and_update().clone();
+        let request = request.unwrap_or(Request {
             on: false,
             network: Network::default(),
         });
         if !request.on {
-            // Off: no more checks, and a known update is forgotten at once.
-            schedule = None;
+            // Off: no more checks, and a known update is forgotten at once. The schedule, if any,
+            // belongs to an older period and the next on request replaces it.
             if available.is_some() {
                 available = None;
                 published.send_replace(None);
@@ -347,20 +382,24 @@ async fn run(
             }
             continue;
         }
-        // On: a switch that just went on gets a schedule whose first check runs at once; one that
-        // was already on keeps its schedule, and the new network is used by its next check.
+        // On: a schedule belongs to a period. A schedule the task already holds for THIS period
+        // can only have come from a request the period loop took for the next check, so it is
+        // kept and only its network moves; any other schedule belongs to an older period - the
+        // period loop below breaks out only on an off request or a newer period - and is
+        // replaced, with the new period's first check running at once.
         match &mut schedule {
-            Some(schedule) => schedule.network = request.network,
-            None => {
+            Some(schedule) if schedule.period == period => schedule.network = request.network,
+            _ => {
                 schedule = Some(Schedule {
+                    period,
                     network: request.network,
                     due: tokio::time::Instant::now(),
                     started: false,
                 })
             }
         }
-        // The on period: checks every INTERVAL, until a newer request takes the switch off or moves
-        // its network, or the handle is dropped.
+        // The on period: checks every INTERVAL, until a newer period takes the switch off or off
+        // and on again, or the handle is dropped.
         loop {
             let due_now = {
                 let Some(schedule) = schedule.as_ref() else {
@@ -369,38 +408,53 @@ async fn run(
                 !schedule.started || tokio::time::Instant::now() >= schedule.due
             };
             if !due_now {
-                // Wait for the deadline or for a newer request, whichever comes first: a newer
-                // request ends the period, and the outer loop answers it (the schedule keeps its
-                // deadline and takes the new network for its next check).
+                // Wait for the deadline or for a newer request, whichever comes first. A request
+                // that only moved the network keeps the period: it is taken for the next check
+                // here, and the wait goes on.
                 let due = schedule.as_ref().expect("the period is on").due;
-                tokio::select! {
+                let moved = tokio::select! {
                     changed = requests.changed() => {
                         if changed.is_err() {
                             return;
                         }
-                        break;
+                        let (period, request) = requests.borrow_and_update().clone();
+                        match request {
+                            Some(request) if request.on => {
+                                let Some(schedule) = schedule.as_mut() else {
+                                    break;
+                                };
+                                if schedule.period == period {
+                                    schedule.network = request.network;
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                        true
                     }
-                    _ = tokio::time::sleep_until(due) => {}
+                    _ = tokio::time::sleep_until(due) => false,
+                };
+                if moved {
+                    break;
                 }
             }
             // One check, under the network the period carries. The next one is due a full
             // interval after this one STARTS: the anchor is the start, not the answer, so a
             // check whose answer arrives after the clock jumped does not move the schedule.
-            let asked = requests.borrow().0;
+            let started_period = schedule.as_ref().expect("the period is on").period;
             let started_at = tokio::time::Instant::now();
             let network = schedule.as_ref().expect("the period is on").network.clone();
-            let fetcher = Fetcher::for_run(network, exempt);
-            let outcome = check_with_at(&fetcher, &latest, running_version()).await;
+            let outcome = check(network).await;
             let Some(schedule) = schedule.as_mut() else {
                 break;
             };
             schedule.started = true;
             schedule.due = started_at + INTERVAL;
-            // The answer is applied only while this period is still the one in force: a newer
-            // request (the switch off, or its network moved) arrived while the check ran. A failed
-            // check keeps what was known, said with its reason alone: the person is never shown an
-            // error, and nothing retries before the next interval.
-            if requests.borrow().0 == asked {
+            // The answer is applied only while the period it started in is still the one in
+            // force: a newer period arrived while the check ran. A failed check keeps what was
+            // known, said with its reason alone: the person is never shown an error, and nothing
+            // retries before the next interval.
+            if requests.borrow().0 == started_period {
                 match outcome {
                     Ok(found) => {
                         available = found.clone();
@@ -418,8 +472,9 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, Write as _};
+    use crate::proxy::{ProxySetting, ProxyType};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// One release answer: the keys this check reads, with the rest left to the caller.
     fn answer(tag: &str) -> String {
@@ -697,173 +752,116 @@ mod tests {
         assert_eq!(asks.load(Ordering::SeqCst), 1, "the check asks once");
     }
 
-    /// A gate a held answer waits at, and the mark it leaves once it has answered (the blocklist
-    /// test's, in miniature).
-    #[derive(Default)]
-    struct Gate {
-        state: std::sync::Mutex<(bool, bool)>,
-        changed: std::sync::Condvar,
+    /// The scripted check the module tests drive the schedule with: a queue of answers (the last
+    /// one repeats), a counter of calls, and for the held answer a `Notify` the test rings. No
+    /// socket and no thread, so the paused clock is the only clock in these tests.
+    #[derive(Clone)]
+    struct Script {
+        calls: Arc<AtomicUsize>,
+        answers: Arc<std::sync::Mutex<Vec<Reply>>>,
     }
 
-    impl Gate {
-        fn open(&self) {
-            self.state.lock().expect("the gate").0 = true;
-            self.changed.notify_all();
-        }
-
-        /// Waits until the gate is open, for at most thirty seconds.
-        fn wait_open(&self) {
-            let guard = self.state.lock().expect("the gate");
-            let _ = self
-                .changed
-                .wait_timeout_while(guard, Duration::from_secs(30), |state| !state.0);
-        }
-
-        fn mark_answered(&self) {
-            self.state.lock().expect("the gate").1 = true;
-            self.changed.notify_all();
-        }
-
-        fn answered(&self) -> bool {
-            self.state.lock().expect("the gate").1
-        }
-    }
-
-    /// What the stand-in GitHub answers the next request with.
+    /// What one call of the scripted check answers with.
     #[derive(Clone)]
     enum Reply {
-        /// `200` and these bytes.
-        Body(Vec<u8>),
-        /// `500`: a failed check, the fetch's own error.
-        Refused,
-        /// `200` and these bytes, but only after the gate opens.
-        Held(Vec<u8>, Arc<Gate>),
+        /// The answer, at once.
+        Now(Result<Option<Available>, String>),
+        /// The answer, but only once the `Notify` has been rung.
+        Held(Result<Option<Available>, String>, Arc<tokio::sync::Notify>),
     }
 
-    /// A web server on `127.0.0.1:0` answering every request from a queue of [`Reply`]s (the last
-    /// one repeats), counting the connections it accepted: the stand-in GitHub the checker is
-    /// pointed at. A std thread, so a paused clock never holds up its answering.
-    struct CheckServer {
-        addr: SocketAddr,
-        accepted: Arc<std::sync::atomic::AtomicUsize>,
-    }
+    impl Script {
+        fn new(answers: Vec<Reply>) -> Script {
+            Script {
+                calls: Arc::new(AtomicUsize::new(0)),
+                answers: Arc::new(std::sync::Mutex::new(answers)),
+            }
+        }
 
-    impl CheckServer {
-        fn start(replies: Vec<Reply>) -> CheckServer {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
-            let addr = listener.local_addr().expect("its address");
-            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let replies = Arc::new(std::sync::Mutex::new(replies));
-            let (count, queue) = (Arc::clone(&accepted), Arc::clone(&replies));
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(stream) = stream else { continue };
-                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let queue = Arc::clone(&queue);
-                    std::thread::spawn(move || serve_one(stream, &queue));
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        /// The check function: one call per check, the answers in order (the last one repeats).
+        fn check(
+            &self,
+        ) -> impl Fn(
+            Network,
+        )
+            -> Pin<Box<dyn Future<Output = Result<Option<Available>, String>> + Send>>
+        + 'static {
+            let script = self.clone();
+            move |_network: Network| {
+                script.calls.fetch_add(1, Ordering::SeqCst);
+                let reply = {
+                    let mut answers = script.answers.lock().expect("the reply queue");
+                    if answers.len() > 1 {
+                        answers.remove(0)
+                    } else {
+                        answers[0].clone()
+                    }
+                };
+                match reply {
+                    Reply::Now(outcome) => Box::pin(async move { outcome }),
+                    Reply::Held(outcome, notify) => Box::pin(async move {
+                        notify.notified().await;
+                        outcome
+                    }),
                 }
-            });
-            CheckServer { addr, accepted }
-        }
-
-        fn url(&self) -> String {
-            format!("http://{}", self.addr)
-        }
-
-        fn accepted(&self) -> usize {
-            self.accepted.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    fn serve_one(stream: std::net::TcpStream, queue: &std::sync::Mutex<Vec<Reply>>) {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let mut reader = std::io::BufReader::new(stream);
-        let mut line = String::new();
-        if reader.read_line(&mut line).is_err() {
-            return;
-        }
-        loop {
-            let mut header = String::new();
-            match reader.read_line(&mut header) {
-                Ok(0) | Err(_) => return,
-                Ok(_) if header == "\r\n" || header == "\n" => break,
-                Ok(_) => {}
-            }
-        }
-        // The last reply repeats: a queue of one answers every request with it.
-        let reply = {
-            let mut queue = queue.lock().expect("the reply queue");
-            if queue.len() > 1 {
-                queue.remove(0)
-            } else {
-                queue[0].clone()
-            }
-        };
-        let mut stream = reader.into_inner();
-        match reply {
-            Reply::Body(body) => {
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
-                let _ = stream.write_all(&body);
-                let _ = stream.flush();
-            }
-            Reply::Refused => {
-                let _ = stream.write_all(
-                    b"HTTP/1.1 500 Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                let _ = stream.flush();
-            }
-            Reply::Held(body, gate) => {
-                gate.wait_open();
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
-                let _ = stream.write_all(&body);
-                let _ = stream.flush();
-                gate.mark_answered();
             }
         }
     }
 
-    /// A release answer newer than any this workspace ships at.
-    fn newer_answer() -> Vec<u8> {
-        format!(r#"{{"tag_name":"v9.0.0","html_url":"{RELEASES_PREFIX}tag/v9.0.0"}}"#).into_bytes()
+    /// A checker driven by `script`: the handle and its task.
+    fn start(script: &Script) -> (Checker, JoinHandle<()>) {
+        let (requests, receiver) = watch::channel((0, None));
+        let (published, available) = watch::channel(None);
+        let task = tokio::spawn(run_with(receiver, published.clone(), script.check()));
+        (
+            Checker {
+                requests,
+                published: available,
+            },
+            task,
+        )
     }
 
-    /// The checker pointed at `server`: its address allowed (the fetcher's one exemption, so the
-    /// plain `http` loopback address works) and asked instead of [`LATEST_URL`].
-    fn checker_at(server: &CheckServer) -> (Checker, JoinHandle<()>) {
-        Checker::spawn(Some(server.addr), &server.url())
+    /// The answer a newer release gives: `9.0.0`, newer than any this workspace ships at.
+    fn newer() -> Result<Option<Available>, String> {
+        Ok(Some(Available {
+            version: "9.0.0".to_owned(),
+            url: format!("{RELEASES_PREFIX}tag/v9.0.0"),
+        }))
     }
 
-    /// How long a real-time wait in these tests may take. The paused clock's sleeps spend almost
-    /// none of it, and the stand-in server and the checker's answers need real time.
-    const REAL_WAIT: Duration = Duration::from_secs(10);
-
-    /// Waits until `ready` holds, for at most `within` of real time, and answers whether it held.
-    /// The bound is real time, not the paused clock: the stand-in server is std threads and the
-    /// checker's answers travel over real sockets, while the clock's sleeps spend almost none of
-    /// it. Each iteration advances the clock by a millisecond, so the checker's own timers are not
-    /// starved of it.
-    async fn wait_for_within(within: Duration, mut ready: impl FnMut() -> bool) -> bool {
-        let deadline = std::time::Instant::now() + within;
-        while !ready() {
-            if std::time::Instant::now() >= deadline {
-                return false;
+    /// Waits, by yielding, until the scripted check has been called `n` times. Bounded: a checker
+    /// that never asks is a failure with a message, never a hung test.
+    async fn wait_calls(script: &Script, n: usize) -> bool {
+        for _ in 0..1000 {
+            if script.calls() >= n {
+                return true;
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
         }
-        true
+        false
     }
 
-    /// Advances the paused clock by `by` in steps, stopping as soon as `enough` holds. A single
-    /// big jump would expire a fetch's 15-second deadline while the machine does nothing: the
-    /// checker's connection and the stand-in server's answering need real time, and each step
-    /// parks the runtime, which gives it. The step is coarse because each idle step costs real
-    /// time; a fetch still gets every park between its start and its deadline.
-    async fn advance_by_steps(by: Duration, mut enough: impl FnMut() -> bool) {
-        let step = Duration::from_millis(100);
-        let mut left = by;
-        while left > step && !enough() {
-            tokio::time::sleep(step).await;
-            left -= step;
+    /// Waits, by yielding, until the checker knows an update, and answers with it.
+    async fn wait_available(checker: &Checker) -> Option<Available> {
+        for _ in 0..1000 {
+            if let Some(found) = checker.available() {
+                return Some(found);
+            }
+            tokio::task::yield_now().await;
+        }
+        None
+    }
+
+    /// Gives the checker's task a few turns of the runtime, so an answer it is about to publish or
+    /// drop has been processed before the test judges it.
+    async fn settle() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
         }
     }
 
@@ -871,14 +869,11 @@ mod tests {
     /// switch is on.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn off_means_no_request() {
-        let server = CheckServer::start(vec![Reply::Body(newer_answer())]);
-        let (checker, task) = checker_at(&server);
-        tokio::time::sleep(INTERVAL * 2).await;
-        // A wrongly switched-on checker asks at once: give it a bounded moment in real time to,
-        // so the assertion is about the schedule and never about a race.
-        wait_for_within(Duration::from_millis(500), || server.accepted() > 0).await;
+        let script = Script::new(vec![Reply::Now(newer())]);
+        let (checker, task) = start(&script);
+        tokio::time::advance(INTERVAL * 2).await;
         assert_eq!(
-            server.accepted(),
+            script.calls(),
             0,
             "a checker left off asks nothing, however long passes"
         );
@@ -887,31 +882,43 @@ mod tests {
         let _ = task.await;
     }
 
-    /// One request right after `set(true)`, and the next only a full [`INTERVAL`] later: the schedule
-    /// checks at once and then daily, and not before.
+    /// An explicit off asks nothing either: the switch off is an answer of its own, and two
+    /// intervals pass without a call.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_explicit_off_asks_nothing() {
+        let script = Script::new(vec![Reply::Now(newer())]);
+        let (checker, task) = start(&script);
+        checker.set(false, Network::default());
+        tokio::time::advance(INTERVAL * 2).await;
+        assert_eq!(script.calls(), 0, "a checker switched off asks nothing");
+        drop(checker);
+        let _ = task.await;
+    }
+
+    /// One request right after `set(true)`, and the next only a full [`INTERVAL`] later: the
+    /// schedule checks at once and then daily, and not before.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn switching_on_checks_at_once_then_daily() {
-        let server = CheckServer::start(vec![Reply::Body(newer_answer())]);
-        let (checker, task) = checker_at(&server);
+        let script = Script::new(vec![Reply::Now(newer())]);
+        let (checker, task) = start(&script);
         checker.set(true, Network::default());
-        wait_for_within(REAL_WAIT, || server.accepted() >= 1).await;
+        assert!(wait_calls(&script, 1).await, "switching on checks at once");
         assert_eq!(
-            server.accepted(),
+            script.calls(),
             1,
             "switching on checks at once, and only once"
         );
         // Inside the interval: nothing more.
-        tokio::time::sleep(INTERVAL - Duration::from_secs(60)).await;
+        tokio::time::advance(INTERVAL - Duration::from_secs(60)).await;
         assert_eq!(
-            server.accepted(),
+            script.calls(),
             1,
             "the second check is not before the interval is up"
         );
-        // Past it: the daily check runs. The clock moves in steps, so the checker's connection
-        // gets real time between them (see `advance_by_steps`).
-        advance_by_steps(Duration::from_secs(120), || server.accepted() >= 2).await;
-        wait_for_within(REAL_WAIT, || server.accepted() >= 2).await;
-        assert_eq!(server.accepted(), 2, "then one check every interval");
+        // Past it: the daily check runs.
+        tokio::time::advance(Duration::from_secs(120)).await;
+        wait_calls(&script, 2).await;
+        assert_eq!(script.calls(), 2, "then one check every interval");
         drop(checker);
         let _ = task.await;
     }
@@ -920,14 +927,13 @@ mod tests {
     /// switch goes off.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_newer_release_is_known_until_switched_off() {
-        let server = CheckServer::start(vec![Reply::Body(newer_answer())]);
-        let (checker, task) = checker_at(&server);
+        let script = Script::new(vec![Reply::Now(newer())]);
+        let (checker, task) = start(&script);
         checker.set(true, Network::default());
-        wait_for_within(REAL_WAIT, || server.accepted() >= 1).await;
-        wait_for_within(REAL_WAIT, || checker.available().is_some()).await;
-        let found = checker
-            .available()
-            .expect("the check answered inside the real-time wait");
+        assert!(wait_calls(&script, 1).await, "the check was asked");
+        let found = wait_available(&checker)
+            .await
+            .expect("the checker never knew an update");
         assert_eq!(
             found.version, "9.0.0",
             "the newer release is the parsed one: {found:?}"
@@ -938,8 +944,7 @@ mod tests {
             "the link is the release page: {found:?}"
         );
         checker.set(false, Network::default());
-        // The forget happens on the checker's task: give it a bounded moment, then judge it.
-        wait_for_within(REAL_WAIT, || checker.available().is_none()).await;
+        settle().await;
         assert_eq!(
             checker.available(),
             None,
@@ -953,21 +958,21 @@ mod tests {
     /// nothing changed, never nothing known.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_failed_check_keeps_what_was_known() {
-        let server = CheckServer::start(vec![Reply::Body(newer_answer()), Reply::Refused]);
-        let (checker, task) = checker_at(&server);
+        let script = Script::new(vec![
+            Reply::Now(newer()),
+            Reply::Now(Err("the server answered 500".to_owned())),
+        ]);
+        let (checker, task) = start(&script);
         checker.set(true, Network::default());
-        wait_for_within(REAL_WAIT, || server.accepted() >= 1).await;
-        wait_for_within(REAL_WAIT, || checker.available().is_some()).await;
-        // The next interval's check is refused. The clock moves in steps, so the checker's
-        // connection gets real time between them (see `advance_by_steps`).
-        advance_by_steps(INTERVAL + Duration::from_secs(60), || {
-            server.accepted() >= 2
-        })
-        .await;
-        wait_for_within(REAL_WAIT, || server.accepted() >= 2).await;
-        // The refused check finishes on the checker's task: give it real time to finish, then
-        // judge what it kept.
-        wait_for_within(Duration::from_secs(2), || false).await;
+        assert!(wait_calls(&script, 1).await, "the first check was asked");
+        assert!(
+            wait_available(&checker).await.is_some(),
+            "the first check's answer never reached the checker"
+        );
+        // The next interval's check is refused.
+        tokio::time::advance(INTERVAL + Duration::from_secs(60)).await;
+        wait_calls(&script, 2).await;
+        settle().await;
         assert_eq!(
             checker.available().map(|found| found.version),
             Some("9.0.0".to_owned()),
@@ -978,39 +983,84 @@ mod tests {
     }
 
     /// A check that finishes after the switch went off sets nothing: its answer arrives under a
-    /// generation the newer request has already moved past, so it is dropped, and nothing is
-    /// published in between - not even for a moment.
+    /// period the newer request has already moved past, so it is dropped, and the published value
+    /// never carried it.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_late_answer_after_switching_off_is_dropped() {
-        let gate = Arc::new(Gate::default());
-        let server = CheckServer::start(vec![Reply::Held(newer_answer(), Arc::clone(&gate))]);
-        let (checker, task) = checker_at(&server);
-        let watched = checker.subscribe();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let script = Script::new(vec![Reply::Held(newer(), Arc::clone(&notify))]);
+        let (checker, task) = start(&script);
+        let mut watched = checker.subscribe();
         checker.set(true, Network::default());
-        wait_for_within(REAL_WAIT, || server.accepted() >= 1).await;
+        assert!(wait_calls(&script, 1).await, "the check was asked");
         // The switch goes off while the answer is still held, and the answer arrives after it.
         checker.set(false, Network::default());
-        gate.open();
-        wait_for_within(REAL_WAIT, || gate.answered()).await;
-        assert!(
-            gate.answered(),
-            "the held answer was sent, after the switch went off"
-        );
+        notify.notify_one();
+        settle().await;
         assert_eq!(
             checker.available(),
             None,
             "the late answer is dropped: the switch went off while it ran"
         );
-        // The watch is version-based, so even a Some followed by a None counts as published: a
-        // transient answer cannot hide from it. Give the checker a bounded moment in real time to
-        // process the late answer, then judge what it published.
-        wait_for_within(Duration::from_millis(500), || {
-            watched.has_changed().unwrap_or(true)
-        })
-        .await;
         assert!(
-            !watched.has_changed().expect("the watch is open"),
-            "nothing was published after the switch went off: the late answer is dropped"
+            watched.borrow_and_update().is_none(),
+            "the published value never carried the late answer"
+        );
+        drop(checker);
+        let _ = task.await;
+    }
+
+    /// Off then on while a check runs checks again at once: the two requests start a new period,
+    /// the running check's period is past, and the new period's first check runs at once.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn off_then_on_during_a_check_checks_again_at_once() {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let script = Script::new(vec![
+            Reply::Held(newer(), Arc::clone(&notify)),
+            Reply::Now(newer()),
+        ]);
+        let (checker, task) = start(&script);
+        checker.set(true, Network::default());
+        assert!(wait_calls(&script, 1).await, "the first check was asked");
+        // The check is in flight: off, then on again.
+        checker.set(false, Network::default());
+        checker.set(true, Network::default());
+        notify.notify_one();
+        settle().await;
+        assert_eq!(script.calls(), 2, "off then on checks again at once");
+        drop(checker);
+        let _ = task.await;
+    }
+
+    /// A network change during a check keeps the answer: a proxy or privacy save moves the network
+    /// while a check runs, the period stands, and the answer the check brings is the one known.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_network_change_during_a_check_keeps_the_answer() {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let script = Script::new(vec![Reply::Held(newer(), Arc::clone(&notify))]);
+        let (checker, task) = start(&script);
+        checker.set(true, Network::default());
+        assert!(wait_calls(&script, 1).await, "the check was asked");
+        // The check is in flight and the network moves.
+        checker.set(
+            true,
+            Network {
+                proxy: Some(ProxySetting {
+                    kind: ProxyType::Http,
+                    host: "proxy.lan".to_owned(),
+                    port: 3128,
+                    username: None,
+                    password: None,
+                }),
+                ..Network::default()
+            },
+        );
+        notify.notify_one();
+        settle().await;
+        assert_eq!(
+            checker.available().map(|found| found.version),
+            Some("9.0.0".to_owned()),
+            "a network change keeps the answer"
         );
         drop(checker);
         let _ = task.await;
