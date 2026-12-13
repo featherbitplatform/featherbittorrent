@@ -9,8 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fbtt_core::{
-    AddSource, Command, Detail, DetailTab, DeviceCommand, FilePriority, FileRow, Notice, RowState,
-    SettingsChange, SettingsCommand, SettingsState, Snapshot, TorrentId, UpdatesChange,
+    AddSource, Command, Connection, Detail, DetailTab, DeviceCommand, FilePriority, FileRow,
+    LinkState, Notice, RowState, SettingsChange, SettingsCommand, SettingsState, Snapshot,
+    TorrentId, UpdatesChange,
 };
 use fbtt_tui::keys::KEYS;
 use fbtt_tui::modal::Choice;
@@ -1718,6 +1719,52 @@ fn esc_saves_false() {
         "Esc did not answer Not now"
     );
     assert!(model.modal.is_none(), "the box stayed up after its answer");
+}
+
+#[test]
+fn a_second_backend_is_asked_once_too() {
+    let local = settings_of(Some(updates_view(None, None)));
+    let mut model = model_of(&local);
+    assert!(
+        matches!(model.modal, Some(Modal::UpdateQuestion { .. })),
+        "the first backend was not asked: {:?}",
+        model.modal
+    );
+    // Answered on the local library, and the save is refused: the snapshot still says never
+    // answered, and this backend is not asked again.
+    let actions = model.handle_key(key(KeyCode::Esc), &local);
+    assert_eq!(actions, vec![save_updates(false)]);
+    assert!(model.modal.is_none(), "the box stayed up after its answer");
+    model.sync_selection(&local);
+    assert!(
+        model.modal.is_none(),
+        "the first backend was asked again: {:?}",
+        model.modal
+    );
+
+    // A second backend - a server this run never asked - is asked once too.
+    let mut server = settings_of(Some(updates_view(None, None)));
+    server.connection = Connection::Remote {
+        name: "bit.example".to_string(),
+        secure: false,
+        auth: "password".to_string(),
+        state: LinkState::Connected,
+    };
+    model.sync_selection(&server);
+    assert!(
+        matches!(model.modal, Some(Modal::UpdateQuestion { .. })),
+        "the second backend was not asked: {:?}",
+        model.modal
+    );
+    // And that backend is asked once: its answer, refused like the first, does not reopen it.
+    let actions = model.handle_key(key(KeyCode::Esc), &server);
+    assert_eq!(actions, vec![save_updates(false)]);
+    model.sync_selection(&server);
+    assert!(
+        model.modal.is_none(),
+        "the second backend was asked again: {:?}",
+        model.modal
+    );
 }
 
 #[test]

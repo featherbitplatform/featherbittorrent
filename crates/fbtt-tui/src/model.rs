@@ -149,10 +149,12 @@ pub struct Model {
     /// changing one thing about a server does not mean typing all of it again. The address and the method
     /// only: what a person typed into a password field stays in that field.
     last_target: Option<RemoteTarget>,
-    /// The update question has opened: it is asked once a run, whatever happens to it
-    /// afterwards - a refused save, or an answer through the Settings section, does not ask it
-    /// again. See [`maybe_open_update_question`](Self::maybe_open_update_question).
-    update_question_asked: bool,
+    /// The connection the update question has opened on. The design asks every surface once per
+    /// server, so this is not a plain "asked" flag: a different backend is asked once too, and
+    /// the one it was asked on is never asked again - a refused save, whose snapshot still says
+    /// never answered, and an answer through the Settings section do not reopen it. See
+    /// [`maybe_open_update_question`](Self::maybe_open_update_question).
+    update_question_asked_on: Option<Connection>,
 }
 
 impl Model {
@@ -174,7 +176,7 @@ impl Model {
             index_hint: 0,
             notice: None,
             last_target: None,
-            update_question_asked: false,
+            update_question_asked_on: None,
         }
     }
 
@@ -343,11 +345,18 @@ impl Model {
     /// server from before the check: no question, and nothing else either.
     ///
     /// Called whenever a snapshot arrives and after every press, so a dialog that closes hands
-    /// the screen to the question at once. Asked once a run: once the box has opened, a refused
-    /// save - whose snapshot still says never answered - and an answer through the Settings
-    /// section do not open it again.
+    /// the screen to the question at once. Asked once per server: the connection it was asked on
+    /// is remembered, so a different backend is asked once too, and that one is never asked
+    /// again - a refused save - whose snapshot still says never answered - and an answer through
+    /// the Settings section do not open it again.
     fn maybe_open_update_question(&mut self, snap: &Snapshot) {
-        if self.update_question_asked || self.modal.is_some() || self.settings.is_some() {
+        if self.modal.is_some() || self.settings.is_some() {
+            return;
+        }
+        // The question is asked once on this backend: the connection it was asked on is
+        // remembered, and a snapshot from another backend - the run switched, or signed into a
+        // server this run never asked - is a backend of its own to ask.
+        if self.update_question_asked_on.as_ref() == Some(&snap.connection) {
             return;
         }
         let never_answered = match &snap.settings {
@@ -360,7 +369,7 @@ impl Model {
         if !never_answered {
             return;
         }
-        self.update_question_asked = true;
+        self.update_question_asked_on = Some(snap.connection.clone());
         // The question's first sentence names who asks, and the model knows: the snapshot's
         // connection is a server's, or this library's own engine.
         let remote = matches!(snap.connection, Connection::Remote { .. });
