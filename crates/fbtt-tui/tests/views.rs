@@ -1716,6 +1716,56 @@ fn a_narrow_header_drops_the_marker_first() {
 }
 
 #[test]
+fn the_marker_fits_at_exactly_its_width_and_is_dropped_whole_below() {
+    let snap = update_known();
+    let model = model_of(&snap);
+    // The totals line is 52 cells - the rates and the counts - and the marker and its gap are
+    // 8 more: at 60 columns it fits whole, and one column less it is dropped whole rather than
+    // cut in half, so not even a part of the word survives.
+    let screen = Screen::new(&model, &snap, 60, 30);
+    let text = screen.text();
+    assert!(
+        text.contains("update"),
+        "the marker does not fit at exactly its width:\n{text}"
+    );
+    let screen = Screen::new(&model, &snap, 59, 30);
+    let text = screen.text();
+    assert!(
+        !text.contains("updat"),
+        "the marker was cut: a part of it survived one column short:\n{text}"
+    );
+    // The version and the rates keep their place either way.
+    assert!(
+        text.contains(env!("CARGO_PKG_VERSION")),
+        "the version was pushed off:\n{text}"
+    );
+    assert!(
+        text.contains("4.2 MiB/s"),
+        "the rates were pushed off:\n{text}"
+    );
+}
+
+#[test]
+fn the_one_line_header_marks_a_found_update_too() {
+    let snap = update_known();
+    let model = model_of(&snap);
+    // A short terminal gets the one-line header - the name and the rates - and the marker is
+    // the last thing on it, in the stalled colour like every other header's state.
+    let screen = Screen::new(&model, &snap, 100, 7);
+    let text = screen.text();
+    assert!(
+        text.contains("update"),
+        "the one-line header says nothing about the update:\n{text}"
+    );
+    let (column, row) = screen.find("update").expect("the marker is drawn");
+    assert_eq!(
+        screen.fg(column, row),
+        theme::AMBER_500,
+        "the marker is not in the stalled colour:\n{text}"
+    );
+}
+
+#[test]
 fn the_header_says_nothing_without_an_update() {
     // A server that knows no update, and a server from before the check: no marker either way.
     for snap in [
