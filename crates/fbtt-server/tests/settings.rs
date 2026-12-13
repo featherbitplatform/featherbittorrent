@@ -5608,6 +5608,9 @@ async fn a_rebind_hands_the_checker_the_new_network() {
         .with_blocklist_from(server.addr)
         .with_updates_at(server.addr)
         .with_update_interval(Duration::from_secs(5));
+    // The first check runs at start and anchors the interval, so the slack below is measured
+    // from before the start, not after it.
+    let started = tokio::time::Instant::now();
     let served =
         Served::start_with_options("settings-updates-rebind", options, loopback, |scratch| {
             Config {
@@ -5624,7 +5627,6 @@ async fn a_rebind_hands_the_checker_the_new_network() {
     let token = bearer(&served).await;
 
     // The file says on, so the first check runs at once and reaches the server.
-    let started = tokio::time::Instant::now();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let available = loop {
         let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
