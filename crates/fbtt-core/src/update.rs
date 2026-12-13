@@ -109,10 +109,12 @@ struct Answer {
 pub fn parse_release(body: &[u8], running: &str) -> Result<Option<Available>, String> {
     let mut running = version_of(running).ok_or(BAD_RUNNING)?;
     let answer: Answer = serde_json::from_slice(body).map_err(|_| NOT_JSON)?;
+    // The tag is read before the flags: an answer with no tag is an error even when it is also a
+    // draft, because "no release" is a shape this check cannot answer about.
+    let tag = answer.tag_name.as_deref().ok_or(NO_TAG)?;
     if answer.draft == Some(true) || answer.prerelease == Some(true) {
         return Ok(None);
     }
-    let tag = answer.tag_name.as_deref().ok_or(NO_TAG)?;
     // One leading `v` is the project's own spelling of a version; anything else must parse as it is.
     let tag = tag.strip_prefix('v').unwrap_or(tag);
     let mut version = version_of(tag).ok_or(NOT_A_VERSION)?;
@@ -127,7 +129,11 @@ pub fn parse_release(body: &[u8], running: &str) -> Result<Option<Available>, St
     }
     Ok(Some(Available {
         version: version.to_string(),
-        url: release_url(answer.html_url.as_deref()),
+        url: answer
+            .html_url
+            .as_deref()
+            .map(release_link)
+            .unwrap_or_else(|| FALLBACK_URL.to_owned()),
     }))
 }
 
@@ -136,21 +142,20 @@ fn version_of(text: &str) -> Option<semver::Version> {
     semver::Version::parse(text).ok()
 }
 
-/// The page to open: `html_url` only when it is a plain path under [`RELEASES_PREFIX`] - https, the
-/// host exactly `github.com`, no query, no fragment, no login, no `..` in the path, no control or
-/// whitespace characters - and [`FALLBACK_URL`] for anything else, `None` included.
+/// The page to open for a link GitHub spelled: the link when it is a plain release page,
+/// [`FALLBACK_URL`] for anything else.
 ///
-/// The `..` check reads the raw text, not the parsed URL: the `url` crate folds dot segments away
-/// while it parses, so `releases/../../other` arrives with nothing left to judge.
-fn release_url(html_url: Option<&str>) -> String {
-    let Some(text) = html_url else {
-        return FALLBACK_URL.to_owned();
-    };
-    if !text.starts_with(RELEASES_PREFIX)
+/// A plain release page is https, the host exactly `github.com`, no query, no fragment, no login, no
+/// control or whitespace character, and a path that is under [`RELEASES_PREFIX`] once the address has
+/// been parsed. The last check runs on the PARSED form, because the parser - like every browser -
+/// folds `%2e%2e` and `.%2e` into `..`, reads `\` as `/` for https, and percent-encodes what a path
+/// may not carry raw; the raw text can hide all of it behind a prefix that looks right. The kept
+/// link is therefore the parsed, normalised address, never the raw one, so what a person opens and
+/// what the check judged are the same string.
+pub fn release_link(text: &str) -> String {
+    if text.is_empty()
         || text.chars().any(|c| c.is_whitespace() || c.is_control())
-        || text[RELEASES_PREFIX.len()..]
-            .split('/')
-            .any(|segment| segment == "..")
+        || !text.starts_with(RELEASES_PREFIX)
     {
         return FALLBACK_URL.to_owned();
     }
@@ -162,9 +167,10 @@ fn release_url(html_url: Option<&str>) -> String {
         && url.query().is_none()
         && url.fragment().is_none()
         && url.username().is_empty()
-        && url.password().is_none();
+        && url.password().is_none()
+        && url.as_str().starts_with(RELEASES_PREFIX);
     if plain {
-        text.to_owned()
+        url.as_str().to_owned()
     } else {
         FALLBACK_URL.to_owned()
     }
@@ -264,21 +270,42 @@ mod tests {
     }
 
     /// A link that is not a plain release page becomes [`FALLBACK_URL`]: a look-alike host, a `..` in
-    /// the path, a query, a fragment, plain `http`, and a login in the address.
+    /// the path (spelled raw, percent-encoded, or with backslashes the parser reads as slashes), a
+    /// query, a fragment, plain `http`, a login in the address, and a whitespace character the raw
+    /// text carries. A format character (U+202E) is not whitespace and is not refused: the parser
+    /// percent-encodes it, so the kept link is the encoded form and the raw character never travels
+    /// (`the_link_kept_is_the_parsed_form`).
     #[test]
     fn a_link_elsewhere_is_replaced() {
+        let mut cases: Vec<(String, String)> = Vec::new();
         for link in [
             "https://github.com.evil.example/featherbitplatform/featherbittorrent/releases/tag/v9.0.0",
             "https://github.com/featherbitplatform/featherbittorrent/releases/../../other",
+            // The parser folds these into `..`, so the parsed form leaves the release path.
+            "https://github.com/featherbitplatform/featherbittorrent/releases/%2e%2e/%2e%2e/%2e%2e/evil/evil/releases/download/v9/payload",
+            "https://github.com/featherbitplatform/featherbittorrent/releases/..\\..\\..\\evil/x",
             "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.0.0?ref=1",
             "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.0.0#readme",
             "http://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.0.0",
             "https://user:pass@github.com/featherbitplatform/featherbittorrent/releases/tag/v9.0.0",
+            "https://github.com/featherbitplatform/featherbittorrent/releases/ta\tg/v9.0.0",
+            "https://github.com/featherbitplatform/featherbittorrent/releases/ta\ng/v9.0.0",
         ] {
-            let body = format!(r#"{{"tag_name":"v9.0.0","html_url":"{link}"}}"#);
-            let found = parse_release(body.as_bytes(), "1.0.0").expect("an answer");
+            // The link goes into a JSON string, so the parser's own escapes carry the characters a
+            // raw address may not: `\t`, `\n` and `\\` are written as JSON spells them.
+            let escaped = link
+                .replace('\\', "\\\\")
+                .replace('\t', "\\t")
+                .replace('\n', "\\n");
+            cases.push((link.to_owned(), escaped));
+        }
+        for (link, escaped) in cases {
+            let body = format!(r#"{{"tag_name":"v9.0.0","html_url":"{escaped}"}}"#);
+            let found = parse_release(body.as_bytes(), "1.0.0")
+                .unwrap_or_else(|problem| panic!("an answer: {problem}: {body}"));
+            let kept = found.map(|found| found.url);
             assert_eq!(
-                found.map(|found| found.url),
+                kept,
                 Some(FALLBACK_URL.to_owned()),
                 "{link} is not a plain release page"
             );
@@ -290,6 +317,28 @@ mod tests {
             Some(FALLBACK_URL.to_owned()),
             "a missing html_url is the fallback"
         );
+    }
+
+    /// The link kept is the parsed, normalised form: an address the parser percent-encodes comes back
+    /// encoded and plain ASCII, never the raw text.
+    #[test]
+    fn the_link_kept_is_the_parsed_form() {
+        // A non-ASCII character is not allowed in a path raw, so the parser writes it as its UTF-8
+        // bytes in percent form; the kept link is that encoded form, not the text handed in. A
+        // format character (U+202E) is one such: it is not whitespace, so it is not refused, and it
+        // comes back encoded rather than travelling raw.
+        let link = release_link(
+            "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.0.0\u{202e}evil",
+        );
+        assert_eq!(
+            link,
+            "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.0.0%E2%80%AEevil",
+            "a character the parser encodes comes back encoded"
+        );
+        assert!(link.is_ascii(), "the kept link is plain ASCII: {link}");
+        // A link with a character the parser does not encode is kept as it is.
+        let plain = "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.0.0";
+        assert_eq!(release_link(plain), plain, "a plain link is kept as it is");
     }
 
     /// A plain release page under [`RELEASES_PREFIX`] is kept as GitHub spelled it.
@@ -309,13 +358,14 @@ mod tests {
         }
     }
 
-    /// Bad answers are errors, never panics: not JSON, no tag, a tag that is not a version, a tag that
-    /// is a number, and an answer nested far deeper than anything to parse.
+    /// Bad answers are errors, never panics: not JSON, no tag (even beside a draft flag), a tag that
+    /// is not a version, a tag that is a number, and answers nested far deeper than anything to parse.
     #[test]
     fn bad_answers_are_errors_not_panics() {
         for body in [
             "not json at all".to_owned(),
             "{}".to_owned(),
+            r#"{"draft":true}"#.to_owned(),
             r#"{"tag_name":"latest"}"#.to_owned(),
             r#"{"tag_name":7}"#.to_owned(),
             // 10 000 nested arrays: past any recursion the reader will do.
@@ -326,6 +376,22 @@ mod tests {
                 "a bad answer is an error: {body:.40}"
             );
         }
+        // A valid tag beside a key this check does not read, holding 10 000 nested arrays: the parse
+        // answers (the deep key is none of its business), and never panics or overflows the stack.
+        let found =
+            parse_release(deep_answer().as_bytes(), "1.0.0").expect("a deep answer is not a panic");
+        assert_eq!(
+            found.map(|found| found.version),
+            Some("9.0.0".to_owned()),
+            "the deep key changes nothing about the release"
+        );
+    }
+
+    /// A valid `tag_name` beside an `assets` key holding 10 000 nested arrays: a key this check does
+    /// not read, at a depth past any recursion the reader will do.
+    fn deep_answer() -> String {
+        let nested = "[[[[".repeat(10_000) + &"]]]]".repeat(10_000);
+        format!(r#"{{"tag_name":"v9.0.0","assets":{nested}}}"#)
     }
 
     /// The version shown is the parsed value printed again, build metadata dropped: a tag with metadata

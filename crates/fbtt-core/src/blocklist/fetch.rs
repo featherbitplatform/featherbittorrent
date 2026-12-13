@@ -406,10 +406,7 @@ impl Fetcher {
             Ok(fetched) => {
                 fetched.map_err(|reason| fbt::display_safe(&reason, fbt::MAX_DISPLAY_CHARS))
             }
-            Err(_) => Err(format!(
-                "it took longer than {} seconds",
-                limits.deadline.as_secs()
-            )),
+            Err(_) => Err(took_longer(limits.deadline)),
         }
     }
 
@@ -565,7 +562,7 @@ impl Fetcher {
             cause = current.source();
         }
         if error.is_timeout() {
-            return format!("it took longer than {} seconds", deadline.as_secs());
+            return took_longer(deadline);
         }
         if let Some(proxy) = &self.network.proxy {
             for secret in [proxy.username.as_deref(), proxy.password.as_deref()]
@@ -587,7 +584,21 @@ impl Fetcher {
 }
 
 fn too_large(max_bytes: u64) -> String {
-    format!("it is larger than {} MiB", max_bytes / (1024 * 1024))
+    if max_bytes >= 1024 * 1024 {
+        format!("it is larger than {} MiB", max_bytes / (1024 * 1024))
+    } else {
+        format!("it is larger than {} KiB", max_bytes / 1024)
+    }
+}
+
+/// The phrase a deadline answers with: whole seconds, so a deadline under one second still says so.
+fn took_longer(deadline: Duration) -> String {
+    let seconds = deadline.as_secs();
+    if seconds >= 1 {
+        format!("it took longer than {seconds} seconds")
+    } else {
+        format!("it took longer than {} milliseconds", deadline.as_millis())
+    }
 }
 
 /// A host without one surrounding pair of brackets.
@@ -988,18 +999,25 @@ mod tests {
 
     impl SmallServer {
         fn start(body: Vec<u8>) -> SmallServer {
+            Self::start_with(&Answer::Body(body))
+        }
+
+        /// The same server answering every connection with `answer`, for the declared-length and
+        /// the redirect tests below.
+        fn start_with(answer: &Answer) -> SmallServer {
             let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
             let addr = listener.local_addr().expect("its address");
             let accepted = Arc::new(AtomicUsize::new(0));
             let headers = Arc::new(Mutex::new(Vec::new()));
             let (count, seen) = (Arc::clone(&accepted), Arc::clone(&headers));
+            let answer = answer.clone();
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { continue };
                     count.fetch_add(1, Ordering::SeqCst);
                     let seen = Arc::clone(&seen);
-                    let body = body.clone();
-                    std::thread::spawn(move || serve_one(stream, &body, &seen));
+                    let answer = answer.clone();
+                    std::thread::spawn(move || serve_one(stream, &answer, &seen));
                 }
             });
             SmallServer {
@@ -1025,7 +1043,22 @@ mod tests {
         }
     }
 
-    fn serve_one(stream: TcpStream, body: &[u8], headers: &Mutex<Vec<(String, String)>>) {
+    /// What one connection of a [`SmallServer`] answers with.
+    #[derive(Clone)]
+    enum Answer {
+        /// `200` and these bytes, sent with no `Content-Length` and the connection closed after them.
+        Body(Vec<u8>),
+        /// `200` declaring this `Content-Length`, then no body: the connection stays open until the
+        /// client closes it, so a client that reads the body waits for bytes that never come.
+        Declares(u64),
+        /// A `302` to this location.
+        Redirect(String),
+        /// `200` and these bytes, but only after `stall` has passed: the headers go out at once and
+        /// the body waits, so a fetch under a short deadline times out before the body arrives.
+        Stalled(Vec<u8>, Duration),
+    }
+
+    fn serve_one(stream: TcpStream, answer: &Answer, headers: &Mutex<Vec<(String, String)>>) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
@@ -1047,9 +1080,39 @@ mod tests {
         }
         headers.lock().expect("the header log").extend(seen);
         let mut stream = reader.into_inner();
-        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
-        let _ = stream.write_all(body);
-        let _ = stream.flush();
+        match answer {
+            Answer::Body(body) => {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+            Answer::Declares(length) => {
+                let _ = stream.write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n").as_bytes(),
+                );
+                let _ = stream.flush();
+                // Hold the connection until the client lets it go: a client that read the body would
+                // wait here for bytes that never come.
+                let mut rest = [0u8; 64];
+                while matches!(std::io::Read::read(&mut stream, &mut rest), Ok(read) if read > 0) {}
+            }
+            Answer::Redirect(location) => {
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                let _ = stream.flush();
+            }
+            Answer::Stalled(body, stall) => {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                let _ = stream.flush();
+                std::thread::sleep(*stall);
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        }
     }
 
     /// A loopback port with nothing listening on it.
@@ -1123,7 +1186,9 @@ mod tests {
     }
 
     /// Under `https_only`, an `http:` address that is not the one a test allowed is refused before any
-    /// connection is made.
+    /// connection is made. The allowed address is the loopback server itself, so the refusal is the
+    /// scheme's and not the address's: the server hears nothing, because the refused address is a
+    /// closed port on the same machine.
     #[tokio::test]
     async fn a_small_fetch_refuses_plain_http_when_https_only() {
         let server = SmallServer::start(b"{}".to_vec());
@@ -1145,6 +1210,84 @@ mod tests {
             Err("the address is not an https one".to_owned()),
             "the refusal is the scheme's, not the address's"
         );
-        assert_eq!(server.accepted(), 0, "no connection was made");
+        // The allowed address is the server's own, and the refusal is about a different one: the
+        // server was never asked, so it accepted nothing.
+        assert_eq!(server.accepted(), 0, "the allowed server heard nothing");
+    }
+
+    /// A small fetch stops at its own deadline: the server sends its headers and then stalls, and a
+    /// fetch under a one-second deadline is refused with the timeout phrase well inside the
+    /// blocklist's 60 seconds.
+    #[tokio::test]
+    async fn a_small_fetch_stops_at_its_own_deadline() {
+        let server =
+            SmallServer::start_with(&Answer::Stalled(b"{}".to_vec(), Duration::from_secs(30)));
+        let limits = Limits {
+            headers: Vec::new(),
+            max_bytes: 1024 * 1024,
+            deadline: Duration::from_secs(1),
+            https_only: true,
+        };
+        let started = std::time::Instant::now();
+        let fetched = Fetcher::new(Network::default())
+            .allowing(server.addr)
+            .fetch_with(&server.url("/latest"), &limits)
+            .await;
+        let took = started.elapsed();
+        assert_eq!(
+            fetched,
+            Err("it took longer than 1 seconds".to_owned()),
+            "the fetch is refused at its own deadline"
+        );
+        assert!(
+            took < Duration::from_secs(20),
+            "the refusal came at the request's deadline, not the blocklist's: {took:?}"
+        );
+    }
+
+    /// A `Content-Length` over the request's own cap is refused before the body is read: the server
+    /// declares a length over the cap and sends no body, and the fetch is refused on the head alone.
+    #[tokio::test]
+    async fn a_small_fetch_refuses_a_declared_length_over_its_cap() {
+        let server = SmallServer::start_with(&Answer::Declares(1024 * 1024 + 1));
+        let limits = Limits {
+            headers: Vec::new(),
+            max_bytes: 1024 * 1024,
+            deadline: Duration::from_secs(10),
+            https_only: true,
+        };
+        let fetched = Fetcher::new(Network::default())
+            .allowing(server.addr)
+            .fetch_with(&server.url("/latest"), &limits)
+            .await;
+        assert_eq!(
+            fetched,
+            Err("it is larger than 1 MiB".to_owned()),
+            "the declared length is refused before the body is read"
+        );
+    }
+
+    /// Under `https_only`, a redirect to an `http:` address that is not the one a test allowed is
+    /// refused with the https phrase: the allowed server answers `302` to a closed loopback port and
+    /// the fetch never follows it.
+    #[tokio::test]
+    async fn a_small_fetch_refuses_a_redirect_to_plain_http() {
+        let elsewhere = format!("http://127.0.0.1:{}/latest", closed_port());
+        let server = SmallServer::start_with(&Answer::Redirect(elsewhere));
+        let limits = Limits {
+            headers: Vec::new(),
+            max_bytes: 1024 * 1024,
+            deadline: Duration::from_secs(10),
+            https_only: true,
+        };
+        let fetched = Fetcher::new(Network::default())
+            .allowing(server.addr)
+            .fetch_with(&server.url("/latest"), &limits)
+            .await;
+        assert_eq!(
+            fetched,
+            Err("the address is not an https one".to_owned()),
+            "the redirect to plain http is refused"
+        );
     }
 }
