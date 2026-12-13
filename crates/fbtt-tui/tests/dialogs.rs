@@ -1621,9 +1621,18 @@ fn the_question_opens_once_when_never_answered() {
         "Esc did not save Not now"
     );
     assert!(model.modal.is_none(), "the box stayed up after its answer");
+}
 
-    // The save is refused: the snapshot still says never answered, and the question does not
-    // come back. It is asked once a run.
+#[test]
+fn a_refused_save_does_not_reopen_the_question() {
+    let snap = settings_of(Some(updates_view(None, None)));
+    let mut model = model_of(&snap);
+    // Esc answers Not now: the save goes out and the box comes down.
+    let actions = model.handle_key(key(KeyCode::Esc), &snap);
+    assert_eq!(actions, vec![save_updates(false)]);
+    assert!(model.modal.is_none(), "the box stayed up after its answer");
+    // The save is refused: the error notice arrives, the snapshot still says never answered,
+    // and a key is pressed. No box comes back - the question is asked once.
     let _ = model.push_notice(
         Notice::Error("the file would not write".to_string()),
         Instant::now(),
