@@ -4869,3 +4869,46 @@ fn a_too_old_updates_answer_says_so_in_place_of_the_section() {
     );
     assert!(!is_dirty(&mut model, &snap), "a too-old section is dirty");
 }
+
+#[test]
+fn the_selection_leaves_a_section_that_went_away() {
+    // A view without the Updates section, arriving while the section is open and holding
+    // something unsaved: the section leaves the list, the selection moves to the last section
+    // the list still has, the keys go back to the list, and the hidden form holds nothing
+    // unsaved.
+    let snap = with_updates(Some(updates_view(Some(false), None)));
+    let mut model = open_at(&snap, 7, "Check for updates automatically");
+    press(&mut model, &snap, KeyCode::Char(' '));
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(text.contains("[x]"), "the switch did not toggle:\n{text}");
+    let without = with_updates(None);
+    model.sync_selection(&without);
+    let text = Screen::new(&model, &without, 120, 40).text();
+    assert!(
+        !text.contains("Updates"),
+        "the section is still listed:\n{text}"
+    );
+    assert!(
+        text.contains("> Advanced"),
+        "the selection did not leave the section that went away:\n{text}"
+    );
+    assert!(
+        !is_dirty(&mut model, &without),
+        "the hidden section still holds something unsaved"
+    );
+
+    // A server that turns out to have no settings routes at all does the same.
+    let mut model = open_at(&snap, 7, "Check for updates automatically");
+    let mut unsupported = library();
+    unsupported.settings = SettingsState::Unsupported;
+    model.sync_selection(&unsupported);
+    let text = Screen::new(&model, &unsupported, 120, 40).text();
+    assert!(
+        !text.contains("Updates"),
+        "the section is still listed on a server with no settings routes:\n{text}"
+    );
+    assert!(
+        text.contains("> Advanced"),
+        "the selection did not leave the section on a server with no settings routes:\n{text}"
+    );
+}

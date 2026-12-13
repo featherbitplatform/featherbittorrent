@@ -2162,12 +2162,29 @@ impl SettingsScreen {
                 // A server with no settings routes has no Updates section either, whatever an
                 // earlier answer said.
                 self.updates_shown = false;
+                if self.section == TuiSection::Updates {
+                    self.leave_a_section_that_went_away();
+                }
             }
             SettingsState::Loaded(view) => {
                 self.unsupported = false;
                 self.fill(view);
             }
         }
+    }
+
+    /// The Updates section went away while it was open - a view without it, or a server that
+    /// turned out to have no settings routes at all. The selection leaves it for the last
+    /// section the list still has, the keys go back to the list, and the hidden form holds
+    /// nothing unsaved: Down from where it stands must not jump over a section the list no
+    /// longer has, and a hidden form must not hold a toggle nobody can see.
+    fn leave_a_section_that_went_away(&mut self) {
+        if let Some(last) = self.sections().last() {
+            self.section = *last;
+        }
+        self.updates.discard();
+        self.editing = false;
+        self.focus = Focus::List;
     }
 
     fn fill(&mut self, view: &SettingsView) {
@@ -2253,6 +2270,9 @@ impl SettingsScreen {
         // it again. A view with it fills the switch the way every clean form does, and the
         // version and the known update follow it whatever the form holds.
         self.updates_shown = view.updates.is_some();
+        if !self.updates_shown && self.section == TuiSection::Updates {
+            self.leave_a_section_that_went_away();
+        }
         if let Some(updates) = &view.updates {
             let fresh = UpdatesForm::new(updates);
             if !self.updates.dirty() && (!self.updates_loaded || fresh.base != self.updates.base) {
