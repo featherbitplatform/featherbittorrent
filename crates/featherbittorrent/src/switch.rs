@@ -47,8 +47,8 @@ use fbtt_core::client::ClientParts;
 use fbtt_core::player::{self, SystemLookup};
 use fbtt_core::ui_state::{LastUsed, RemoteTarget, UiState};
 use fbtt_core::{
-    ClientMachine, Command, Config, ConfigLoad, Connection, LibraryLock, LinkState, Notice, Paths,
-    PlayTarget, PlayerConfig, Secret, SettingsCommand, Snapshot,
+    ClientMachine, Command, Config, ConfigLoad, Connection, DetailTab, LibraryLock, LinkState,
+    Notice, Paths, PlayTarget, PlayerConfig, Secret, SettingsCommand, Snapshot, TorrentId,
 };
 use fbtt_tui::graphics::place::{AfterDraw, LogoView, Placement, Placer, PreparedLogos};
 use fbtt_tui::{Action, ConnectRequest, ConnectTarget, Modal, Model, format, theme, view};
@@ -1141,23 +1141,30 @@ fn adopt(backend: &Backend, model: &mut Model, snap: &mut Arc<Snapshot>) {
 /// loop only sends a watch when the selection moves, and this backend has never driven this screen: without
 /// this the detail pane stays empty until something is pressed, which is not what the person is looking at.
 ///
-/// The settings load goes out here because a backend answers `NotLoaded` until one reaches it, and the
-/// screen's own `S` - which opens Settings and sends a load - is its only other sender. Without this the
-/// update question and the header marker wait on a local library for the person to open Settings once.
-/// The load goes to the local engine only: a connection reads its settings once on connecting already,
-/// quietly, and this read is the non-quiet kind - a transient failure at start-up would put an error
-/// notice on the footer that nobody asked for.
-///
-/// This is the one shared place both paths go through: start-up (`run.rs`) and a switch
-/// ([`switch_onward`]) both hand their new backend here, and both sends are the non-blocking ones the
-/// runtime uses for the model's commands - a full queue drops them, and the next change sends again.
+/// What is sent is [`start_commands`]'s decision, which is pure and tested on its own; this is the one
+/// shared place both paths go through: start-up (`run.rs`) and a switch ([`switch_onward`]) both hand
+/// their new backend here, and both sends are the non-blocking ones the runtime uses for the model's
+/// commands - a full queue drops them, and the next change sends again.
 pub fn start_watching(backend: &Backend, model: &Model) {
-    let _ = backend.commands().send(Command::Watch(model.watch()));
-    if matches!(backend.kind(), BackendKind::Local) {
-        let _ = backend
-            .commands()
-            .send(Command::Settings(SettingsCommand::Load));
+    for command in start_commands(backend.kind(), model.watch()) {
+        let _ = backend.commands().send(command);
     }
+}
+
+/// The commands a backend the runtime starts driving is sent at once: the watch that tells it what the
+/// screen is looking at, and - for the local engine only - the settings load.
+///
+/// A local engine answers `NotLoaded` until a load reaches it, and the screen's own `S` - which opens
+/// Settings and sends a load - is its only other sender, so without this the update question and the
+/// header marker wait on a local library for the person to open Settings once. A connection is sent no
+/// load: it reads its settings once on connecting already, quietly, and this read is the non-quiet kind -
+/// a transient failure at start-up would put an error notice on the footer that nobody asked for.
+fn start_commands(kind: BackendKind, watch: Option<(TorrentId, DetailTab)>) -> Vec<Command> {
+    let mut commands = vec![Command::Watch(watch)];
+    if matches!(kind, BackendKind::Local) {
+        commands.push(Command::Settings(SettingsCommand::Load));
+    }
+    commands
 }
 
 /// Whether this snapshot says a connection signed in: the header's `Connected`, which is the first thing
@@ -1606,7 +1613,7 @@ mod tests {
     use super::{
         Login, Mark, PrepareAction, ResizeAction, Screen, Switched, Work, cell_size_changed,
         could_not_save, forget, local_config, on_prepared, on_resize, play_file, remembered_ui,
-        settle, start_watching, stored_password_refused, switch_onward,
+        settle, start_commands, start_watching, stored_password_refused, switch_onward,
     };
     use crate::backend::{Backend, BackendKind};
     use crate::fake_store::FakeStore;
@@ -1614,8 +1621,8 @@ mod tests {
     use fbtt_core::scratch::ScratchDir;
     use fbtt_core::ui_state::{LastUsed, LoginMethod, RemoteTarget, UiState};
     use fbtt_core::{
-        Config, LibraryLock, LocalBackend, Notice, Paths, PlaySource, PlayTarget, PlayerConfig,
-        Secret, SettingsState,
+        Command, Config, LibraryLock, LocalBackend, Notice, Paths, PlaySource, PlayTarget,
+        PlayerConfig, Secret, SettingsCommand, SettingsState,
     };
     use fbtt_tui::{ConnectRequest, ConnectTarget, Model, SecretInput};
     use std::fs;
@@ -2054,34 +2061,32 @@ mod tests {
     }
 
     /// The start-up Load is the local engine's: a connection reads its settings once on connecting
-    /// already, quietly, and the non-quiet read `start_watching` would otherwise send could put a
-    /// transient failure nobody asked for on the footer. A connection to a server nothing listens at
-    /// gets its watch and no Load - and so no second line: the one below is the backend's own
-    /// complaint about the server it cannot reach, and nothing comes from a read never sent.
-    #[tokio::test]
-    async fn a_remote_backend_gets_no_settings_load_at_start() {
-        let backend = Backend::start_remote(nowhere(), Secret::None, None, unused_machine());
-        let model = Model::new();
-        start_watching(&backend, &model);
-        let (mut parts, _task) = backend.into_parts();
-        // Read whatever the backend says about a server nothing listens at, ending on a quiet
-        // window: the Load's failure, when there is one, comes fast - it is a command the loop
-        // answers at once.
-        let mut lines = Vec::new();
-        while let Ok(Some(notice)) =
-            tokio::time::timeout(Duration::from_millis(500), parts.notices.recv()).await
-        {
-            lines.push(notice);
-        }
-        assert_eq!(
-            lines.len(),
-            1,
-            "the remote backend was sent a settings Load, and its failure spoke: {lines:?}"
-        );
+    /// already, quietly, and the non-quiet read here could put a transient failure nobody asked for
+    /// on the footer. So the commands a connection is sent at once hold no Load - the decision is
+    /// [`start_commands`]'s, pure, and needs no runtime and no socket to test.
+    #[test]
+    fn a_remote_backend_gets_no_settings_load_at_start() {
+        let commands = start_commands(BackendKind::Remote, None);
         assert!(
-            matches!(&lines[0], Notice::Error(text) if text.contains("could not be reached")),
-            "the one line is not the backend's own complaint: {:?}",
-            lines[0]
+            !commands
+                .iter()
+                .any(|command| matches!(command, Command::Settings(SettingsCommand::Load))),
+            "a remote backend was sent a settings Load: {commands:?}"
+        );
+    }
+
+    /// The local engine answers `NotLoaded` until a load reaches it, and the screen's own `S` is its
+    /// only other sender, so the start-up commands hold exactly one Load for it.
+    #[test]
+    fn a_local_backend_gets_exactly_one_settings_load_at_start() {
+        let commands = start_commands(BackendKind::Local, None);
+        let loads = commands
+            .iter()
+            .filter(|command| matches!(command, Command::Settings(SettingsCommand::Load)))
+            .count();
+        assert_eq!(
+            loads, 1,
+            "the local engine was sent {loads} settings Loads: {commands:?}"
         );
     }
 
