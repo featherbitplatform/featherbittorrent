@@ -284,6 +284,9 @@ mod tests {
             // The parser folds these into `..`, so the parsed form leaves the release path.
             "https://github.com/featherbitplatform/featherbittorrent/releases/%2e%2e/%2e%2e/%2e%2e/evil/evil/releases/download/v9/payload",
             "https://github.com/featherbitplatform/featherbittorrent/releases/..\\..\\..\\evil/x",
+            // The parser folds these into a dot segment too, so the parsed form leaves the path.
+            "https://github.com/featherbitplatform/featherbittorrent/releases/.%2e/x",
+            "https://github.com/featherbitplatform/featherbittorrent/releases/%2E./x",
             "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.0.0?ref=1",
             "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.0.0#readme",
             "http://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.0.0",
@@ -311,7 +314,9 @@ mod tests {
             );
         }
         // A character the parser percent-encodes is kept as the encoded form, never the raw text:
-        // the raw character does not travel, which is what keeping the parsed form buys.
+        // the raw character does not travel, which is what keeping the parsed form buys. The
+        // mutation that returns the raw text fails this assertion (and the one in
+        // `the_link_kept_is_the_parsed_form`), so it stays here as well as there.
         let encoded =
             "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.0.0\u{200b}";
         let body = format!(r#"{{"tag_name":"v9.0.0","html_url":"{encoded}"}}"#);

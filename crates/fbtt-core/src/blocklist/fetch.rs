@@ -989,11 +989,9 @@ mod tests {
     }
 
     /// A small loopback web server on `127.0.0.1:0`: reads one request, records the headers it was
-    /// given, and answers `200` with one fixed body. It counts the connections it accepted, so "no
-    /// connection was made" is a count of zero.
+    /// given, and answers `200` with one fixed body.
     struct SmallServer {
         addr: SocketAddr,
-        accepted: Arc<AtomicUsize>,
         headers: Arc<Mutex<Vec<(String, String)>>>,
     }
 
@@ -1007,34 +1005,24 @@ mod tests {
         fn start_with(answer: &Answer) -> SmallServer {
             let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
             let addr = listener.local_addr().expect("its address");
-            let accepted = Arc::new(AtomicUsize::new(0));
             let headers = Arc::new(Mutex::new(Vec::new()));
-            let (count, seen) = (Arc::clone(&accepted), Arc::clone(&headers));
+            let seen = Arc::clone(&headers);
             let answer = answer.clone();
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { continue };
-                    count.fetch_add(1, Ordering::SeqCst);
                     let seen = Arc::clone(&seen);
                     let answer = answer.clone();
                     std::thread::spawn(move || serve_one(stream, &answer, &seen));
                 }
             });
-            SmallServer {
-                addr,
-                accepted,
-                headers,
-            }
+            SmallServer { addr, headers }
         }
 
         fn url(&self, path: &str) -> Url {
             format!("http://{}{path}", self.addr)
                 .parse()
                 .expect("a url")
-        }
-
-        fn accepted(&self) -> usize {
-            self.accepted.load(Ordering::SeqCst)
         }
 
         /// The request headers the server read, lower-cased the way HTTP/1.1 names arrive.
@@ -1186,23 +1174,20 @@ mod tests {
     }
 
     /// Under `https_only`, an `http:` address that is not the one a test allowed is refused before any
-    /// connection is made. The allowed address is the loopback server itself, so the refusal is the
-    /// scheme's and not the address's: the server hears nothing, because the refused address is a
-    /// closed port on the same machine.
+    /// connection is made. The test proves the refusal by its message alone: the refused address is a
+    /// closed port, so no server is involved and nothing else can answer for it.
     #[tokio::test]
     async fn a_small_fetch_refuses_plain_http_when_https_only() {
-        let server = SmallServer::start(b"{}".to_vec());
         let limits = Limits {
             headers: Vec::new(),
             max_bytes: 1024 * 1024,
             deadline: Duration::from_secs(10),
             https_only: true,
         };
-        let elsewhere = format!("http://127.0.0.1:{}/latest", closed_port())
+        let elsewhere: Url = format!("http://127.0.0.1:{}/latest", closed_port())
             .parse()
             .expect("a url");
         let fetched = Fetcher::new(Network::default())
-            .allowing(server.addr)
             .fetch_with(&elsewhere, &limits)
             .await;
         assert_eq!(
@@ -1210,9 +1195,6 @@ mod tests {
             Err("the address is not an https one".to_owned()),
             "the refusal is the scheme's, not the address's"
         );
-        // The allowed address is the server's own, and the refusal is about a different one: the
-        // server was never asked, so it accepted nothing.
-        assert_eq!(server.accepted(), 0, "the allowed server heard nothing");
     }
 
     /// A small fetch stops at its own deadline: the server sends its headers and then stalls, and a
