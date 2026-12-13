@@ -4832,16 +4832,22 @@ fn the_section_shows_a_found_update_display_safe() {
     let snap = with_updates(Some(updates));
     let model = open_at(&snap, 7, "Check for updates automatically");
     let text = Screen::new(&model, &snap, 120, 40).text();
-    for marker in [
-        "Version 0.5.8 EVIL",
-        "Version 0.6.0 FOUND UPDATE is available.",
-        "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0 TAIL END",
-    ] {
-        assert!(
-            text.contains(marker),
-            "{marker:?} was not drawn safely:\n{text}"
-        );
-    }
+    // Each of the three lines carries its own marker and its own message, so a mutation that
+    // drops the call from one line names that line.
+    assert!(
+        text.contains("Version 0.5.8 EVIL"),
+        "the running version was not drawn safely:\n{text}"
+    );
+    assert!(
+        text.contains("Version 0.6.0 FOUND UPDATE is available."),
+        "the available version was not drawn safely:\n{text}"
+    );
+    assert!(
+        text.contains(
+            "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0 TAIL END"
+        ),
+        "the release address was not drawn safely:\n{text}"
+    );
     assert!(
         !text.contains('\u{202e}') && !text.contains('\u{7}'),
         "a control or format character reached the screen:\n{text}"
