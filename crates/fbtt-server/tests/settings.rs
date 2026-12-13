@@ -357,11 +357,53 @@ async fn get_bearer(client: &reqwest::Client, url: &str, token: &str) -> Respons
         .expect("the server answered")
 }
 
-/// A `PUT` of `body` with the bearer token.
-async fn put_bearer(client: &reqwest::Client, url: &str, token: &str, body: Value) -> Response {
+/// A `PUT` of `body` with the bearer token: one send, the `Response` as it came. A test that WANTS the
+/// bind refusal (see [`put_bearer`]) sends the save with this.
+async fn put_bearer_once(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    body: Value,
+) -> Response {
     within(client.put(url).bearer_auth(token).json(&body).send())
         .await
         .expect("the server answered")
+}
+
+/// A `PUT` of `body` with the bearer token, sent again when the engine refuses the save because another
+/// socket took its port. Under a proxy the engine reports a peer port it does not hold, another test of
+/// this binary can be handed that port, and the save's rebuild of the engine's network then cannot bind
+/// it and is refused with `500`, the file and the keychain rolled back. The engine has no bound address
+/// left after such a refusal, so the same save sent again binds a new port and applies. Sends the save
+/// up to three times and returns the first answer that is not that refusal, or the last one when all
+/// three are. A test that WANTS the refusal uses [`put_bearer_once`].
+async fn put_bearer(client: &reqwest::Client, url: &str, token: &str, body: Value) -> Response {
+    for attempt in 1..=3 {
+        let response = put_bearer_once(client, url, token, body.clone()).await;
+        let status = response.status();
+        if status != StatusCode::INTERNAL_SERVER_ERROR {
+            return response;
+        }
+        let headers = response.headers().clone();
+        let bytes = within(response.bytes())
+            .await
+            .expect("the refusal's body")
+            .to_vec();
+        let refused = String::from_utf8_lossy(&bytes).contains("cannot bind the peer listener");
+        if !refused || attempt == 3 {
+            // The refusal's body was read to judge it, so the answer is rebuilt from what came: the
+            // same status, headers and bytes.
+            let mut rebuilt = Response::from(
+                axum::http::Response::builder()
+                    .status(status)
+                    .body(bytes)
+                    .expect("the status of the answer"),
+            );
+            rebuilt.headers_mut().extend(headers);
+            return rebuilt;
+        }
+    }
+    unreachable!("the third send answers before the loop ends")
 }
 
 /// A `POST` of `body` with the bearer token.
@@ -3213,30 +3255,20 @@ fn file_proxy(served: &Served) -> Option<ProxySetting> {
 /// can look for the password in exactly what went over the wire. A test that WANTS the bind refusal
 /// (see [`put_proxy`]) sends the save with this.
 async fn put_proxy_once(served: &Served, token: &str, body: Value) -> (StatusCode, String) {
-    let response = put_bearer(&http(), &served.url("/api/v1/settings/proxy"), token, body).await;
+    let response =
+        put_bearer_once(&http(), &served.url("/api/v1/settings/proxy"), token, body).await;
     let status = response.status();
     let text = within(response.text()).await.expect("a body");
     (status, text)
 }
 
-/// A `PUT /api/v1/settings/proxy` of `body`, sent again when the engine refuses the save because another
-/// socket took its port. Under a proxy the engine reports a peer port it does not hold, another test of
-/// this binary can be handed that port, and the save's rebuild of the engine's network then cannot bind
-/// it and is refused with `500 proxy_not_applied`, the file and the keychain rolled back. The engine has
-/// no bound address left after such a refusal, so the same save sent again binds a new port and applies.
-/// Sends the save up to three times and returns the first answer that is not that refusal, or the last
-/// one when all three are. A test that WANTS the refusal uses [`put_proxy_once`].
+/// A `PUT /api/v1/settings/proxy` of `body`; the retry is [`put_bearer`]'s, and a test that wants the
+/// refusal uses [`put_proxy_once`].
 async fn put_proxy(served: &Served, token: &str, body: Value) -> (StatusCode, String) {
-    let mut answer = put_proxy_once(served, token, body.clone()).await;
-    for _ in 1..3 {
-        let refused = answer.0 == StatusCode::INTERNAL_SERVER_ERROR
-            && answer.1.contains("cannot bind the peer listener");
-        if !refused {
-            break;
-        }
-        answer = put_proxy_once(served, token, body.clone()).await;
-    }
-    answer
+    let response = put_bearer(&http(), &served.url("/api/v1/settings/proxy"), token, body).await;
+    let status = response.status();
+    let text = within(response.text()).await.expect("a body");
+    (status, text)
 }
 
 /// The stored proxy password is never sent back: the settings view says only that one is saved, and its
@@ -3461,6 +3493,56 @@ async fn put_proxy_is_sent_again_when_another_socket_took_the_engine_port() {
         Some("carol"),
         "the engine logs in as the new user on the new port"
     );
+
+    served.stop().await;
+}
+
+/// A privacy save on a server whose engine's reported port another socket took is sent again too: the
+/// refusal is about the engine's port, not about the section being saved, so the retry reaches a save
+/// that is not a proxy save. A privacy save rebuilds the engine's network when it changes a switch in
+/// it - this one turns the DHT on - and the rebuild is what cannot bind the taken port. The server's
+/// settings are [`quiet`]'s, so the DHT the save turns on bootstraps from no node at all, as every
+/// other privacy save's does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_privacy_save_is_sent_again_when_another_socket_took_the_engine_port() {
+    let proxy_port = closed_port();
+    let fake = FakeInterfaces::new(Vec::new());
+    let served = Served::start_with_options(
+        "settings-privacy-port-taken",
+        without_watcher(&fake),
+        quiet,
+        with_proxy(proxy_port),
+    )
+    .await;
+    served.save_config(&with_proxy(proxy_port)(served.dir.path()));
+    let token = bearer(&served).await;
+    let engine_port = served
+        .server
+        .engine_local_addrs()
+        .first()
+        .expect("the engine bound its port")
+        .port();
+    let _squatter = std::net::TcpListener::bind(("127.0.0.1", engine_port))
+        .expect("under a proxy the engine does not hold its port");
+
+    let response = put_bearer(
+        &http(),
+        &served.url("/api/v1/settings/privacy"),
+        &token,
+        json!({ "dht": true, "pex": false, "lsd": false, "interface": null, "blocklist": null }),
+    )
+    .await;
+    let status = response.status();
+    let text = within(response.text()).await.expect("a body");
+    assert_eq!(status, StatusCode::OK, "the privacy save: {text}");
+    let view: Value = serde_json::from_str(&text).expect("the view");
+    assert_eq!(view["privacy"]["dht"], true, "{view}");
+    assert!(
+        served.server.network_settings().dht_enabled,
+        "the engine runs the DHT the save turned on: {:?}",
+        served.server.network_settings()
+    );
+    assert!(file_privacy(&served).dht, "the file records the save");
 
     served.stop().await;
 }
@@ -3733,7 +3815,9 @@ async fn put_proxy_failed_apply_rolls_back() {
     let squatter = std::net::TcpListener::bind(("127.0.0.1", engine_port))
         .expect("the engine let its port go under an HTTP proxy");
 
-    let response = put_bearer(
+    // The refusal is the point of the test: the save is sent once, because the retry would get the
+    // removal through on a new port (see [`put_bearer_once`]).
+    let response = put_bearer_once(
         &http(),
         &served.url("/api/v1/settings/proxy"),
         &token,
@@ -3916,7 +4000,9 @@ async fn put_proxy_failed_apply_over_a_hand_edit_shows_the_running_proxy() {
     let hand_port = closed_port();
     served.save_config(&with_proxy(hand_port)(served.dir.path()));
 
-    let response = put_bearer(
+    // The refusal is the point of the test: the save is sent once, because the retry would get the
+    // removal through on a new port (see [`put_bearer_once`]).
+    let response = put_bearer_once(
         &http(),
         &served.url("/api/v1/settings/proxy"),
         &token,

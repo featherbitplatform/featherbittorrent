@@ -815,39 +815,13 @@ fn offline_before_proxy(config: &Config) -> fbt::Settings {
 /// A single `PUT /api/v1/settings/proxy` of `body` with the launch secret, answered as the status and
 /// the text. A test that WANTS the bind refusal (see [`put_proxy`]) sends the save with this.
 async fn put_proxy_once(served: &Served, body: Value) -> (StatusCode, String) {
-    let response = within(
-        http()
-            .put(served.url("/api/v1/settings/proxy"))
-            .bearer_auth(LAUNCH_SECRET)
-            .json(&body)
-            .send(),
-    )
-    .await
-    .expect("the server answered");
-    let status = response.status();
-    let text = within(response.text()).await.expect("a body");
-    (status, text)
+    put_with_secret_once(served, "/api/v1/settings/proxy", body).await
 }
 
-/// A `PUT /api/v1/settings/proxy` of `body` with the launch secret, sent again when the engine refuses
-/// the save because another socket took its port. Under a proxy the engine reports a peer port it does
-/// not hold, another test of this binary can be handed that port, and the save's rebuild of the engine's
-/// network then cannot bind it and is refused with `500 proxy_not_applied`, the file and the keychain
-/// rolled back. The engine has no bound address left after such a refusal, so the same save sent again
-/// binds a new port and applies. Sends the save up to three times and returns the first answer that is
-/// not that refusal, or the last one when all three are. A test that WANTS the refusal uses
-/// [`put_proxy_once`].
+/// A `PUT /api/v1/settings/proxy` of `body` with the launch secret; the retry is [`put_with_secret`]'s,
+/// and a test that wants the refusal uses [`put_proxy_once`].
 async fn put_proxy(served: &Served, body: Value) -> (StatusCode, String) {
-    let mut answer = put_proxy_once(served, body.clone()).await;
-    for _ in 1..3 {
-        let refused = answer.0 == StatusCode::INTERNAL_SERVER_ERROR
-            && answer.1.contains("cannot bind the peer listener");
-        if !refused {
-            break;
-        }
-        answer = put_proxy_once(served, body.clone()).await;
-    }
-    answer
+    put_with_secret(served, "/api/v1/settings/proxy", body).await
 }
 
 /// `GET /api/v1/settings` with the launch secret, as text.
@@ -1533,8 +1507,9 @@ fn desktop_access_debug_never_prints_the_proxy_password() {
     assert!(!printed.contains(LAUNCH_SECRET), "{printed}");
 }
 
-/// A `PUT` of `body` to `path` with the launch secret, answered as the status and the text.
-async fn put_with_secret(served: &Served, path: &str, body: Value) -> (StatusCode, String) {
+/// A single `PUT` of `body` to `path` with the launch secret, answered as the status and the text. A
+/// test that WANTS the bind refusal (see [`put_with_secret`]) sends the save with this.
+async fn put_with_secret_once(served: &Served, path: &str, body: Value) -> (StatusCode, String) {
     let response = within(
         http()
             .put(served.url(path))
@@ -1547,6 +1522,27 @@ async fn put_with_secret(served: &Served, path: &str, body: Value) -> (StatusCod
     let status = response.status();
     let text = within(response.text()).await.expect("a body");
     (status, text)
+}
+
+/// A `PUT` of `body` to `path` with the launch secret, sent again when the engine refuses the save
+/// because another socket took its port. Under a proxy the engine reports a peer port it does not hold,
+/// another test of this binary can be handed that port, and the save's rebuild of the engine's network
+/// then cannot bind it and is refused with `500` carrying the engine's line, the file and the keychain
+/// rolled back. The engine has no bound address left after such a refusal, so the same save sent again
+/// binds a new port and applies. Sends the save up to three times and returns the first answer that is
+/// not that refusal, or the last one when all three are. A test that WANTS the refusal uses
+/// [`put_with_secret_once`].
+async fn put_with_secret(served: &Served, path: &str, body: Value) -> (StatusCode, String) {
+    let mut answer = put_with_secret_once(served, path, body.clone()).await;
+    for _ in 1..3 {
+        let refused = answer.0 == StatusCode::INTERNAL_SERVER_ERROR
+            && answer.1.contains("cannot bind the peer listener");
+        if !refused {
+            break;
+        }
+        answer = put_with_secret_once(served, path, body.clone()).await;
+    }
+    answer
 }
 
 /// A Connection save that changes only the connection limits: the section the view has now, with
