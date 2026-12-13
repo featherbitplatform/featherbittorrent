@@ -5568,6 +5568,12 @@ async fn a_found_update_shows_in_the_view_and_goes_when_switched_off() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
+    let view = body(response).await;
+    assert_eq!(view["updates"]["check"], json!(false), "{view}");
+    assert!(
+        view["updates"]["available"].is_null(),
+        "the answer to switching off carries no update: {view}"
+    );
 
     // Switching off stops the schedule and forgets a known update; a read confirms it.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

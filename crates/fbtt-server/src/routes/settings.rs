@@ -1173,7 +1173,8 @@ pub(super) struct UpdatesBody {
 ///
 /// The switch going on starts a check at once, but the answer does not wait for it: the checker
 /// runs the check on its own task, and `available` arrives with a later read. The switch going off
-/// stops the schedule and forgets a known update at once, inside the same write.
+/// stops the schedule and forgets a known update at once, inside the same write, so the answer
+/// itself carries no update.
 pub(super) async fn put_updates(
     State(shared): State<Arc<Shared>>,
     headers: HeaderMap,

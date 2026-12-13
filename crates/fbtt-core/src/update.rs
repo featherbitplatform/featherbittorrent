@@ -260,7 +260,10 @@ struct Request {
 #[derive(Debug, Clone)]
 pub struct Checker {
     requests: watch::Sender<(u64, Option<Request>)>,
-    published: watch::Receiver<Option<Available>>,
+    /// The publishing side of `available`, so [`set`](Self::set) can forget a known update at
+    /// once, in the same locked step as the request it answers.
+    published: watch::Sender<Option<Available>>,
+    available: watch::Receiver<Option<Available>>,
 }
 
 impl Checker {
@@ -274,7 +277,8 @@ impl Checker {
         (
             Checker {
                 requests,
-                published: available,
+                published,
+                available,
             },
             task,
         )
@@ -282,10 +286,12 @@ impl Checker {
 
     /// Switches the check on or off, with the network it must use from now on (proxy, binding,
     /// offline). On: one check at once, then one every [`INTERVAL`]. Off: no more checks, and a known
-    /// update is forgotten at once. Calling it again while on with a changed network uses the new
-    /// network for the next check and does NOT check again at once; switching off then on checks at
-    /// once.
+    /// update is forgotten at once - here, in the same locked step as the request, so the answer to
+    /// switching off carries no update even before the task wakes. Calling it again while on with a
+    /// changed network uses the new network for the next check and does NOT check again at once;
+    /// switching off then on checks at once.
     pub fn set(&self, on: bool, network: Network) {
+        let published = self.published.clone();
         self.requests.send_modify(|value| {
             let (period, request) = value;
             // An off request, and a switch that just went on, start a new period: the task drops
@@ -294,6 +300,12 @@ impl Checker {
             // nothing checks at once.
             if !on || !request.as_ref().is_some_and(|request| request.on) {
                 *period += 1;
+            }
+            if !on {
+                // The known update is forgotten at once, under the same write lock: an answer a
+                // check in flight publishes lands either before this (the task drops it by the
+                // period) or after it (this clears it), never in between.
+                published.send_replace(None);
             }
             *request = Some(Request {
                 on,
@@ -304,14 +316,14 @@ impl Checker {
 
     /// The newer release the last successful check found, if any.
     pub fn available(&self) -> Option<Available> {
-        self.published.borrow().clone()
+        self.available.borrow().clone()
     }
 
     /// Wakes when [`available`](Self::available) changes, like the blocklist loader's
     /// [`subscribe`](crate::blocklist::Blocklist::subscribe): a backend reads it to publish a new
     /// snapshot the moment an update is found or forgotten.
     pub fn subscribe(&self) -> watch::Receiver<Option<Available>> {
-        self.published.clone()
+        self.available.clone()
     }
 }
 
@@ -362,7 +374,6 @@ async fn run_with<F>(
         + Send
         + 'static,
 {
-    let mut available: Option<Available> = None;
     let mut schedule: Option<Schedule> = None;
     loop {
         let (period, request) = requests.borrow_and_update().clone();
@@ -371,12 +382,9 @@ async fn run_with<F>(
             network: Network::default(),
         });
         if !request.on {
-            // Off: no more checks, and a known update is forgotten at once. The schedule, if any,
-            // belongs to an older period and the next on request replaces it.
-            if available.is_some() {
-                available = None;
-                published.send_replace(None);
-            }
+            // Off: no more checks. The known update is forgotten by `set` itself, in the same
+            // locked step as this request, so there is nothing to publish here. The schedule, if
+            // any, belongs to an older period and the next on request replaces it.
             if requests.changed().await.is_err() {
                 return;
             }
@@ -451,13 +459,17 @@ async fn run_with<F>(
             schedule.started = true;
             schedule.due = started_at + INTERVAL;
             // The answer is applied only while the period it started in is still the one in
-            // force: a newer period arrived while the check ran. A failed check keeps what was
-            // known, said with its reason alone: the person is never shown an error, and nothing
-            // retries before the next interval.
-            if requests.borrow().0 == started_period {
+            // force: a newer period (the switch off, or off and on again) arrived while the
+            // check ran. The compare and the publish happen inside one borrow of the requests,
+            // with no await between, so a `set` either lands before the compare (the answer is
+            // dropped by the period) or after the publish (an off `set` has already cleared what
+            // was known), never in between. A failed check keeps what was known, said with its
+            // reason alone: the person is never shown an error, and nothing retries before the
+            // next interval.
+            let current = requests.borrow();
+            if current.0 == started_period {
                 match outcome {
                     Ok(found) => {
-                        available = found.clone();
                         published.send_replace(found);
                     }
                     Err(reason) => {
@@ -820,7 +832,8 @@ mod tests {
         (
             Checker {
                 requests,
-                published: available,
+                published,
+                available,
             },
             task,
         )

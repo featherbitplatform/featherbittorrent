@@ -247,11 +247,22 @@ async fn the_view_shows_a_found_update() {
         ))),
         "the queue takes the save"
     );
-    let view = updates_until(&mut client, |view| view.available.is_none()).await;
+    // The first snapshot after the save carries no update: `set` forgot it in the same locked
+    // step as the request, before any publish, so the answer to switching off is the one the
+    // screen reads first.
+    let snapshot = wait_for(&mut client, |snapshot| {
+        matches!(&snapshot.settings, SettingsState::Loaded(view)
+            if view.updates.as_ref().is_some_and(|u| u.check == Some(false)))
+    })
+    .await;
+    let SettingsState::Loaded(view) = &snapshot.settings else {
+        unreachable!("waited for a loaded view")
+    };
+    let updates = view.updates.as_ref().expect("the section is there");
+    assert_eq!(updates.check, Some(false), "the switch itself is saved too");
     assert_eq!(
-        view.available, None,
-        "switching off forgets a known update: {view:?}"
+        updates.available, None,
+        "the first snapshot after switching off carries no update"
     );
-    assert_eq!(view.check, Some(false), "the switch itself is saved too");
     shutdown(client, task).await;
 }
