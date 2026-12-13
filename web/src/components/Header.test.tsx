@@ -372,12 +372,26 @@ it('the_settings_button_says_when_an_update_is_available', async () => {
 })
 
 it('no_dot_without_an_update', async () => {
-  // An answer without the `updates` key is an older server's, and `available: null` is the server
-  // that knows none: neither lights the dot, and the button keeps its plain name.
-  const client = { settings: async () => SETTINGS_BODY } as unknown as import('../api/client').Api
-  render(<Header {...headerPropsAlt(client)} />)
+  // An answer without the `updates` key is an older server's, and `available: null` is the shape a
+  // current server answers when it knows no update: neither lights the dot, and the button keeps
+  // its plain name.
+  const older = { settings: async () => SETTINGS_BODY } as unknown as import('../api/client').Api
+  render(<Header {...headerPropsAlt(older)} />)
   await flush()
-  const button = screen.getByRole('button', { name: 'Settings' })
-  expect(button.querySelector('[data-update-dot]'), 'a dot showed without an update').toBeNull()
+  const plainOlder = screen.getByRole('button', { name: 'Settings' })
+  expect(plainOlder.querySelector('[data-update-dot]'), 'a dot showed on an older server').toBeNull()
+  expect(screen.queryByRole('button', { name: 'Settings, update available' })).toBeNull()
+  cleanup()
+
+  const current = {
+    settings: async () => ({
+      ...SETTINGS_BODY,
+      updates: { check: true, version: '0.5.8', available: null },
+    }),
+  } as unknown as import('../api/client').Api
+  render(<Header {...headerPropsAlt(current)} />)
+  await flush()
+  const plainCurrent = screen.getByRole('button', { name: 'Settings' })
+  expect(plainCurrent.querySelector('[data-update-dot]'), 'a dot showed on a server that knows no update').toBeNull()
   expect(screen.queryByRole('button', { name: 'Settings, update available' })).toBeNull()
 })
