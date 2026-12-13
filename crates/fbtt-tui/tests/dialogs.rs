@@ -10,9 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fbtt_core::{
     AddSource, Command, Detail, DetailTab, DeviceCommand, FilePriority, FileRow, Notice, RowState,
-    Snapshot, TorrentId,
+    SettingsChange, SettingsCommand, SettingsState, Snapshot, TorrentId, UpdatesChange,
 };
 use fbtt_tui::keys::KEYS;
+use fbtt_tui::modal::Choice;
 use fbtt_tui::{Action, AddForm, Modal, Model};
 use ratatui::style::Color;
 
@@ -1567,5 +1568,202 @@ fn play_gate_draws_remote_text_safely() {
     assert!(
         body.contains(&cut),
         "the long name was not cut to 56 characters:\n{body}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The update question: asked once a run, when the settings say nobody has answered it.
+
+/// The save the question sends: the switch on or off, and nothing else.
+fn save_updates(check: bool) -> Action {
+    Action::Command(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Updates(UpdatesChange { check }),
+    )))
+}
+
+#[test]
+fn the_question_opens_once_when_never_answered() {
+    let snap = settings_of(Some(updates_view(None, None)));
+    let mut model = model_of(&snap);
+    assert!(
+        matches!(
+            model.modal,
+            Some(Modal::UpdateQuestion {
+                selected: Choice::NotNow,
+                ..
+            })
+        ),
+        "the question did not open on a never-answered server: {:?}",
+        model.modal
+    );
+    // The box says what it is asking, in this library's own words, and the first choice is the
+    // selected one.
+    let body = Screen::new(&model, &snap, 100, 30).text();
+    assert!(
+        body.contains("Check for updates?"),
+        "the box has no title:\n{body}"
+    );
+    assert!(
+        body.contains("featherbittorrent can ask GitHub once a day"),
+        "the box does not say what it is asking:\n{body}"
+    );
+    assert!(
+        body.contains("Not now"),
+        "the box does not list the first choice:\n{body}"
+    );
+
+    // Esc answers Not now, and the save goes out.
+    let actions = model.handle_key(key(KeyCode::Esc), &snap);
+    assert_eq!(
+        actions,
+        vec![save_updates(false)],
+        "Esc did not save Not now"
+    );
+    assert!(model.modal.is_none(), "the box stayed up after its answer");
+
+    // The save is refused: the snapshot still says never answered, and the question does not
+    // come back. It is asked once a run.
+    let _ = model.push_notice(
+        Notice::Error("the file would not write".to_string()),
+        Instant::now(),
+    );
+    model.sync_selection(&snap);
+    model.handle_key(letter('j'), &snap);
+    assert!(
+        model.modal.is_none(),
+        "the question came back after a refused save"
+    );
+}
+
+#[test]
+fn no_question_when_answered() {
+    for check in [Some(true), Some(false)] {
+        let snap = settings_of(Some(updates_view(check, None)));
+        let model = model_of(&snap);
+        assert!(
+            model.modal.is_none(),
+            "a server that answered was asked again: {:?}",
+            model.modal
+        );
+    }
+    // Nothing has asked yet, and a server with no settings routes, ask nothing either.
+    assert!(model_of(&library()).modal.is_none());
+    let mut unsupported = library();
+    unsupported.settings = SettingsState::Unsupported;
+    assert!(model_of(&unsupported).modal.is_none());
+}
+
+#[test]
+fn no_question_from_an_older_server() {
+    // A server from before the section answers without `updates`: no question, and no section
+    // and no marker either.
+    let snap = settings_of(None);
+    let model = model_of(&snap);
+    assert!(
+        model.modal.is_none(),
+        "an older server was asked: {:?}",
+        model.modal
+    );
+    let mut model = model_of(&snap);
+    model.handle_key(letter('S'), &snap);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        !text.contains("Updates"),
+        "the older server lists the Updates section:\n{text}"
+    );
+    let text = Screen::new(&model_of(&snap), &snap, 120, 30).text();
+    assert!(
+        !text.contains("update"),
+        "the older server's header says nothing:\n{text}"
+    );
+}
+
+#[test]
+fn enter_on_check_automatically_saves_true() {
+    let snap = settings_of(Some(updates_view(None, None)));
+    let mut model = model_of(&snap);
+    // The first choice is selected at the start: Right moves to the second, and Enter confirms
+    // it.
+    model.handle_key(key(KeyCode::Right), &snap);
+    let actions = model.handle_key(key(KeyCode::Enter), &snap);
+    assert_eq!(
+        actions,
+        vec![save_updates(true)],
+        "Enter did not save the selected choice"
+    );
+    assert!(model.modal.is_none(), "the box stayed up after its answer");
+
+    // Tab moves too, and Left moves back: Enter on the first choice saves false.
+    let mut model = model_of(&snap);
+    model.handle_key(key(KeyCode::Tab), &snap);
+    model.handle_key(key(KeyCode::Left), &snap);
+    let actions = model.handle_key(key(KeyCode::Enter), &snap);
+    assert_eq!(
+        actions,
+        vec![save_updates(false)],
+        "Left did not move back to the first choice"
+    );
+}
+
+#[test]
+fn esc_saves_false() {
+    let snap = settings_of(Some(updates_view(None, None)));
+    let mut model = model_of(&snap);
+    // Move to the second choice first: Esc still answers the first one.
+    model.handle_key(key(KeyCode::Right), &snap);
+    let actions = model.handle_key(key(KeyCode::Esc), &snap);
+    assert_eq!(
+        actions,
+        vec![save_updates(false)],
+        "Esc did not answer Not now"
+    );
+    assert!(model.modal.is_none(), "the box stayed up after its answer");
+}
+
+#[test]
+fn the_question_waits_for_another_modal_to_close() {
+    let snap = settings_of(Some(updates_view(None, None)));
+    // Another dialog holds the screen: the question waits for it to close.
+    let mut model = Model::new();
+    model.modal = Some(Modal::Help);
+    model.sync_selection(&snap);
+    assert!(
+        matches!(model.modal, Some(Modal::Help)),
+        "the question opened over another dialog: {:?}",
+        model.modal
+    );
+    // Esc closes the help, and the question takes the screen the moment it closes.
+    model.handle_key(key(KeyCode::Esc), &snap);
+    assert!(
+        matches!(model.modal, Some(Modal::UpdateQuestion { .. })),
+        "the question did not take the screen: {:?}",
+        model.modal
+    );
+
+    // The settings screen holds it too: it is open before the answer arrives, the question
+    // waits while Settings covers the screen, and takes it the moment the screen closes.
+    let plain = library();
+    let mut model = Model::new();
+    model.handle_key(letter('S'), &plain);
+    assert!(
+        model.settings.is_some(),
+        "S did not open the settings screen"
+    );
+    model.sync_selection(&snap);
+    assert!(
+        model.settings.is_some(),
+        "Settings closed under the question"
+    );
+    assert!(
+        model.modal.is_none(),
+        "the question opened over Settings: {:?}",
+        model.modal
+    );
+    model.handle_key(key(KeyCode::Esc), &snap);
+    assert!(model.settings.is_none(), "Esc left the settings screen up");
+    assert!(
+        matches!(model.modal, Some(Modal::UpdateQuestion { .. })),
+        "the question did not take the screen after Settings closed: {:?}",
+        model.modal
     );
 }

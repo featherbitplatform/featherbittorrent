@@ -1658,6 +1658,79 @@ fn the_status_line_says_when_alternative_limits_are_on() {
     assert!(!text.contains("Alternative limits on"), "{text:?}");
 }
 
+/// The library whose loaded settings know a newer release: what the header's marker reads.
+fn update_known() -> Snapshot {
+    settings_of(Some(updates_view(
+        Some(true),
+        Some((
+            "0.6.0",
+            "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0",
+        )),
+    )))
+}
+
+#[test]
+fn the_header_marks_a_found_update() {
+    let snap = update_known();
+    let model = model_of(&snap);
+    let screen = Screen::new(&model, &snap, 100, 30);
+    let text = screen.text();
+    assert!(
+        text.contains("update"),
+        "the header says nothing about the update:\n{text}"
+    );
+    let (column, row) = screen.find("update").expect("the marker is drawn");
+    assert_eq!(
+        screen.fg(column, row),
+        theme::AMBER_500,
+        "the marker is not in the stalled colour:\n{text}"
+    );
+    // The version and the rates keep their place beside it.
+    assert!(
+        text.contains(env!("CARGO_PKG_VERSION")),
+        "the version is gone:\n{text}"
+    );
+    assert!(text.contains("4.2 MiB/s"), "the rates are gone:\n{text}");
+}
+
+#[test]
+fn a_narrow_header_drops_the_marker_first() {
+    let snap = update_known();
+    let model = model_of(&snap);
+    // A terminal too narrow for the totals line and the marker together costs the marker, and
+    // the version and the rates keep their place.
+    let screen = Screen::new(&model, &snap, 58, 30);
+    let text = screen.text();
+    assert!(
+        !text.contains("update"),
+        "the marker survived a narrow terminal:\n{text}"
+    );
+    assert!(
+        text.contains(env!("CARGO_PKG_VERSION")),
+        "the version was pushed off:\n{text}"
+    );
+    assert!(
+        text.contains("4.2 MiB/s"),
+        "the rates were pushed off:\n{text}"
+    );
+}
+
+#[test]
+fn the_header_says_nothing_without_an_update() {
+    // A server that knows no update, and a server from before the check: no marker either way.
+    for snap in [
+        settings_of(Some(updates_view(Some(true), None))),
+        settings_of(None),
+        library(),
+    ] {
+        let text = Screen::new(&model_of(&snap), &snap, 100, 30).text();
+        assert!(
+            !text.contains("update"),
+            "the header marks nothing known:\n{text}"
+        );
+    }
+}
+
 #[test]
 fn the_toggle_key_is_inert_when_the_state_is_unknown() {
     let snap = library();

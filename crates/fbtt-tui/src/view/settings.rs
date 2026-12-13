@@ -18,8 +18,8 @@ use crate::model::Model;
 use crate::settings::{
     ARGS_REWRITTEN, AdvancedRow, ConnectionRow, DAY_NAMES, DownloadsRow, Focus, HTTP_HELP,
     INCOMING_OFF_NOTE, INTERFACE_HELP, NEW_ADDRESS, PLAYER_HELP, PROGRAM_TRIMMED, PROXY_HELP,
-    PrivacyRow, ProxyRow, SECTIONS, SEEDING_HELP, SET_IN_CONFIG, SeedingRow, SettingsScreen,
-    SpeedRow, TOO_OLD, TuiSection, UDP_LINE, normal_row,
+    PrivacyRow, ProxyRow, SEEDING_HELP, SET_IN_CONFIG, SeedingRow, SettingsScreen, SpeedRow,
+    TOO_OLD, TuiSection, UDP_LINE, UPDATES_HELP, UpdatesRow, normal_row,
 };
 use crate::theme;
 
@@ -152,7 +152,7 @@ fn list_lines(screen: &SettingsScreen) -> Vec<Line<'static>> {
         Line::from(Span::styled(" Torrents", Style::new().fg(theme::INK_400))),
         Line::default(),
     ];
-    for section in SECTIONS {
+    for section in screen.sections() {
         let selected = section == screen.section;
         let style = match (selected, screen.focus) {
             (true, Focus::List) => Style::new().fg(theme::VIOLET_400).bg(theme::INK_850),
@@ -541,6 +541,7 @@ fn section_lines(screen: &SettingsScreen, width: usize) -> (Vec<Line<'static>>, 
         }
         TuiSection::Privacy => privacy_lines(&mut lines, screen, width, room, &mut cursor_line),
         TuiSection::Advanced => advanced_lines(&mut lines, screen, width, room, &mut cursor_line),
+        TuiSection::Updates => updates_lines(&mut lines, screen, width, &mut cursor_line),
     }
     (lines, cursor_line)
 }
@@ -975,6 +976,47 @@ fn advanced_lines(
         *cursor_line = lines.len();
     }
     lines.push(save_row(on(AdvancedRow::SavePlayer), screen.saving()));
+}
+
+/// The Updates section: the switch, the version the engine runs, and - when a check found a newer
+/// release - the notice with the release page's address under it. Every string the view said is
+/// remote text and goes through `display_safe`, the way every other remote string on this screen
+/// does; the terminal opens nothing, so the address is printed as text and nothing more.
+fn updates_lines(
+    lines: &mut Vec<Line<'static>>,
+    screen: &SettingsScreen,
+    width: usize,
+    cursor_line: &mut usize,
+) {
+    let form = &screen.updates;
+    let fields = screen.focus == Focus::Fields;
+    let at = form.current();
+    let on = |row: UpdatesRow| fields && at == row;
+    if on(UpdatesRow::Check) {
+        *cursor_line = lines.len();
+    }
+    lines.push(switch(
+        "Check for updates automatically",
+        form.check,
+        on(UpdatesRow::Check),
+    ));
+    lines.extend(wrapped(UPDATES_HELP, width, theme::INK_400));
+    lines.push(muted(&format!("  Version {}", format::safe(&form.version))));
+    if let Some(found) = &form.available {
+        lines.push(Line::from(Span::styled(
+            format!("  Version {} is available.", format::safe(&found.version)),
+            Style::new().fg(theme::INK_300),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("  {}", format::safe(&found.url)),
+            Style::new().fg(theme::INK_300),
+        )));
+    }
+    lines.push(Line::default());
+    if on(UpdatesRow::Save) {
+        *cursor_line = lines.len();
+    }
+    lines.push(save_row(on(UpdatesRow::Save), screen.saving()));
 }
 
 /// The arguments field: one argument a line, the first beside the label and the rest under it. Each

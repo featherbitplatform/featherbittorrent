@@ -10,10 +10,13 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::KeyEvent;
-use fbtt_core::{Command, DetailTab, Notice, RowState, Snapshot, TorrentId, TorrentRow};
+use fbtt_core::{
+    Command, Connection, DetailTab, Notice, RowState, SettingsState, Snapshot, TorrentId,
+    TorrentRow,
+};
 
 use crate::keys;
-use crate::modal::{ConnectRequest, ConnectTarget, Modal};
+use crate::modal::{Choice, ConnectRequest, ConnectTarget, Modal};
 use crate::settings::SettingsScreen;
 use fbtt_core::ui_state::RemoteTarget;
 
@@ -146,6 +149,10 @@ pub struct Model {
     /// changing one thing about a server does not mean typing all of it again. The address and the method
     /// only: what a person typed into a password field stays in that field.
     last_target: Option<RemoteTarget>,
+    /// The update question has opened: it is asked once a run, whatever happens to it
+    /// afterwards - a refused save, or an answer through the Settings section, does not ask it
+    /// again. See [`maybe_open_update_question`](Self::maybe_open_update_question).
+    update_question_asked: bool,
 }
 
 impl Model {
@@ -167,6 +174,7 @@ impl Model {
             index_hint: 0,
             notice: None,
             last_target: None,
+            update_question_asked: false,
         }
     }
 
@@ -181,6 +189,10 @@ impl Model {
     pub fn handle_key(&mut self, key: KeyEvent, snap: &Snapshot) -> Vec<Action> {
         self.sync_selection(snap);
         let actions = keys::handle(self, key, snap);
+        // A dialog this press closed hands the screen to the update question at once: the
+        // question waits for another dialog to close, and the moment one closes is the moment
+        // the question takes the screen, without waiting for the next snapshot.
+        self.maybe_open_update_question(snap);
         // A connect answer is also the prefill for the next time the screen opens. What a person just
         // chose is the best guess at what they will want to change. Choosing this library's own engine
         // leaves the remembered server where it is: somebody stepping back to the local library is most
@@ -311,6 +323,8 @@ impl Model {
                 self.settings = None;
             }
         }
+        // This snapshot may be the settings answer the update question waits for.
+        self.maybe_open_update_question(snap);
         let rows = visible_rows(self, snap);
         if let Some(at) = self.selected_index(&rows) {
             self.index_hint = at;
@@ -321,6 +335,39 @@ impl Model {
         self.index_hint = at;
         self.selected = rows.get(at).map(|row| row.id.clone());
         self.set_files_focused(false);
+    }
+
+    /// The update question's moment: a settings answer that says nobody has answered it -
+    /// `Loaded` with `updates.check` `None`, which is a server that has the section and has
+    /// never been asked - and no dialog or screen in the way. An answer without the section is a
+    /// server from before the check: no question, and nothing else either.
+    ///
+    /// Called whenever a snapshot arrives and after every press, so a dialog that closes hands
+    /// the screen to the question at once. Asked once a run: once the box has opened, a refused
+    /// save - whose snapshot still says never answered - and an answer through the Settings
+    /// section do not open it again.
+    fn maybe_open_update_question(&mut self, snap: &Snapshot) {
+        if self.update_question_asked || self.modal.is_some() || self.settings.is_some() {
+            return;
+        }
+        let never_answered = match &snap.settings {
+            SettingsState::Loaded(view) => view
+                .updates
+                .as_ref()
+                .is_some_and(|updates| updates.check.is_none()),
+            _ => false,
+        };
+        if !never_answered {
+            return;
+        }
+        self.update_question_asked = true;
+        // The question's first sentence names who asks, and the model knows: the snapshot's
+        // connection is a server's, or this library's own engine.
+        let remote = matches!(snap.connection, Connection::Remote { .. });
+        self.modal = Some(Modal::UpdateQuestion {
+            remote,
+            selected: Choice::NotNow,
+        });
     }
 
     /// Selects the visible row at `index`, clamped into the list. Empty means nothing is

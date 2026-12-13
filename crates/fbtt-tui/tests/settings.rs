@@ -4711,3 +4711,155 @@ fn every_key_description_starts_in_lower_case() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The Updates section: the switch, the running version, and the notice with the release address.
+
+/// The library with the settings loaded carrying `updates`.
+fn with_updates(updates: Option<fbtt_core::UpdatesView>) -> Snapshot {
+    let mut snap = loaded(false);
+    if let SettingsState::Loaded(view) = &mut snap.settings {
+        view.updates = updates;
+    }
+    snap
+}
+
+fn updates_change(actions: &[Action]) -> fbtt_core::UpdatesChange {
+    match actions {
+        [
+            Action::Command(Command::Settings(SettingsCommand::Save(SettingsChange::Updates(
+                change,
+            )))),
+        ] => *change,
+        other => panic!("expected one updates save, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_updates_section_toggles_and_saves() {
+    let snap = with_updates(Some(updates_view(Some(false), None)));
+    let mut model = open_at(&snap, 7, "Check for updates automatically");
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("Check for updates automatically"),
+        "the section does not show the switch:\n{text}"
+    );
+    assert!(
+        text.contains("[ ]"),
+        "the switch does not show off:\n{text}"
+    );
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(
+        text.contains(&format!("Version {version}")),
+        "the section does not show the running version:\n{text}"
+    );
+    assert!(
+        text.contains("Asks GitHub once a day for a newer version; nothing is downloaded"),
+        "the section does not explain the switch:\n{text}"
+    );
+    // Space on the switch row toggles it, and the save sends what it shows.
+    press(&mut model, &snap, KeyCode::Char(' '));
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("[x]"),
+        "Space did not toggle the switch:\n{text}"
+    );
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(
+        updates_change(&actions),
+        fbtt_core::UpdatesChange { check: true },
+        "the save did not send the toggled switch"
+    );
+
+    // Enter on the switch toggles it too, and the section's own Save row sends the section.
+    let mut model = open_at(&snap, 7, "Check for updates automatically");
+    press(&mut model, &snap, KeyCode::Enter);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("[x]"),
+        "Enter did not toggle the switch:\n{text}"
+    );
+    down(&mut model, &snap, 1);
+    let actions = press(&mut model, &snap, KeyCode::Enter);
+    assert_eq!(
+        updates_change(&actions),
+        fbtt_core::UpdatesChange { check: true },
+        "the Save row did not send the section"
+    );
+}
+
+#[test]
+fn the_updates_section_is_hidden_for_an_older_server() {
+    let snap = with_updates(None);
+    let mut model = open(&snap);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(text.contains("Advanced"), "Advanced is not listed:\n{text}");
+    assert!(
+        !text.contains("Updates"),
+        "the older server lists the Updates section:\n{text}"
+    );
+    // Down walks the visible list and stops at the last of it: the hidden section is not below.
+    down(&mut model, &snap, 7);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("> Advanced"),
+        "Down walked off the list:\n{text}"
+    );
+    // And the section is not there to open either.
+    press(&mut model, &snap, KeyCode::Tab);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        !text.contains("Check for updates automatically"),
+        "the hidden section opened:\n{text}"
+    );
+}
+
+#[test]
+fn the_section_shows_a_found_update_display_safe() {
+    // A server's version and address are remote text: control and format characters gone and
+    // runs of spaces collapsed before they are drawn, the way every other remote string on this
+    // screen is. Each of the three lines carries its own marker, so dropping the call from any
+    // one of them fails here.
+    let updates = fbtt_core::UpdatesView {
+        check: Some(true),
+        version: "\u{202e}0.5.8   EVIL".to_string(),
+        available: Some(fbtt_core::Available {
+            version: "0.6.0\u{7} FOUND   UPDATE".to_string(),
+            url: "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0\u{202e} TAIL   END"
+                .to_string(),
+        }),
+    };
+    let snap = with_updates(Some(updates));
+    let model = open_at(&snap, 7, "Check for updates automatically");
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    for marker in [
+        "Version 0.5.8 EVIL",
+        "Version 0.6.0 FOUND UPDATE is available.",
+        "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0 TAIL END",
+    ] {
+        assert!(
+            text.contains(marker),
+            "{marker:?} was not drawn safely:\n{text}"
+        );
+    }
+    assert!(
+        !text.contains('\u{202e}') && !text.contains('\u{7}'),
+        "a control or format character reached the screen:\n{text}"
+    );
+}
+
+#[test]
+fn a_too_old_updates_answer_says_so_in_place_of_the_section() {
+    let snap = with_updates(Some(updates_view(Some(false), None)));
+    let mut model = open_at(&snap, 7, "Check for updates automatically");
+    press(&mut model, &snap, KeyCode::Char(' '));
+    let _ = model.handle_key(ctrl_s(), &snap);
+    let _ = model.push_notice(Notice::Error(TOO_OLD.to_string()), Instant::now());
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(text.contains(TOO_OLD), "{text}");
+    assert!(
+        !text.contains("Check for updates automatically"),
+        "the too-old section still shows its fields:\n{text}"
+    );
+    assert!(!is_dirty(&mut model, &snap), "a too-old section is dirty");
+}

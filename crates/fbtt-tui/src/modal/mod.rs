@@ -18,12 +18,14 @@ mod folders;
 mod help;
 mod input;
 mod play_gate;
+mod update_question;
 
 pub use add::AddForm;
 pub use connect::{ConnectForm, ConnectRequest, ConnectTarget, SecretInput};
 pub use devices::DevicesForm;
 pub use folders::FolderPicker;
 pub use input::{Input, Masked};
+pub use update_question::Choice;
 
 use std::sync::Arc;
 
@@ -67,6 +69,16 @@ pub enum Modal {
         file: Option<usize>,
         /// Its path, or the torrent's name in the table: what the question says it is about.
         name: String,
+    },
+    /// The question asked once a run, when the settings say nobody has answered it: whether to
+    /// check GitHub once a day for a newer version.
+    UpdateQuestion {
+        /// Whether this run runs on a server reached over the network, which is what the
+        /// question's first sentence says: `This server can ask GitHub` in place of
+        /// `featherbittorrent can ask GitHub`.
+        remote: bool,
+        /// The choice the cursor is on; `Not now` at the start.
+        selected: Choice,
     },
     /// Every key and what pressing it does.
     Help,
@@ -115,6 +127,7 @@ impl Modal {
             Modal::Devices(form) => form.on_key(key, snap),
             Modal::Delete { id, .. } => delete::on_key(key, id),
             Modal::PlayGate { id, file, .. } => play_gate::on_key(key, id, *file),
+            Modal::UpdateQuestion { selected, .. } => update_question::on_key(key, selected),
             Modal::Help => help::on_key(key),
             Modal::Filter => filter_on_key(model, key, snap),
         }
@@ -203,6 +216,12 @@ pub(crate) fn draw(
         Some(Modal::PlayGate { name, .. }) => {
             draw_box(frame, area, "Torrent is paused", play_gate::lines(name))
         }
+        Some(Modal::UpdateQuestion { remote, selected }) => draw_box(
+            frame,
+            area,
+            update_question::TITLE,
+            update_question::lines(*remote, *selected),
+        ),
         Some(Modal::Help) => {
             // The mark the box has room for, when it does: it stands at the top of the box, above
             // the keys, in rows the box leaves for it. A box that would have to grow to hold the

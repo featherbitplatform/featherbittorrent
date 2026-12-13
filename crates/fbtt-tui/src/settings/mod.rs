@@ -17,13 +17,13 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fbtt_core::config::player_problem;
 use fbtt_core::proxy::ProxyHealth;
 use fbtt_core::{
-    AdvancedChange, AdvancedView, AltSpeedConfig, BlocklistState, ClockTime, Command,
+    AdvancedChange, AdvancedView, AltSpeedConfig, Available, BlocklistState, ClockTime, Command,
     ConnectionChange, ConnectionView, Day, DownloadsChange, DownloadsView, Encryption, ForcedOff,
     LiveLimits, Notice, OnCompleteSet, PasswordChange, PasswordStorage, PlayerConfig,
     PrivacyConfig, PrivacyView, ProxyChange, ProxyType, ProxyView, Schedule, SeedAction,
     SeedingConfig, SettingsChange, SettingsCommand, SettingsProblem, SettingsState, SettingsView,
-    Snapshot, validate_advanced, validate_alt_speed, validate_blocklist_source,
-    validate_connection, validate_seeding,
+    Snapshot, UpdatesChange, UpdatesView, validate_advanced, validate_alt_speed,
+    validate_blocklist_source, validate_connection, validate_seeding,
 };
 
 use crate::modal::{Input, Masked, type_into, type_into_masked};
@@ -51,10 +51,16 @@ pub enum TuiSection {
     Privacy,
     /// The disk cache and the two disk switches, and this machine's player.
     Advanced,
+    /// The update check's switch, the running version and the update known, if any. Not in the
+    /// list while the settings know nothing about it: a server from before the check answers
+    /// without the section, and then there is no question, no section and no marker anywhere.
+    Updates,
 }
 
-/// Every section, top to bottom.
-pub(crate) const SECTIONS: [TuiSection; 7] = [
+/// Every section, top to bottom. Updates is last, and hidden while the settings know nothing
+/// about it (see [`TuiSection::Updates`]); [`SettingsScreen::sections`] is where the list is
+/// filtered, and everything that walks the sections reads it from there.
+pub(crate) const SECTIONS: [TuiSection; 8] = [
     TuiSection::Downloads,
     TuiSection::Speed,
     TuiSection::Proxy,
@@ -62,6 +68,7 @@ pub(crate) const SECTIONS: [TuiSection; 7] = [
     TuiSection::Connection,
     TuiSection::Privacy,
     TuiSection::Advanced,
+    TuiSection::Updates,
 ];
 
 /// What the proxy section says when the host is empty.
@@ -97,6 +104,9 @@ pub(crate) const OFF_THIS_RUN: &str = "Off for this run";
 /// Under the `Player` sub-heading: the player is not the engine's but the terminal client's own, the
 /// plan's words for it.
 pub(crate) const PLAYER_HELP: &str = "The player belongs to the machine the TUI runs on.";
+/// Under the Updates section's switch: what the check does, and the one thing it never does.
+pub(crate) const UPDATES_HELP: &str =
+    "Asks GitHub once a day for a newer version; nothing is downloaded";
 
 impl TuiSection {
     /// The title the list and the section's heading show.
@@ -109,6 +119,7 @@ impl TuiSection {
             TuiSection::Connection => "Connection",
             TuiSection::Privacy => "Privacy",
             TuiSection::Advanced => "Advanced",
+            TuiSection::Updates => "Updates",
         }
     }
 }
@@ -163,6 +174,8 @@ enum SentValues {
     Privacy(PrivacyBase),
     /// The Advanced section's disk half: the cache text and the two switches.
     Advanced(AdvancedBase),
+    /// The update check's switch, as a save carried it.
+    Updates(bool),
     /// The player's program and arguments, as typed. A `Command::SavePlayer` is answered the way a
     /// settings save is (`Saved.` or a refusal), so it goes out as a save of its own and only one
     /// save is ever out: an answer always belongs to the values this names. Beside them, the player as it
@@ -206,11 +219,12 @@ impl NoticeAnswer {
 
 /// The sections a server with the settings routes may still lack, newer than the routes themselves:
 /// a save of one answered with [`TOO_OLD`] marks only that section too old.
-const TOO_OLD_ROUTES: [TuiSection; 4] = [
+const TOO_OLD_ROUTES: [TuiSection; 5] = [
     TuiSection::Seeding,
     TuiSection::Connection,
     TuiSection::Privacy,
     TuiSection::Advanced,
+    TuiSection::Updates,
 ];
 
 /// What a proxy save did with the password, without holding it.
@@ -955,6 +969,17 @@ fn empty_proxy() -> ProxyView {
     ProxyView::default()
 }
 
+/// The Updates section before any view has carried it: never answered, no version read, nothing
+/// known. The screen is hidden until a view says otherwise, so this only stands in for the form
+/// until then.
+fn empty_updates() -> UpdatesView {
+    UpdatesView {
+        check: None,
+        version: String::new(),
+        available: None,
+    }
+}
+
 /// A decimal number as the seeding form types it: digits with an optional `.` and digits.
 fn is_plain_ratio(text: &str) -> bool {
     let mut parts = text.split('.');
@@ -1689,6 +1714,77 @@ impl AdvancedForm {
     }
 }
 
+/// One row of the Updates section a cursor can stand on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdatesRow {
+    /// The switch: whether the engine asks GitHub once a day for a newer version.
+    Check,
+    Save,
+}
+
+const UPDATES_ROWS: [UpdatesRow; 2] = [UpdatesRow::Check, UpdatesRow::Save];
+
+/// The Updates section: the switch, and the version and the known update the section draws.
+///
+/// The switch is what a save sends, and it is dirty like every other section's values, so the
+/// unsaved-changes question covers it and the section saves through its Save row like its
+/// neighbours. The version and the update are the view's own - nobody types them - and they
+/// follow the view whatever the form holds, the way the connection form's engine numbers do: a
+/// check that finds an update while the switch is being toggled says so without waiting, and a
+/// save that forgot the update takes the notice with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpdatesForm {
+    /// The switch: whether the engine asks GitHub once a day. `None` in the view - never
+    /// answered - reads as off, which is what the config reads it as too.
+    pub(crate) check: bool,
+    /// The values the form was filled with: the switch as it was loaded.
+    base: bool,
+    /// The running version, as the last view said. Remote text: drawn through `display_safe`.
+    pub(crate) version: String,
+    /// The update known, as the last view said: the version and the release page. Remote text.
+    pub(crate) available: Option<Available>,
+    /// The row the cursor is on, as an index into [`UPDATES_ROWS`].
+    pub(crate) row: usize,
+}
+
+impl UpdatesForm {
+    fn new(view: &UpdatesView) -> UpdatesForm {
+        UpdatesForm {
+            check: view.check.unwrap_or(false),
+            base: view.check.unwrap_or(false),
+            version: view.version.clone(),
+            available: view.available.clone(),
+            row: 0,
+        }
+    }
+
+    /// The rows the cursor visits: the switch, then `Save`.
+    pub(crate) fn rows(&self) -> Vec<UpdatesRow> {
+        vec![UpdatesRow::Check, UpdatesRow::Save]
+    }
+
+    pub(crate) fn current(&self) -> UpdatesRow {
+        UPDATES_ROWS[self.row.min(UPDATES_ROWS.len() - 1)]
+    }
+
+    fn dirty(&self) -> bool {
+        self.check != self.base
+    }
+
+    fn discard(&mut self) {
+        let row = self.row;
+        self.check = self.base;
+        self.row = row;
+    }
+
+    /// Takes what the engine says now without touching the switch being toggled: the version and
+    /// the known update are the view's own, and they are drawn whatever the form holds.
+    fn follow(&mut self, fresh: &UpdatesForm) {
+        self.version = fresh.version.clone();
+        self.available = fresh.available.clone();
+    }
+}
+
 /// The player as a form was filled with it and as a save carried it: the program and the arguments'
 /// text, one argument a line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1875,6 +1971,9 @@ pub struct SettingsScreen {
     pub(crate) privacy: PrivacyForm,
     pub(crate) advanced: AdvancedForm,
     pub(crate) player: PlayerForm,
+    /// The Updates section: the switch, and the version and the update known the section draws.
+    /// Hidden while the settings know nothing about it - see [`SettingsScreen::sections`].
+    pub(crate) updates: UpdatesForm,
     /// How the proxy is doing, as the last snapshot said.
     pub(crate) health: ProxyHealth,
     /// Whether the proxy values have arrived.
@@ -1887,6 +1986,11 @@ pub struct SettingsScreen {
     pub(crate) privacy_loaded: bool,
     /// Whether the advanced disk values have arrived.
     pub(crate) advanced_loaded: bool,
+    /// Whether the Updates values have arrived: a view carrying the section has.
+    pub(crate) updates_loaded: bool,
+    /// Whether the Updates section is shown: the last view carries it. A server from before the
+    /// check answers without it, and then the section is not in the list at all.
+    updates_shown: bool,
     /// Whether a snapshot has said which player this machine has.
     pub(crate) player_loaded: bool,
     /// The player a save was answered well with, until a snapshot carries it. `Saved.` arrives before
@@ -1948,12 +2052,15 @@ impl SettingsScreen {
             privacy: PrivacyForm::new(&PrivacyView::default(), ProxyType::None, ProxyHealth::Off),
             advanced: AdvancedForm::new(&AdvancedView::default()),
             player: PlayerForm::new(&PlayerConfig::default()),
+            updates: UpdatesForm::new(&empty_updates()),
             health: ProxyHealth::Off,
             proxy_loaded: false,
             seeding_loaded: false,
             connection_loaded: false,
             privacy_loaded: false,
             advanced_loaded: false,
+            updates_loaded: false,
+            updates_shown: false,
             player_loaded: false,
             player_saved: None,
             too_old_sections: Vec::new(),
@@ -2050,7 +2157,12 @@ impl SettingsScreen {
     pub(crate) fn refresh(&mut self, state: &SettingsState) {
         match state {
             SettingsState::NotLoaded => {}
-            SettingsState::Unsupported => self.unsupported = true,
+            SettingsState::Unsupported => {
+                self.unsupported = true;
+                // A server with no settings routes has no Updates section either, whatever an
+                // earlier answer said.
+                self.updates_shown = false;
+            }
             SettingsState::Loaded(view) => {
                 self.unsupported = false;
                 self.fill(view);
@@ -2136,6 +2248,23 @@ impl SettingsScreen {
             };
         }
         self.advanced_loaded = true;
+        // The Updates section only exists on a server that answers with it: an answer without it
+        // is a server from before the check, and the section leaves the list until one carries
+        // it again. A view with it fills the switch the way every clean form does, and the
+        // version and the known update follow it whatever the form holds.
+        self.updates_shown = view.updates.is_some();
+        if let Some(updates) = &view.updates {
+            let fresh = UpdatesForm::new(updates);
+            if !self.updates.dirty() && (!self.updates_loaded || fresh.base != self.updates.base) {
+                self.updates = UpdatesForm {
+                    row: self.updates.row,
+                    ..fresh
+                };
+            } else {
+                self.updates.follow(&fresh);
+            }
+            self.updates_loaded = true;
+        }
         self.load_error = None;
     }
 
@@ -2179,6 +2308,9 @@ impl SettingsScreen {
                 !self.section_too_old(TuiSection::Privacy) && self.privacy.dirty()
             }
             TuiSection::Advanced => self.advanced_dirty(),
+            TuiSection::Updates => {
+                !self.section_too_old(TuiSection::Updates) && self.updates.dirty()
+            }
         }
     }
 
@@ -2234,6 +2366,9 @@ impl SettingsScreen {
             TuiSection::Privacy => self.privacy_loaded && !self.too_old(),
             // The player's rows are there whatever the server is: the disk half says for itself.
             TuiSection::Advanced => self.player_loaded,
+            // The section exists only on a server that answers with it, and a save answered with
+            // the too-old line says so in place of its fields.
+            TuiSection::Updates => self.updates_shown && !self.too_old(),
         }
     }
 
@@ -2262,6 +2397,7 @@ impl SettingsScreen {
             TuiSection::Seeding => self.seeding.discard(),
             TuiSection::Connection => self.connection.discard(),
             TuiSection::Privacy => self.privacy.discard(),
+            TuiSection::Updates => self.updates.discard(),
             // The disk half only: the player is this machine's and keeps what is typed in it.
             TuiSection::Advanced => self.advanced.discard(),
             TuiSection::Downloads | TuiSection::Speed | TuiSection::Proxy => {}
@@ -2378,6 +2514,7 @@ impl SettingsScreen {
             TuiSection::Seeding => self.seeding.discard(),
             TuiSection::Connection => self.connection.discard(),
             TuiSection::Privacy => self.privacy.discard(),
+            TuiSection::Updates => self.updates.discard(),
             TuiSection::Advanced => {
                 self.advanced.discard();
                 self.player.discard();
@@ -2415,15 +2552,29 @@ impl SettingsScreen {
         }
     }
 
+    /// The sections the list shows, in order: every one of them, except Updates while the
+    /// settings know nothing about it - a server from before the check has no answer to give,
+    /// and the section has nothing to say. This is the one place the list is walked: the
+    /// drawing and the Up and Down keys both read it from here, so a hidden section is out of
+    /// the list and out of the walk at once.
+    pub(crate) fn sections(&self) -> Vec<TuiSection> {
+        SECTIONS
+            .iter()
+            .copied()
+            .filter(|section| *section != TuiSection::Updates || self.updates_shown)
+            .collect()
+    }
+
     fn list_key(&mut self, key: KeyEvent) -> ScreenAnswer {
-        let at = SECTIONS
+        let sections = self.sections();
+        let at = sections
             .iter()
             .position(|section| *section == self.section)
             .unwrap_or(0);
         match key.code {
-            KeyCode::Up if at > 0 => self.request(Pending::Section(SECTIONS[at - 1])),
-            KeyCode::Down if at + 1 < SECTIONS.len() => {
-                self.request(Pending::Section(SECTIONS[at + 1]))
+            KeyCode::Up if at > 0 => self.request(Pending::Section(sections[at - 1])),
+            KeyCode::Down if at + 1 < sections.len() => {
+                self.request(Pending::Section(sections[at + 1]))
             }
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter | KeyCode::Right => {
                 if self.section_ready() {
@@ -2446,6 +2597,7 @@ impl SettingsScreen {
             TuiSection::Connection => CONNECTION_ROWS.len(),
             TuiSection::Privacy => PRIVACY_ROWS.len(),
             TuiSection::Advanced => ADVANCED_ROWS.len(),
+            TuiSection::Updates => self.updates.rows().len(),
         }
     }
 
@@ -2458,6 +2610,7 @@ impl SettingsScreen {
             TuiSection::Connection => &mut self.connection.row,
             TuiSection::Privacy => &mut self.privacy.row,
             TuiSection::Advanced => &mut self.advanced.row,
+            TuiSection::Updates => &mut self.updates.row,
         }
     }
 
@@ -2512,6 +2665,8 @@ impl SettingsScreen {
                     TuiSection::Connection => self.connection.cycle_encryption(),
                     TuiSection::Privacy => self.privacy.cycle_interface(),
                     TuiSection::Downloads | TuiSection::Speed | TuiSection::Advanced => {}
+                    // The Updates section has no choice row: its one row is the switch.
+                    TuiSection::Updates => {}
                 }
                 if clear_error {
                     self.error = None;
@@ -2626,6 +2781,13 @@ impl SettingsScreen {
             }
             self.error = None;
         }
+        if self.section == TuiSection::Updates {
+            match self.updates.current() {
+                UpdatesRow::Check => self.updates.check = !self.updates.check,
+                _ => return,
+            }
+            self.error = None;
+        }
     }
 
     /// Chooses `Clear password`: the stored password is removed with the next save.
@@ -2678,6 +2840,10 @@ impl SettingsScreen {
                 AdvancedRow::Cache | AdvancedRow::Program | AdvancedRow::Arguments => {
                     self.editing = true
                 }
+            },
+            TuiSection::Updates => match self.updates.current() {
+                UpdatesRow::Save => return self.save(None),
+                UpdatesRow::Check => self.toggle(),
             },
         }
         ScreenAnswer::Stay
@@ -2808,6 +2974,9 @@ impl SettingsScreen {
                         }
                         typed
                     }
+                    // The Updates section has nothing to type: the switch toggles, and the
+                    // version and the notice are the view's own.
+                    TuiSection::Updates => false,
                 };
                 if typed {
                     self.error = None;
@@ -2991,6 +3160,19 @@ impl SettingsScreen {
                     }
                 }
             }
+            TuiSection::Updates => {
+                if !self.section_ready() {
+                    return ScreenAnswer::Stay;
+                }
+                (
+                    Command::Settings(SettingsCommand::Save(SettingsChange::Updates(
+                        UpdatesChange {
+                            check: self.updates.check,
+                        },
+                    ))),
+                    SentValues::Updates(self.updates.check),
+                )
+            }
         };
         self.in_flight = Some(InFlight {
             section: self.section,
@@ -3109,6 +3291,7 @@ impl SettingsScreen {
                 TuiSection::Connection => !self.connection.dirty(),
                 TuiSection::Privacy => !self.privacy.dirty(),
                 TuiSection::Advanced => !self.advanced_dirty(),
+                TuiSection::Updates => !self.updates.dirty(),
             };
         match pending {
             Some(Pending::Leave) if clean => return NoticeAnswer::close(),
@@ -3146,6 +3329,7 @@ impl SettingsScreen {
             SentValues::Connection(base) => self.connection.base = base,
             SentValues::Privacy(base) => self.privacy.base = base,
             SentValues::Advanced(base) => self.advanced.base = base,
+            SentValues::Updates(check) => self.updates.base = check,
             SentValues::Player(base, player) => {
                 self.player_saved = Some(player.clone());
                 self.player.base = base;
