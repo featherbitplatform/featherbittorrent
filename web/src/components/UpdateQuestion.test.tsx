@@ -264,8 +264,12 @@ describe('the question', () => {
     expect(await screen.findByText(QUESTION), 'the question never opened after the other dialog went').toBeTruthy()
     const watched = observeSpy.mock.calls.findIndex((call) => call[0] === document.documentElement)
     expect(watched, 'the host never watched the document').toBeGreaterThanOrEqual(0)
-    expect(disconnectSpy.mock.instances, 'the observer outlived the question').toContain(
-      observeSpy.mock.instances[watched],
+    // The host's cleanup is a passive effect: it lands after the commit that shows the question,
+    // so the wait is for it, not a read at the first moment the question is up.
+    await waitFor(() =>
+      expect(disconnectSpy.mock.instances, 'the observer outlived the question').toContain(
+        observeSpy.mock.instances[watched],
+      ),
     )
   })
 })
