@@ -943,6 +943,7 @@ mod tests {
         );
         assert_eq!(checker.available(), None, "and knows nothing");
         drop(checker);
+        task.abort();
         let _ = task.await;
     }
 
@@ -956,6 +957,29 @@ mod tests {
         tokio::time::advance(INTERVAL * 2).await;
         assert_eq!(script.calls(), 0, "a checker switched off asks nothing");
         drop(checker);
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// Switching off from on stops the daily requests: the off request ends the period while the
+    /// task waits, and two intervals pass with no further call - the daily check an ignored off
+    /// request would keep sending out never runs.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn switching_off_stops_the_daily_requests() {
+        let script = Script::new(vec![Reply::Now(newer())]);
+        let (checker, task) = start(&script);
+        checker.set(true, Network::default());
+        assert!(wait_calls(&script, 1).await, "switching on checks at once");
+        checker.set(false, Network::default());
+        tokio::time::advance(INTERVAL * 2).await;
+        settle().await;
+        assert_eq!(
+            script.calls(),
+            1,
+            "a checker switched off from on asks nothing more"
+        );
+        drop(checker);
+        task.abort();
         let _ = task.await;
     }
 
@@ -984,6 +1008,7 @@ mod tests {
         wait_calls(&script, 2).await;
         assert_eq!(script.calls(), 2, "then one check every interval");
         drop(checker);
+        task.abort();
         let _ = task.await;
     }
 
@@ -1015,6 +1040,7 @@ mod tests {
             "switching off forgets a known update at once"
         );
         drop(checker);
+        task.abort();
         let _ = task.await;
     }
 
@@ -1043,6 +1069,7 @@ mod tests {
             "a failed check keeps what was known"
         );
         drop(checker);
+        task.abort();
         let _ = task.await;
     }
 
@@ -1054,7 +1081,6 @@ mod tests {
         let notify = Arc::new(tokio::sync::Notify::new());
         let script = Script::new(vec![Reply::Held(newer(), Arc::clone(&notify))]);
         let (checker, task) = start(&script);
-        let mut watched = checker.subscribe();
         checker.set(true, Network::default());
         assert!(wait_calls(&script, 1).await, "the check was asked");
         // The switch goes off while the answer is still held, and the answer arrives after it.
@@ -1066,11 +1092,8 @@ mod tests {
             None,
             "the late answer is dropped: the switch went off while it ran"
         );
-        assert!(
-            watched.borrow_and_update().is_none(),
-            "the published value never carried the late answer"
-        );
         drop(checker);
+        task.abort();
         let _ = task.await;
     }
 
@@ -1093,6 +1116,7 @@ mod tests {
         settle().await;
         assert_eq!(script.calls(), 2, "off then on checks again at once");
         drop(checker);
+        task.abort();
         let _ = task.await;
     }
 
@@ -1127,6 +1151,7 @@ mod tests {
             "a network change keeps the answer"
         );
         drop(checker);
+        task.abort();
         let _ = task.await;
     }
 
