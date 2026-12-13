@@ -1143,16 +1143,21 @@ fn adopt(backend: &Backend, model: &mut Model, snap: &mut Arc<Snapshot>) {
 ///
 /// The settings load goes out here because a backend answers `NotLoaded` until one reaches it, and the
 /// screen's own `S` - which opens Settings and sends a load - is its only other sender. Without this the
-/// update question and the header marker wait on a local library for the person to open Settings once; a
-/// connection reads its settings once on connecting already, and this is one more read of the same answer.
+/// update question and the header marker wait on a local library for the person to open Settings once.
+/// The load goes to the local engine only: a connection reads its settings once on connecting already,
+/// quietly, and this read is the non-quiet kind - a transient failure at start-up would put an error
+/// notice on the footer that nobody asked for.
+///
 /// This is the one shared place both paths go through: start-up (`run.rs`) and a switch
 /// ([`switch_onward`]) both hand their new backend here, and both sends are the non-blocking ones the
 /// runtime uses for the model's commands - a full queue drops them, and the next change sends again.
 pub fn start_watching(backend: &Backend, model: &Model) {
     let _ = backend.commands().send(Command::Watch(model.watch()));
-    let _ = backend
-        .commands()
-        .send(Command::Settings(SettingsCommand::Load));
+    if matches!(backend.kind(), BackendKind::Local) {
+        let _ = backend
+            .commands()
+            .send(Command::Settings(SettingsCommand::Load));
+    }
 }
 
 /// Whether this snapshot says a connection signed in: the header's `Connected`, which is the first thing
@@ -2045,6 +2050,38 @@ mod tests {
         assert!(
             matches!(loaded.settings, SettingsState::Loaded(_)),
             "the settings are loaded by the time the wait answers"
+        );
+    }
+
+    /// The start-up Load is the local engine's: a connection reads its settings once on connecting
+    /// already, quietly, and the non-quiet read `start_watching` would otherwise send could put a
+    /// transient failure nobody asked for on the footer. A connection to a server nothing listens at
+    /// gets its watch and no Load - and so no second line: the one below is the backend's own
+    /// complaint about the server it cannot reach, and nothing comes from a read never sent.
+    #[tokio::test]
+    async fn a_remote_backend_gets_no_settings_load_at_start() {
+        let backend = Backend::start_remote(nowhere(), Secret::None, None, unused_machine());
+        let model = Model::new();
+        start_watching(&backend, &model);
+        let (mut parts, _task) = backend.into_parts();
+        // Read whatever the backend says about a server nothing listens at, ending on a quiet
+        // window: the Load's failure, when there is one, comes fast - it is a command the loop
+        // answers at once.
+        let mut lines = Vec::new();
+        while let Ok(Some(notice)) =
+            tokio::time::timeout(Duration::from_millis(500), parts.notices.recv()).await
+        {
+            lines.push(notice);
+        }
+        assert_eq!(
+            lines.len(),
+            1,
+            "the remote backend was sent a settings Load, and its failure spoke: {lines:?}"
+        );
+        assert!(
+            matches!(&lines[0], Notice::Error(text) if text.contains("could not be reached")),
+            "the one line is not the backend's own complaint: {:?}",
+            lines[0]
         );
     }
 
