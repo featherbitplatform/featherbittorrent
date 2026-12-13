@@ -326,7 +326,7 @@ async fn a_rebind_hands_the_checker_the_new_network() {
         .with_interfaces(Arc::clone(&fake) as Arc<dyn Interfaces>, WATCH)
         .with_blocklist_from(server.addr)
         .with_updates_at(server.addr)
-        .with_update_interval(Duration::from_secs(2));
+        .with_update_interval(Duration::from_secs(5));
     let lock = LibraryLock::acquire(&lib.paths.lock_file()).expect("lock the library");
     let (mut client, task, _session, _automation) =
         within(LocalBackend::start_for_test_with_options(
@@ -341,6 +341,7 @@ async fn a_rebind_hands_the_checker_the_new_network() {
 
     // The file says on, so the first check runs at once and reaches the server: the interface
     // binds loopback, and the stand-in answers a newer release.
+    let started = std::time::Instant::now();
     assert!(client.send(Command::Settings(SettingsCommand::Load)));
     let snapshot = wait_for(&mut client, |snapshot| {
         matches!(&snapshot.settings, SettingsState::Loaded(view)
@@ -366,12 +367,19 @@ async fn a_rebind_hands_the_checker_the_new_network() {
     );
 
     // The interface comes back carrying an address the machine does not have: the watcher reads
-    // the changed list and rebinds, and the checker gets the new network. The interval is two
+    // the changed list and rebinds, and the checker gets the new network. The interval is five
     // seconds, so the check that follows runs on the schedule - no save to hand it the network a
     // second time - and fails at the bind instead of reaching the server. With the old binding it
     // would have reached it.
     fake.set(vec![iface(&["192.0.2.1"])]);
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    // The rebind lands within a watcher tick of this point. If the machine took more than three
+    // seconds of the five-second interval to get here, the scheduled check may have run before
+    // the rebind and the assertion below would fail for the wrong reason: say so instead.
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the machine was too slow for this test's interval"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
     while server.accepted() < 2 && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
