@@ -693,6 +693,8 @@ async fn view(
             )
         },
         advanced: AdvancedView::of(config),
+        // Filled by the update check once it is wired into the server (Task 2).
+        updates: None,
     })
 }
 

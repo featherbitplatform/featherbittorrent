@@ -1687,6 +1687,8 @@ impl Backend {
                 )
             },
             advanced: AdvancedView::of(&self.config),
+            // Filled by the update check once it is wired into the backend (Task 2).
+            updates: None,
         }
     }
 

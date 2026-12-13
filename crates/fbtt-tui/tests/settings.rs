@@ -47,6 +47,7 @@ fn view(editable: bool) -> SettingsView {
         connection: fbtt_core::ConnectionView::default(),
         privacy: fbtt_core::PrivacyView::default(),
         advanced: fbtt_core::AdvancedView::default(),
+        updates: None,
     }
 }
 

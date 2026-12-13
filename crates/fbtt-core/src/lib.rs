@@ -32,6 +32,7 @@ pub mod seeding;
 pub mod settings;
 pub mod stream;
 pub mod ui_state;
+pub mod update;
 
 pub use auth::LOGIN_NAMESPACE;
 pub use client::{
@@ -61,11 +62,12 @@ pub use settings::{
     AdvancedChange, AdvancedView, AltSpeedView, BlocklistState, ConnectionChange, ConnectionView,
     DownloadsChange, DownloadsView, ForcedOff, MAX_CACHE_SIZE_MIB, OnCompleteSet, OnCompleteView,
     PROXY_PASSWORD_IN_CONFIG, PasswordChange, PasswordStorage, PrivacyView, ProxyChange, ProxyView,
-    SeedingView, SettingsProblem, SettingsView, next_base, port_change, port_not_free,
-    privacy_base, validate_advanced, validate_alt_speed, validate_blocklist_source,
+    SeedingView, SettingsProblem, SettingsView, UpdatesChange, UpdatesView, next_base, port_change,
+    port_not_free, privacy_base, validate_advanced, validate_alt_speed, validate_blocklist_source,
     validate_connection, validate_downloads, validate_privacy, validate_seeding,
 };
 pub use ui_state::{LastUsed, LoginMethod, RemoteTarget, UiState};
+pub use update::Available;
 
 /// A directory under the system temp dir, removed when the test that made it is done.
 /// The workspace takes no `tempfile` dependency, so tests make their own scratch space.

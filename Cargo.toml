@@ -244,3 +244,7 @@ tauri-plugin-deep-link = "=2.6.3"
 # session bus, since the tray builder succeeds without one. Already in the tree through keyring's Linux
 # store, at its default features (async-io and the blocking API), so this adds no crates.
 zbus = "5.19"
+# The update check (plan 2026-12-13-update-check): a release's `tag_name` is parsed as semver and
+# compared with the running version, so `0.10.0` is newer than `0.9.9` the way the spec says and not
+# the way a string comparison says. Already in the lock through the build tooling's own crates.
+semver = "1"

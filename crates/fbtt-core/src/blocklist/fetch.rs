@@ -29,6 +29,11 @@
 //!   is refused before the body is read).
 //! - **Errors.** The text of a failed request is taken from the client's error with its URL removed, so
 //!   a token in the address's query never reaches a message or a log.
+//!
+//! [`Fetcher::fetch_with`] is the same code path under a request's own [`Limits`]: its headers, its body
+//! cap, its deadline and, with `https_only`, a refusal of every `http:` address but the one a test
+//! allowed. The update check ([`crate::update`]) goes through it; the blocklist fetch through
+//! [`Fetcher::fetch`], which takes its bounds from the two constants above.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -52,6 +57,27 @@ pub const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 pub const FETCH_DEADLINE: Duration = Duration::from_secs(60);
 /// How many redirects one fetch follows.
 pub const MAX_REDIRECTS: usize = 5;
+
+/// What one small request may send and take: the headers it adds, the most body it may read, how
+/// long the whole request may take, and whether plain `http` is refused. The blocklist's own fetch
+/// takes its bounds from [`MAX_SOURCE_BYTES`] and [`FETCH_DEADLINE`] with no headers and no scheme
+/// rule; the update check ([`crate::update`]) asks for its own through [`Fetcher::fetch_with`].
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// The request headers, sent as given (a header the client would send anyway, `User-Agent`
+    /// included, is replaced by the one named here).
+    pub headers: Vec<(&'static str, String)>,
+    /// The most bytes of the body to read; more is refused although a smaller cap would have read it.
+    pub max_bytes: u64,
+    /// How long the whole request, the body included, may take.
+    pub deadline: Duration,
+    /// Refuse an `http:` address before any connection and on every redirect. The one address a
+    /// test allowed ([`Fetcher::allowing`]) is exempt, so a loopback test server works.
+    pub https_only: bool,
+}
+
+/// What a fetch with [`Limits::https_only`] says of an `http:` address it may not take.
+const NOT_HTTPS: &str = "the address is not an https one";
 
 /// What the fetch says when it is refused an address.
 const NOT_PUBLIC: &str = "the address is not a public one";
@@ -185,6 +211,8 @@ struct Rules {
     proxy_host: Option<String>,
     /// The family of the bound address, when the fetch is bound.
     family: Option<Family>,
+    /// Refuse an `http:` address (except the one a test allowed): [`Limits::https_only`].
+    https_only: bool,
 }
 
 impl Rules {
@@ -218,6 +246,9 @@ impl Rules {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(refused("the address is not an http or https one"));
         }
+        if self.https_only && url.scheme() == "http" && !self.exempts(url) {
+            return Err(refused(NOT_HTTPS));
+        }
         if !url.username().is_empty() || url.password().is_some() {
             return Err(refused("the address carries a login"));
         }
@@ -228,6 +259,25 @@ impl Rules {
             Some(url::Host::Domain(_)) if self.offline => Err(refused(OFFLINE)),
             Some(url::Host::Domain(_)) => Ok(()),
             None => Err(refused("the address names no host")),
+        }
+    }
+
+    /// Whether `url` is the one address a test allowed, spelled as a literal address: the exemption
+    /// [`Limits::https_only`] keeps, so a loopback test server (which speaks plain `http`) works.
+    /// A name is never the exempt address, for it has no address until it is resolved.
+    fn exempts(&self, url: &Url) -> bool {
+        let Some(exempt) = self.exempt else {
+            return false;
+        };
+        let port = url.port_or_known_default().unwrap_or(80);
+        match url.host() {
+            Some(url::Host::Ipv4(v4)) => {
+                IpAddr::V4(v4).to_canonical() == exempt.ip().to_canonical() && port == exempt.port()
+            }
+            Some(url::Host::Ipv6(v6)) => {
+                IpAddr::V6(v6).to_canonical() == exempt.ip().to_canonical() && port == exempt.port()
+            }
+            _ => false,
         }
     }
 
@@ -277,7 +327,8 @@ impl Resolve for Judged {
     }
 }
 
-/// Fetches one blocklist from a web address, by the rules this module's documentation lists.
+/// Fetches one web address: a blocklist under [`Fetcher::fetch`]'s bounds, or one small request under
+/// [`Limits`] through [`Fetcher::fetch_with`], by the rules this module's documentation lists.
 #[derive(Clone)]
 pub struct Fetcher {
     network: Network,
@@ -334,40 +385,64 @@ impl Fetcher {
     /// Fetches `url`: the body, at most [`MAX_SOURCE_BYTES`], within [`FETCH_DEADLINE`]. The `Err` is
     /// the reason, one display-safe phrase with no login in it.
     pub async fn fetch(&self, url: &Url) -> Result<Vec<u8>, String> {
-        match tokio::time::timeout(FETCH_DEADLINE, self.fetch_unbounded_in_time(url)).await {
+        self.fetch_with(
+            url,
+            &Limits {
+                headers: Vec::new(),
+                max_bytes: MAX_SOURCE_BYTES,
+                deadline: FETCH_DEADLINE,
+                https_only: false,
+            },
+        )
+        .await
+    }
+
+    /// Fetches `url` under `limits`: the same code path as [`fetch`](Self::fetch) - the proxy, the
+    /// interface binding, the judged resolver, `--offline`, the redirect rules and the error text
+    /// with the URL removed - with the request's own headers, body cap, deadline and scheme rule.
+    /// The `Err` is the reason, one display-safe phrase with no login in it.
+    pub async fn fetch_with(&self, url: &Url, limits: &Limits) -> Result<Vec<u8>, String> {
+        match tokio::time::timeout(limits.deadline, self.fetch_in_time(url, limits)).await {
             Ok(fetched) => {
                 fetched.map_err(|reason| fbt::display_safe(&reason, fbt::MAX_DISPLAY_CHARS))
             }
             Err(_) => Err(format!(
                 "it took longer than {} seconds",
-                FETCH_DEADLINE.as_secs()
+                limits.deadline.as_secs()
             )),
         }
     }
 
-    async fn fetch_unbounded_in_time(&self, url: &Url) -> Result<Vec<u8>, String> {
-        let rules = self.rules()?;
+    async fn fetch_in_time(&self, url: &Url, limits: &Limits) -> Result<Vec<u8>, String> {
+        let rules = self.rules(limits.https_only)?;
         rules.url(url).map_err(|refusal| refusal.0)?;
-        let client = self.client(&rules)?;
-        let mut response = client
-            .get(url.clone())
+        let client = self.client(&rules, limits.deadline)?;
+        let mut request = client.get(url.clone());
+        for (name, value) in &limits.headers {
+            request = request.header(*name, value);
+        }
+        let mut response = request
             .send()
             .await
-            .map_err(|error| self.reason(error))?;
+            .map_err(|error| self.reason(error, limits.deadline))?;
         let status = response.status();
         if !status.is_success() {
             return Err(format!("the server answered {}", status.as_u16()));
         }
         if response
             .content_length()
-            .is_some_and(|length| length > MAX_SOURCE_BYTES)
+            .is_some_and(|length| length > limits.max_bytes)
         {
-            return Err(too_large());
+            return Err(too_large(limits.max_bytes));
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|error| self.reason(error))? {
-            if (body.len() as u64).saturating_add(chunk.len() as u64) > MAX_SOURCE_BYTES {
-                return Err(too_large());
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| self.reason(error, limits.deadline))?
+        {
+            if (body.len() as u64).saturating_add(chunk.len() as u64) > limits.max_bytes {
+                return Err(too_large(limits.max_bytes));
             }
             body.extend_from_slice(&chunk);
         }
@@ -375,7 +450,7 @@ impl Fetcher {
     }
 
     /// The rules for this fetch's network, or why it cannot be made at all.
-    fn rules(&self) -> Result<Rules, String> {
+    fn rules(&self, https_only: bool) -> Result<Rules, String> {
         let bound = self.bound_address()?;
         // The name the client will ask for is the host of the URL it is handed, as that URL spells it
         // (lower case and punycode for an `http` proxy), not the setting as it was typed.
@@ -390,6 +465,7 @@ impl Fetcher {
             offline: self.network.offline,
             proxy_host,
             family: bound.map(family),
+            https_only,
         })
     }
 
@@ -429,8 +505,9 @@ impl Fetcher {
         }
     }
 
-    /// The HTTP client for one fetch.
-    fn client(&self, rules: &Rules) -> Result<reqwest::Client, String> {
+    /// The HTTP client for one fetch: the deadline is the request's own, so a small request under a
+    /// short deadline times out at its own bound and the blocklist's at its own.
+    fn client(&self, rules: &Rules, deadline: Duration) -> Result<reqwest::Client, String> {
         let redirects = rules.clone();
         let policy = redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() > MAX_REDIRECTS {
@@ -449,7 +526,7 @@ impl Fetcher {
                 lookup: Arc::clone(&self.lookup),
                 rules: rules.clone(),
             }))
-            .timeout(FETCH_DEADLINE)
+            .timeout(deadline)
             .referer(false)
             .user_agent("featherbittorrent");
         if let Some(local) = self.bound_address()? {
@@ -473,10 +550,10 @@ impl Fetcher {
     }
 
     /// The reason a request failed, in one phrase: a refusal of this module's as it was worded, a
-    /// timeout as the deadline, otherwise what failed and the innermost cause, with the proxy's login
-    /// taken out. The error's URL is removed before any of its text is read, so a token in the query
-    /// never reaches the reason.
-    fn reason(&self, error: reqwest::Error) -> String {
+    /// timeout as the deadline the request was given, otherwise what failed and the innermost cause,
+    /// with the proxy's login taken out. The error's URL is removed before any of its text is read,
+    /// so a token in the query never reaches the reason.
+    fn reason(&self, error: reqwest::Error, deadline: Duration) -> String {
         let error = error.without_url();
         let mut cause: Option<&(dyn StdError + 'static)> = Some(&error);
         let mut innermost = String::new();
@@ -488,7 +565,7 @@ impl Fetcher {
             cause = current.source();
         }
         if error.is_timeout() {
-            return format!("it took longer than {} seconds", FETCH_DEADLINE.as_secs());
+            return format!("it took longer than {} seconds", deadline.as_secs());
         }
         if let Some(proxy) = &self.network.proxy {
             for secret in [proxy.username.as_deref(), proxy.password.as_deref()]
@@ -509,8 +586,8 @@ impl Fetcher {
     }
 }
 
-fn too_large() -> String {
-    format!("it is larger than {} MiB", MAX_SOURCE_BYTES / (1024 * 1024))
+fn too_large(max_bytes: u64) -> String {
+    format!("it is larger than {} MiB", max_bytes / (1024 * 1024))
 }
 
 /// A host without one surrounding pair of brackets.
@@ -572,6 +649,9 @@ fn escape_percent(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn ip(text: &str) -> IpAddr {
@@ -661,6 +741,7 @@ mod tests {
                 offline: false,
                 proxy_host: None,
                 family: None,
+                https_only: false,
             },
         }
     }
@@ -713,6 +794,7 @@ mod tests {
             offline: false,
             proxy_host: None,
             family: Some(Family::V4),
+            https_only: false,
         };
         assert!(rules.answer(ip("1.1.1.1")));
         assert!(!rules.answer(ip("2606:4700::1111")));
@@ -727,6 +809,7 @@ mod tests {
             offline: false,
             proxy_host: None,
             family: None,
+            https_only: false,
         };
         for bad in [
             "ftp://lists.example/list",
@@ -867,7 +950,7 @@ mod tests {
                 }),
                 ..Network::default()
             });
-            let rules = fetcher.rules().expect("usable rules");
+            let rules = fetcher.rules(false).expect("usable rules");
             let resolver = Judged {
                 lookup: Arc::new(Rebinding(AtomicUsize::new(1))),
                 rules,
@@ -892,5 +975,176 @@ mod tests {
             ..Network::default()
         });
         assert_eq!(fetcher.bound_address(), Ok(Some(ip("192.0.2.1"))));
+    }
+
+    /// A small loopback web server on `127.0.0.1:0`: reads one request, records the headers it was
+    /// given, and answers `200` with one fixed body. It counts the connections it accepted, so "no
+    /// connection was made" is a count of zero.
+    struct SmallServer {
+        addr: SocketAddr,
+        accepted: Arc<AtomicUsize>,
+        headers: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl SmallServer {
+        fn start(body: Vec<u8>) -> SmallServer {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+            let addr = listener.local_addr().expect("its address");
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let headers = Arc::new(Mutex::new(Vec::new()));
+            let (count, seen) = (Arc::clone(&accepted), Arc::clone(&headers));
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { continue };
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let seen = Arc::clone(&seen);
+                    let body = body.clone();
+                    std::thread::spawn(move || serve_one(stream, &body, &seen));
+                }
+            });
+            SmallServer {
+                addr,
+                accepted,
+                headers,
+            }
+        }
+
+        fn url(&self, path: &str) -> Url {
+            format!("http://{}{path}", self.addr)
+                .parse()
+                .expect("a url")
+        }
+
+        fn accepted(&self) -> usize {
+            self.accepted.load(Ordering::SeqCst)
+        }
+
+        /// The request headers the server read, lower-cased the way HTTP/1.1 names arrive.
+        fn headers(&self) -> Vec<(String, String)> {
+            self.headers.lock().expect("the header log").clone()
+        }
+    }
+
+    fn serve_one(stream: TcpStream, body: &[u8], headers: &Mutex<Vec<(String, String)>>) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() {
+            return;
+        }
+        let mut seen = Vec::new();
+        loop {
+            let mut header = String::new();
+            match reader.read_line(&mut header) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if header == "\r\n" || header == "\n" => break,
+                Ok(_) => {
+                    if let Some((name, value)) = header.trim_end().split_once(':') {
+                        seen.push((name.trim().to_lowercase(), value.trim().to_owned()));
+                    }
+                }
+            }
+        }
+        headers.lock().expect("the header log").extend(seen);
+        let mut stream = reader.into_inner();
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(body);
+        let _ = stream.flush();
+    }
+
+    /// A loopback port with nothing listening on it.
+    fn closed_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let port = listener.local_addr().expect("its address").port();
+        drop(listener);
+        port
+    }
+
+    /// One MiB and one byte: over a small request's cap, well under the blocklist's 64 MiB.
+    fn over_a_small_cap() -> Vec<u8> {
+        vec![b'#'; 1024 * 1024 + 1]
+    }
+
+    /// The headers of a small request arrive as they were given, over the plain `http` loopback
+    /// address the test allowed (`https_only` keeps it working).
+    #[tokio::test]
+    async fn a_small_fetch_sends_its_headers() {
+        let server = SmallServer::start(b"{}".to_vec());
+        let limits = Limits {
+            headers: vec![
+                ("User-Agent", "featherbittorrent/9.9.9".to_owned()),
+                ("Accept", "application/vnd.github+json".to_owned()),
+            ],
+            max_bytes: 1024 * 1024,
+            deadline: Duration::from_secs(10),
+            https_only: true,
+        };
+        let fetched = Fetcher::new(Network::default())
+            .allowing(server.addr)
+            .fetch_with(&server.url("/latest"), &limits)
+            .await;
+        assert_eq!(fetched, Ok(b"{}".to_vec()));
+        let headers = server.headers();
+        assert!(
+            headers.contains(&(
+                "user-agent".to_owned(),
+                "featherbittorrent/9.9.9".to_owned()
+            )),
+            "the headers arrive as given: {headers:?}"
+        );
+        assert!(
+            headers.contains(&(
+                "accept".to_owned(),
+                "application/vnd.github+json".to_owned()
+            )),
+            "the headers arrive as given: {headers:?}"
+        );
+    }
+
+    /// A body over the request's own cap is refused although the blocklist cap would allow it.
+    #[tokio::test]
+    async fn a_small_fetch_is_refused_over_its_cap() {
+        let server = SmallServer::start(over_a_small_cap());
+        let limits = Limits {
+            headers: Vec::new(),
+            max_bytes: 1024 * 1024,
+            deadline: Duration::from_secs(10),
+            https_only: true,
+        };
+        let fetched = Fetcher::new(Network::default())
+            .allowing(server.addr)
+            .fetch_with(&server.url("/latest"), &limits)
+            .await;
+        assert_eq!(
+            fetched,
+            Err("it is larger than 1 MiB".to_owned()),
+            "the cap is the request's own, not the blocklist's"
+        );
+    }
+
+    /// Under `https_only`, an `http:` address that is not the one a test allowed is refused before any
+    /// connection is made.
+    #[tokio::test]
+    async fn a_small_fetch_refuses_plain_http_when_https_only() {
+        let server = SmallServer::start(b"{}".to_vec());
+        let limits = Limits {
+            headers: Vec::new(),
+            max_bytes: 1024 * 1024,
+            deadline: Duration::from_secs(10),
+            https_only: true,
+        };
+        let elsewhere = format!("http://127.0.0.1:{}/latest", closed_port())
+            .parse()
+            .expect("a url");
+        let fetched = Fetcher::new(Network::default())
+            .allowing(server.addr)
+            .fetch_with(&elsewhere, &limits)
+            .await;
+        assert_eq!(
+            fetched,
+            Err("the address is not an https one".to_owned()),
+            "the refusal is the scheme's, not the address's"
+        );
+        assert_eq!(server.accepted(), 0, "no connection was made");
     }
 }

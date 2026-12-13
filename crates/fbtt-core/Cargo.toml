@@ -54,6 +54,9 @@ reqwest = { workspace = true, features = ["rustls-tls", "json", "stream", "socks
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
+# The update check's version comparison: a release's `tag_name` and the running version are parsed
+# as semver, so `0.10.0` is newer than `0.9.9`. Already in the lock, so this adds no versions.
+semver.workspace = true
 # The blocklist fetch tells a literal address in a web address (and in every redirect) from a name with
 # `Url::host()`, the same parser reqwest dials with. Already in the tree through reqwest.
 url.workspace = true
