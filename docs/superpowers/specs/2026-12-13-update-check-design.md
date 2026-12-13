@@ -67,8 +67,10 @@ person answers or changes the switch.
 }
 ```
 
-A server from before this section answers without `updates`. Every surface must then show no question,
-no section and no dot (the view's field is optional, not defaulted to "never answered").
+A server from before this section answers without `updates`. Every surface must then show no question
+and no dot (the view's field is optional, not defaulted to "never answered"). The web UI's `Updates`
+section is listed like its neighbours and says the server is too old; the terminal client does not
+list it.
 
 `PUT /api/v1/settings/updates` with `{ "check": true }` or `{ "check": false }`: same rules as the other
 section routes (auth, CSRF for browsers, the 8 KiB body cap, validate, write `config.yaml`, apply,
