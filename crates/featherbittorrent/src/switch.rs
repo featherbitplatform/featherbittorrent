@@ -48,7 +48,7 @@ use fbtt_core::player::{self, SystemLookup};
 use fbtt_core::ui_state::{LastUsed, RemoteTarget, UiState};
 use fbtt_core::{
     ClientMachine, Command, Config, ConfigLoad, Connection, LibraryLock, LinkState, Notice, Paths,
-    PlayTarget, PlayerConfig, Secret, Snapshot,
+    PlayTarget, PlayerConfig, Secret, SettingsCommand, Snapshot,
 };
 use fbtt_tui::graphics::place::{AfterDraw, LogoView, Placement, Placer, PreparedLogos};
 use fbtt_tui::{Action, ConnectRequest, ConnectTarget, Modal, Model, format, theme, view};
@@ -1137,11 +1137,22 @@ fn adopt(backend: &Backend, model: &mut Model, snap: &mut Arc<Snapshot>) {
     model.sync_selection(snap);
 }
 
-/// Tells `backend` what the screen is looking at. Its own loop only sends a watch when the selection moves,
-/// and this backend has never driven this screen: without this the detail pane stays empty until something is
-/// pressed, which is not what the person is looking at. A full queue drops it, and the next change sends again.
+/// Points `backend` at this screen: tells it what is being looked at, and asks for its settings. Its own
+/// loop only sends a watch when the selection moves, and this backend has never driven this screen: without
+/// this the detail pane stays empty until something is pressed, which is not what the person is looking at.
+///
+/// The settings load goes out here because a backend answers `NotLoaded` until one reaches it, and the
+/// screen's own `S` - which opens Settings and sends a load - is its only other sender. Without this the
+/// update question and the header marker wait on a local library for the person to open Settings once; a
+/// connection reads its settings once on connecting already, and this is one more read of the same answer.
+/// This is the one shared place both paths go through: start-up (`run.rs`) and a switch
+/// ([`switch_onward`]) both hand their new backend here, and both sends are the non-blocking ones the
+/// runtime uses for the model's commands - a full queue drops them, and the next change sends again.
 pub fn start_watching(backend: &Backend, model: &Model) {
     let _ = backend.commands().send(Command::Watch(model.watch()));
+    let _ = backend
+        .commands()
+        .send(Command::Settings(SettingsCommand::Load));
 }
 
 /// Whether this snapshot says a connection signed in: the header's `Connected`, which is the first thing
@@ -1590,7 +1601,7 @@ mod tests {
     use super::{
         Login, Mark, PrepareAction, ResizeAction, Screen, Switched, Work, cell_size_changed,
         could_not_save, forget, local_config, on_prepared, on_resize, play_file, remembered_ui,
-        settle, stored_password_refused, switch_onward,
+        settle, start_watching, stored_password_refused, switch_onward,
     };
     use crate::backend::{Backend, BackendKind};
     use crate::fake_store::FakeStore;
@@ -1598,13 +1609,15 @@ mod tests {
     use fbtt_core::scratch::ScratchDir;
     use fbtt_core::ui_state::{LastUsed, LoginMethod, RemoteTarget, UiState};
     use fbtt_core::{
-        Config, LibraryLock, Notice, Paths, PlaySource, PlayTarget, PlayerConfig, Secret,
+        Config, LibraryLock, LocalBackend, Notice, Paths, PlaySource, PlayTarget, PlayerConfig,
+        Secret, SettingsState,
     };
     use fbtt_tui::{ConnectRequest, ConnectTarget, Model, SecretInput};
     use std::fs;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tokio::runtime::Handle;
     use tokio::sync::mpsc;
     use zeroize::Zeroizing;
@@ -1985,6 +1998,53 @@ mod tests {
             fake.kept(account).as_deref(),
             Some("hunter2"),
             "what was asked for last is what the keychain holds"
+        );
+    }
+
+    /// The settings load at start without a key: a local engine answers `NotLoaded` until a load reaches
+    /// it, and the screen's own `S` is its only other sender, so without the runtime's start asking for the
+    /// settings the update question and the header marker would wait for the person to open Settings once.
+    /// The start path is `start_watching` - the one shared place start-up and a switch both send to a
+    /// backend that has just started driving this screen - and this drives it with no key at all, on a
+    /// scratch library with the engine's own switches off and the session on loopback.
+    #[tokio::test]
+    async fn the_settings_load_at_start_without_a_key() {
+        let (_dir, paths) = scratch_library("settings_load_at_start");
+        let config = Config::default_for(&paths);
+        let mut settings = config.settings_before_proxy();
+        settings.listen_addrs = vec!["127.0.0.1:0".parse().expect("a loopback address")];
+        settings.dht_enabled = false;
+        settings.enable_lsd = false;
+        settings.enable_upnp = false;
+        settings.enable_natpmp = false;
+        let lock = LibraryLock::acquire(&paths.lock_file()).expect("a scratch library is free");
+        let (client, task) = LocalBackend::start_with(settings, config, &paths, lock)
+            .await
+            .expect("the engine starts");
+        let backend = Backend::from_parts(client.split(), Some(task));
+
+        let model = Model::new();
+        start_watching(&backend, &model);
+
+        let (parts, _task) = backend.into_parts();
+        let mut snapshots = parts.snapshots.clone();
+        let loaded = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                snapshots
+                    .changed()
+                    .await
+                    .expect("the backend keeps publishing");
+                let snap = snapshots.borrow_and_update().clone();
+                if matches!(snap.settings, SettingsState::Loaded(_)) {
+                    return snap;
+                }
+            }
+        })
+        .await
+        .expect("the settings load at start without a key");
+        assert!(
+            matches!(loaded.settings, SettingsState::Loaded(_)),
+            "the settings are loaded by the time the wait answers"
         );
     }
 
