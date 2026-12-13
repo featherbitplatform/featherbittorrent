@@ -310,6 +310,17 @@ mod tests {
                 "{link} is not a plain release page"
             );
         }
+        // A character the parser percent-encodes is kept as the encoded form, never the raw text:
+        // the raw character does not travel, which is what keeping the parsed form buys.
+        let encoded = "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.0.0\u{200b}";
+        let body = format!(r#"{{"tag_name":"v9.0.0","html_url":"{encoded}"}}"#);
+        let found = parse_release(body.as_bytes(), "1.0.0").expect("an answer");
+        let kept = found.map(|found| found.url);
+        assert_eq!(
+            kept,
+            Some("https://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.0.0%E2%80%8B".to_owned()),
+            "an encoded character comes back encoded, never raw: {kept:?}"
+        );
         // No `html_url` at all is the same answer.
         let found = parse_release(br#"{"tag_name":"v9.0.0"}"#, "1.0.0").expect("an answer");
         assert_eq!(
