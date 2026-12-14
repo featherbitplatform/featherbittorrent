@@ -47,6 +47,7 @@ fn view(editable: bool) -> SettingsView {
         connection: fbtt_core::ConnectionView::default(),
         privacy: fbtt_core::PrivacyView::default(),
         advanced: fbtt_core::AdvancedView::default(),
+        updates: None,
     }
 }
 
@@ -4709,4 +4710,296 @@ fn every_key_description_starts_in_lower_case() {
             "{key}: {action:?} starts with a capital"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Updates section: the switch, the running version, and the notice with the release address.
+
+/// The library with the settings loaded carrying `updates`.
+fn with_updates(updates: Option<fbtt_core::UpdatesView>) -> Snapshot {
+    let mut snap = loaded(false);
+    if let SettingsState::Loaded(view) = &mut snap.settings {
+        view.updates = updates;
+    }
+    snap
+}
+
+fn updates_change(actions: &[Action]) -> fbtt_core::UpdatesChange {
+    match actions {
+        [
+            Action::Command(Command::Settings(SettingsCommand::Save(SettingsChange::Updates(
+                change,
+            )))),
+        ] => *change,
+        other => panic!("expected one updates save, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_updates_section_toggles_and_saves() {
+    let snap = with_updates(Some(updates_view(Some(false), None)));
+    let mut model = open_at(&snap, 7, "Check for updates automatically");
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("Check for updates automatically"),
+        "the section does not show the switch:\n{text}"
+    );
+    assert!(
+        text.contains("[ ]"),
+        "the switch does not show off:\n{text}"
+    );
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(
+        text.contains(&format!("Version {version}")),
+        "the section does not show the running version:\n{text}"
+    );
+    assert!(
+        text.contains("Asks GitHub once a day for a newer version; nothing is downloaded"),
+        "the section does not explain the switch:\n{text}"
+    );
+    // Space on the switch row toggles it, and the save sends what it shows.
+    press(&mut model, &snap, KeyCode::Char(' '));
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("[x]"),
+        "Space did not toggle the switch:\n{text}"
+    );
+    let actions = model.handle_key(ctrl_s(), &snap);
+    assert_eq!(
+        updates_change(&actions),
+        fbtt_core::UpdatesChange { check: true },
+        "the save did not send the toggled switch"
+    );
+
+    // Enter on the switch toggles it too, and the section's own Save row sends the section.
+    let mut model = open_at(&snap, 7, "Check for updates automatically");
+    press(&mut model, &snap, KeyCode::Enter);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("[x]"),
+        "Enter did not toggle the switch:\n{text}"
+    );
+    down(&mut model, &snap, 1);
+    let actions = press(&mut model, &snap, KeyCode::Enter);
+    assert_eq!(
+        updates_change(&actions),
+        fbtt_core::UpdatesChange { check: true },
+        "the Save row did not send the section"
+    );
+
+    // A view that carries no version shows no `Version` line at all, rather than one with
+    // nothing after it.
+    let no_version = with_updates(Some(fbtt_core::UpdatesView {
+        check: Some(false),
+        version: String::new(),
+        available: None,
+    }));
+    let model = open_at(&no_version, 7, "Check for updates automatically");
+    let text = Screen::new(&model, &no_version, 120, 40).text();
+    assert!(
+        !text.contains("Version"),
+        "an empty version still shows a Version line:\n{text}"
+    );
+}
+
+#[test]
+fn the_updates_section_is_hidden_for_an_older_server() {
+    let snap = with_updates(None);
+    let mut model = open(&snap);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(text.contains("Advanced"), "Advanced is not listed:\n{text}");
+    assert!(
+        !text.contains("Updates"),
+        "the older server lists the Updates section:\n{text}"
+    );
+    // Down walks the visible list and stops at the last of it: the hidden section is not below.
+    down(&mut model, &snap, 7);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("> Advanced"),
+        "Down walked off the list:\n{text}"
+    );
+    // And the section is not there to open either.
+    press(&mut model, &snap, KeyCode::Tab);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        !text.contains("Check for updates automatically"),
+        "the hidden section opened:\n{text}"
+    );
+}
+
+#[test]
+fn the_section_shows_a_found_update_display_safe() {
+    // A server's version and address are remote text: control and format characters gone and
+    // runs of spaces collapsed before they are drawn, the way every other remote string on this
+    // screen is. Each of the three lines carries its own marker, so dropping the call from any
+    // one of them fails here.
+    let updates = fbtt_core::UpdatesView {
+        check: Some(true),
+        version: "\u{202e}0.5.8   EVIL".to_string(),
+        available: Some(fbtt_core::Available {
+            version: "0.6.0\u{7} FOUND   UPDATE".to_string(),
+            url: "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0\u{202e} TAIL   END"
+                .to_string(),
+        }),
+    };
+    let snap = with_updates(Some(updates));
+    let model = open_at(&snap, 7, "Check for updates automatically");
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    // Each of the three lines carries its own marker and its own message, so a mutation that
+    // drops the call from one line names that line.
+    assert!(
+        text.contains("Version 0.5.8 EVIL"),
+        "the running version was not drawn safely:\n{text}"
+    );
+    assert!(
+        text.contains("Version 0.6.0 FOUND UPDATE is available."),
+        "the available version was not drawn safely:\n{text}"
+    );
+    assert!(
+        text.contains(
+            "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0 TAIL END"
+        ),
+        "the release address was not drawn safely:\n{text}"
+    );
+    assert!(
+        !text.contains('\u{202e}') && !text.contains('\u{7}'),
+        "a control or format character reached the screen:\n{text}"
+    );
+}
+
+#[test]
+fn a_too_old_updates_answer_says_so_in_place_of_the_section() {
+    let snap = with_updates(Some(updates_view(Some(false), None)));
+    let mut model = open_at(&snap, 7, "Check for updates automatically");
+    press(&mut model, &snap, KeyCode::Char(' '));
+    let _ = model.handle_key(ctrl_s(), &snap);
+    let _ = model.push_notice(Notice::Error(TOO_OLD.to_string()), Instant::now());
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(text.contains(TOO_OLD), "{text}");
+    assert!(
+        !text.contains("Check for updates automatically"),
+        "the too-old section still shows its fields:\n{text}"
+    );
+    assert!(!is_dirty(&mut model, &snap), "a too-old section is dirty");
+}
+
+#[test]
+fn the_selection_leaves_a_section_that_went_away() {
+    // A view without the Updates section, arriving while the section is open and holding
+    // something unsaved: the section leaves the list, the selection moves to the last section
+    // the list still has, and the keys go back to the list.
+    let snap = with_updates(Some(updates_view(Some(false), None)));
+    let mut model = open_at(&snap, 7, "Check for updates automatically");
+    press(&mut model, &snap, KeyCode::Char(' '));
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(text.contains("[x]"), "the switch did not toggle:\n{text}");
+    let without = with_updates(None);
+    model.sync_selection(&without);
+    let text = Screen::new(&model, &without, 120, 40).text();
+    assert!(
+        !text.contains("Updates"),
+        "the section is still listed:\n{text}"
+    );
+    assert!(
+        text.contains("> Advanced"),
+        "the selection did not leave the section that went away:\n{text}"
+    );
+    // The view that carries the section again - the same one the run started on, switch off -
+    // brings it back drawn off, and the screen holds nothing unsaved: the hidden form's toggle
+    // was thrown away when the section went away, and a dirty form is left alone by `fill`, so
+    // the stale toggle would come back with the section.
+    model.sync_selection(&snap);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Tab);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("Check for updates automatically"),
+        "the section did not come back:\n{text}"
+    );
+    assert!(
+        text.contains("[ ]"),
+        "the hidden form kept its unsaved toggle:\n{text}"
+    );
+    assert!(
+        !is_dirty(&mut model, &snap),
+        "the screen still holds something unsaved"
+    );
+
+    // A server that turns out to have no settings routes at all does the same.
+    let mut model = open_at(&snap, 7, "Check for updates automatically");
+    press(&mut model, &snap, KeyCode::Char(' '));
+    let mut unsupported = library();
+    unsupported.settings = SettingsState::Unsupported;
+    model.sync_selection(&unsupported);
+    let text = Screen::new(&model, &unsupported, 120, 40).text();
+    assert!(
+        !text.contains("Updates"),
+        "the section is still listed on a server with no settings routes:\n{text}"
+    );
+    assert!(
+        text.contains("> Advanced"),
+        "the selection did not leave the section on a server with no settings routes:\n{text}"
+    );
+    model.sync_selection(&snap);
+    press(&mut model, &snap, KeyCode::Down);
+    press(&mut model, &snap, KeyCode::Tab);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("[ ]"),
+        "the hidden form kept its unsaved toggle:\n{text}"
+    );
+    assert!(
+        !is_dirty(&mut model, &snap),
+        "the screen still holds something unsaved"
+    );
+}
+
+#[test]
+fn the_toggled_updates_switch_is_an_unsaved_change() {
+    let snap = with_updates(Some(updates_view(Some(false), None)));
+    let mut model = open_at(&snap, 7, "Check for updates automatically");
+    press(&mut model, &snap, KeyCode::Char(' '));
+    // Esc asks instead of leaving: the toggled switch is an unsaved change like any other
+    // section's, and the question names the section it is about.
+    assert!(press(&mut model, &snap, KeyCode::Esc).is_empty());
+    assert!(model.settings.is_some(), "Esc left with unsaved changes");
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("You have unsaved changes in Updates."),
+        "the unsaved-changes question does not cover the switch:\n{text}"
+    );
+    // And `d` throws the toggle away and goes back to the torrents.
+    assert!(model.handle_key(letter('d'), &snap).is_empty());
+    assert!(model.settings.is_none());
+}
+
+#[test]
+fn the_unsaved_question_goes_with_the_section() {
+    let snap = with_updates(Some(updates_view(Some(false), None)));
+    let mut model = open_at(&snap, 7, "Check for updates automatically");
+    press(&mut model, &snap, KeyCode::Char(' '));
+    // Esc asks about the toggled switch: the question is up while the section is open, and it
+    // names that section.
+    press(&mut model, &snap, KeyCode::Esc);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        text.contains("You have unsaved changes in Updates."),
+        "the unsaved-changes question is not up:\n{text}"
+    );
+    // A view without the section takes it away: the question goes with the section it asks
+    // about - the form it was asked of is clean now - and the screen is left on the list with
+    // nothing asked, so Esc leaves at once.
+    let without = with_updates(None);
+    model.sync_selection(&without);
+    let text = Screen::new(&model, &without, 120, 40).text();
+    assert!(
+        !text.contains("You have unsaved changes"),
+        "the question outlived the section it asked about:\n{text}"
+    );
+    assert!(press(&mut model, &without, KeyCode::Esc).is_empty());
+    assert!(
+        model.settings.is_none(),
+        "Esc did not leave the settings screen"
+    );
 }

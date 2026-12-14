@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use crate::config::{AltSpeedConfig, Limits, PlayerConfig, PrivacyConfig, SeedingConfig};
 use crate::proxy::ProxyHealth;
 use crate::settings::{
-    AdvancedChange, ConnectionChange, DownloadsChange, ProxyChange, SettingsView,
+    AdvancedChange, ConnectionChange, DownloadsChange, ProxyChange, SettingsView, UpdatesChange,
 };
 
 /// Commands the backend queues before [`Client::send`] starts refusing them. It
@@ -417,6 +417,10 @@ pub enum SettingsChange {
     /// The Advanced section: the disk cache size, the recheck on completion and pre-allocation,
     /// applied to the running engine at once.
     Advanced(AdvancedChange),
+    /// The update check's switch: on, this engine asks GitHub once a day for a newer version and
+    /// says so in the settings; off, the schedule stops and a known update is forgotten. Nothing
+    /// is downloaded or installed either way.
+    Updates(UpdatesChange),
 }
 
 /// What a snapshot knows about the settings.

@@ -278,6 +278,7 @@ impl Backend {
                     | SettingsChange::Connection(_)
                     | SettingsChange::Privacy(_)
                     | SettingsChange::Advanced(_)
+                    | SettingsChange::Updates(_)
             )
         );
         // A seeding section that is not a section the app may write is refused before the request is
@@ -374,6 +375,12 @@ impl Backend {
             SettingsCommand::Save(SettingsChange::Advanced(change)) => {
                 self.api.put_json("/api/v1/settings/advanced", &change)
             }
+            // The Updates section, in the server's own shape: the switch. A server from before this
+            // route answers `404`, which the guard above keeps from marking the whole settings
+            // state unsupported.
+            SettingsCommand::Save(SettingsChange::Updates(change)) => {
+                self.api.put_json("/api/v1/settings/updates", &change)
+            }
         };
         match self.api.json::<map::SettingsDto>(request).await {
             Ok(dto) => {
@@ -453,6 +460,11 @@ impl Backend {
         // current on such a server (see [`Self::poll_alt_speed`]).
         self.alt_speed_known = dto.alt_speed.is_some();
         view.alt_speed = dto.alt_speed.unwrap_or_default();
+        // The Updates section is the server's answer about its own check, and remote input like
+        // any other: the link is checked against the releases prefix and each version is printed
+        // from its parsed value, an unparseable one dropping the notice (see
+        // [`crate::update::cleaned`]).
+        view.updates = view.updates.map(crate::update::cleaned);
         self.default_dir = view.downloads.default_dir.clone();
         self.settings = SettingsState::Loaded(view);
     }

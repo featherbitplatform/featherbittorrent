@@ -252,3 +252,61 @@ pub fn model_of(snap: &Snapshot) -> Model {
     model.sync_selection(snap);
     model
 }
+
+/// The Updates section as a server's answer spells it: the switch, and a known update. `check`
+/// is `None` for never answered; `available` is the newer release's version and page, or `None`
+/// for nothing newer is known. The running version is the workspace's own.
+pub fn updates_view(
+    check: Option<bool>,
+    available: Option<(&str, &str)>,
+) -> fbtt_core::UpdatesView {
+    fbtt_core::UpdatesView {
+        check,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        available: available.map(|(version, url)| fbtt_core::Available {
+            version: version.to_string(),
+            url: url.to_string(),
+        }),
+    }
+}
+
+/// A whole settings view: every section at the defaults the tests in this crate use, with the
+/// Updates section as given. `None` for `updates` is a server from before the section.
+pub fn settings_view(updates: Option<fbtt_core::UpdatesView>) -> fbtt_core::SettingsView {
+    fbtt_core::SettingsView {
+        speed: fbtt_core::LiveLimits {
+            download_kib: 0,
+            upload_kib: 0,
+            active_downloads: None,
+            active_seeds: None,
+            active_total: None,
+        },
+        downloads: fbtt_core::DownloadsView {
+            default_dir: PathBuf::from("/downloads"),
+            unfinished_dir: None,
+            start_paused: false,
+            watch_dir: None,
+            on_complete: fbtt_core::OnCompleteView {
+                program: None,
+                editable: false,
+            },
+            watch_problem: None,
+            on_complete_problem: None,
+        },
+        proxy: fbtt_core::ProxyView::default(),
+        alt_speed: fbtt_core::AltSpeedConfig::default(),
+        seeding: fbtt_core::SeedingConfig::default(),
+        connection: fbtt_core::ConnectionView::default(),
+        privacy: fbtt_core::PrivacyView::default(),
+        advanced: fbtt_core::AdvancedView::default(),
+        updates,
+    }
+}
+
+/// The library with the settings loaded carrying `updates`: what the update question opens on,
+/// what the header's marker reads, and what the Updates section draws.
+pub fn settings_of(updates: Option<fbtt_core::UpdatesView>) -> Snapshot {
+    let mut snap = library();
+    snap.settings = fbtt_core::SettingsState::Loaded(settings_view(updates));
+    snap
+}

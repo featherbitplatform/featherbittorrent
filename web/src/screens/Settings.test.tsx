@@ -146,6 +146,22 @@ it('leaving_advanced_with_unsaved_changes_asks', async () => {
   await waitFor(() => expect((screen.getByLabelText('Disk cache MiB') as HTMLInputElement).value).toBe('32'))
 })
 
+it('a_remembered_updates_section_opens', async () => {
+  // A person who left Settings on Updates opens it again: the section is listed on every server
+  // (it says the server is too old when there is none), so the memory resolves.
+  const { client } = fakeClient()
+  const updates = { check: false, version: '0.5.8', available: null }
+  ;(client as unknown as { settings: () => Promise<unknown> }).settings = () =>
+    Promise.resolve({ speed: { ...SPEED }, downloads: {}, updates })
+  window.localStorage.setItem(LAST_SECTION_KEY, 'updates')
+  render(<Settings client={client} onBack={vi.fn()} />)
+  expect(
+    screen.queryByRole('heading', { name: 'Updates', level: 2 }),
+    'the remembered Updates section did not open',
+  ).toBeTruthy()
+  expect(await screen.findByLabelText('Check for updates automatically')).toBeTruthy()
+})
+
 it('arrow_keys_move_and_focus_the_heading', async () => {
   await open()
   const speed = within(list()).getByRole('button', { name: 'Speed' })

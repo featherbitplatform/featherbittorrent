@@ -54,6 +54,9 @@ reqwest = { workspace = true, features = ["rustls-tls", "json", "stream", "socks
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
+# The update check's version comparison: a release's `tag_name` and the running version are parsed
+# as semver, so `0.10.0` is newer than `0.9.9`. Already in the lock, so this adds no versions.
+semver.workspace = true
 # The blocklist fetch tells a literal address in a web address (and in every redirect) from a name with
 # `Url::host()`, the same parser reqwest dials with. Already in the tree through reqwest.
 url.workspace = true
@@ -87,8 +90,9 @@ tokio = { workspace = true, features = ["macros", "net", "process", "rt", "sync"
 [dev-dependencies]
 # `#[tokio::test]`, and a runtime with worker threads: each test runs two live
 # sessions, and a blocking call in one should not stall the other's timers. `time` is
-# for the waits a player test has to keep (`tests/play.rs`).
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+# for the waits a player test has to keep (`tests/play.rs`). `test-util` is for the
+# update check's tests, which drive the checker's schedule on a paused clock.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
 # The streaming tests' client: plain http to loopback, which needs no TLS and
 # speaks HTTP/1.1, so the workspace's default-features-off reqwest is enough.
 reqwest.workspace = true
@@ -175,4 +179,12 @@ required-features = ["test-support"]
 # `fbtt-fake-player`, so it needs `test-support` too.
 [[test]]
 name = "advanced"
+required-features = ["test-support"]
+
+# The update check on a local library: the switch a save writes, the view that carries it, and a
+# loopback stand-in for GitHub so a found update reaches the snapshot. It starts backends with
+# `LocalBackend::start_for_test_with_options` and points the checker at the loopback server through
+# the options' test fields, so it needs `test-support` too.
+[[test]]
+name = "updates"
 required-features = ["test-support"]

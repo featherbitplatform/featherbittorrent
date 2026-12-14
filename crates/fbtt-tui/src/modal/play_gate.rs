@@ -58,8 +58,9 @@ fn cut(name: &str) -> String {
 /// `text` broken into lines of at most `width` characters, at word boundaries and never inside a
 /// word: a word longer than the width gets a line of its own rather than being split. Only spaces
 /// are dropped, and each one that survives becomes the single space the copy is written with, so
-/// the lines joined by a space are `text` again.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+/// the lines joined by a space are `text` again. Shared with the update question, which wraps its
+/// copy the same way: a question box does not wrap on its own, so every question wraps here.
+pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     if width == 0 {
         return vec![text.to_string()];
     }

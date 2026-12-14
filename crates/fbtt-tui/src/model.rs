@@ -10,10 +10,13 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::KeyEvent;
-use fbtt_core::{Command, DetailTab, Notice, RowState, Snapshot, TorrentId, TorrentRow};
+use fbtt_core::{
+    Command, Connection, DetailTab, Notice, RowState, SettingsState, Snapshot, TorrentId,
+    TorrentRow,
+};
 
 use crate::keys;
-use crate::modal::{ConnectRequest, ConnectTarget, Modal};
+use crate::modal::{Choice, ConnectRequest, ConnectTarget, Modal};
 use crate::settings::SettingsScreen;
 use fbtt_core::ui_state::RemoteTarget;
 
@@ -146,6 +149,49 @@ pub struct Model {
     /// changing one thing about a server does not mean typing all of it again. The address and the method
     /// only: what a person typed into a password field stays in that field.
     last_target: Option<RemoteTarget>,
+    /// The connection the update question has opened on, remembered by its identity - the
+    /// backend, not the link's state, which moves while a run goes on (see
+    /// [`backend_identity`]). The design asks every surface once per server, so this is not a
+    /// plain "asked" flag: a different backend is asked once too, and the one it was asked on is
+    /// never asked again, whatever its link does - a refused save, whose snapshot still says
+    /// never answered, and an answer through the Settings section do not reopen it. See
+    /// [`maybe_open_update_question`](Self::maybe_open_update_question).
+    update_question_asked_on: Option<Connection>,
+}
+
+/// What tells one backend from another on this screen: the engine in this process, or a server
+/// by its name, its link's encryption and this client's sign-in. See [`backend_identity`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BackendIdentity {
+    /// The engine in this process.
+    Local,
+    /// A server reached over the network, named by what identifies it.
+    Remote {
+        /// What the server calls itself.
+        name: String,
+        /// Whether the link to it is encrypted.
+        secure: bool,
+        /// How this client signs in, fit to draw.
+        auth: String,
+    },
+}
+
+/// The backend a connection points at: `Local` is the engine in this process; a `Remote` is the
+/// server's name, its link's encryption and this client's sign-in. The link's state - connecting,
+/// held, lost with its retry counter - is not part of it: the same server at another link state
+/// is the same backend, and the update question is asked once on it whatever the link does
+/// meanwhile.
+fn backend_identity(connection: &Connection) -> BackendIdentity {
+    match connection {
+        Connection::Local => BackendIdentity::Local,
+        Connection::Remote {
+            name, secure, auth, ..
+        } => BackendIdentity::Remote {
+            name: name.clone(),
+            secure: *secure,
+            auth: auth.clone(),
+        },
+    }
 }
 
 impl Model {
@@ -167,6 +213,7 @@ impl Model {
             index_hint: 0,
             notice: None,
             last_target: None,
+            update_question_asked_on: None,
         }
     }
 
@@ -181,6 +228,10 @@ impl Model {
     pub fn handle_key(&mut self, key: KeyEvent, snap: &Snapshot) -> Vec<Action> {
         self.sync_selection(snap);
         let actions = keys::handle(self, key, snap);
+        // A dialog this press closed hands the screen to the update question at once: the
+        // question waits for another dialog to close, and the moment one closes is the moment
+        // the question takes the screen, without waiting for the next snapshot.
+        self.maybe_open_update_question(snap);
         // A connect answer is also the prefill for the next time the screen opens. What a person just
         // chose is the best guess at what they will want to change. Choosing this library's own engine
         // leaves the remembered server where it is: somebody stepping back to the local library is most
@@ -311,6 +362,8 @@ impl Model {
                 self.settings = None;
             }
         }
+        // This snapshot may be the settings answer the update question waits for.
+        self.maybe_open_update_question(snap);
         let rows = visible_rows(self, snap);
         if let Some(at) = self.selected_index(&rows) {
             self.index_hint = at;
@@ -321,6 +374,53 @@ impl Model {
         self.index_hint = at;
         self.selected = rows.get(at).map(|row| row.id.clone());
         self.set_files_focused(false);
+    }
+
+    /// The update question's moment: a settings answer that says nobody has answered it -
+    /// `Loaded` with `updates.check` `None`, which is a server that has the section and has
+    /// never been asked - and no dialog or screen in the way. An answer without the section is a
+    /// server from before the check: no question, and nothing else either.
+    ///
+    /// Called whenever a snapshot arrives and after every press, so a dialog that closes hands
+    /// the screen to the question at once. Asked once per server: the backend it was asked on is
+    /// remembered by its identity, so a different backend is asked once too, and that one is
+    /// never asked again, whatever its link does - a refused save - whose snapshot still says
+    /// never answered - and an answer through the Settings section do not open it again.
+    fn maybe_open_update_question(&mut self, snap: &Snapshot) {
+        if self.modal.is_some() || self.settings.is_some() {
+            return;
+        }
+        // The question is asked once on this backend: the backend it was asked on is remembered
+        // by its identity - the link's state is not part of it, so the same server at another
+        // link state is not asked again - and a snapshot from another backend, the run switched
+        // or signed into a server this run never asked, is a backend of its own to ask.
+        if self
+            .update_question_asked_on
+            .as_ref()
+            .is_some_and(|asked_on| {
+                backend_identity(asked_on) == backend_identity(&snap.connection)
+            })
+        {
+            return;
+        }
+        let never_answered = match &snap.settings {
+            SettingsState::Loaded(view) => view
+                .updates
+                .as_ref()
+                .is_some_and(|updates| updates.check.is_none()),
+            _ => false,
+        };
+        if !never_answered {
+            return;
+        }
+        self.update_question_asked_on = Some(snap.connection.clone());
+        // The question's first sentence names who asks, and the model knows: the snapshot's
+        // connection is a server's, or this library's own engine.
+        let remote = matches!(snap.connection, Connection::Remote { .. });
+        self.modal = Some(Modal::UpdateQuestion {
+            remote,
+            selected: Choice::NotNow,
+        });
     }
 
     /// Selects the visible row at `index`, clamped into the list. Empty means nothing is

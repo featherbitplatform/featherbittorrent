@@ -9,11 +9,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fbtt_core::{
-    AddSource, Command, Detail, DetailTab, DeviceCommand, FilePriority, FileRow, Notice, RowState,
-    Snapshot, TorrentId,
+    AddSource, Command, Connection, Detail, DetailTab, DeviceCommand, FilePriority, FileRow,
+    LinkState, Notice, RowState, SettingsChange, SettingsCommand, SettingsState, Snapshot,
+    TorrentId, UpdatesChange,
 };
 use fbtt_tui::keys::KEYS;
-use fbtt_tui::{Action, AddForm, Modal, Model};
+use fbtt_tui::modal::Choice;
+use fbtt_tui::{Action, AddForm, Modal, Model, theme};
 use ratatui::style::Color;
 
 mod support;
@@ -1567,5 +1569,368 @@ fn play_gate_draws_remote_text_safely() {
     assert!(
         body.contains(&cut),
         "the long name was not cut to 56 characters:\n{body}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The update question: asked once a run, when the settings say nobody has answered it.
+
+/// The save the question sends: the switch on or off, and nothing else.
+fn save_updates(check: bool) -> Action {
+    Action::Command(Command::Settings(SettingsCommand::Save(
+        SettingsChange::Updates(UpdatesChange { check }),
+    )))
+}
+
+#[test]
+fn the_question_opens_once_when_never_answered() {
+    let snap = settings_of(Some(updates_view(None, None)));
+    let mut model = model_of(&snap);
+    assert!(
+        matches!(
+            model.modal,
+            Some(Modal::UpdateQuestion {
+                selected: Choice::NotNow,
+                ..
+            })
+        ),
+        "the question did not open on a never-answered server: {:?}",
+        model.modal
+    );
+    // The box says what it is asking, in this library's own words, and the first choice is the
+    // selected one.
+    let body = Screen::new(&model, &snap, 100, 30).text();
+    assert!(
+        body.contains("Check for updates?"),
+        "the box has no title:\n{body}"
+    );
+    assert!(
+        body.contains("featherbittorrent can ask GitHub once a day"),
+        "the box does not say what it is asking:\n{body}"
+    );
+    assert!(
+        body.contains("Not now"),
+        "the box does not list the first choice:\n{body}"
+    );
+
+    // Esc answers Not now, and the save goes out.
+    let actions = model.handle_key(key(KeyCode::Esc), &snap);
+    assert_eq!(
+        actions,
+        vec![save_updates(false)],
+        "Esc did not save Not now"
+    );
+    assert!(model.modal.is_none(), "the box stayed up after its answer");
+}
+
+#[test]
+fn a_refused_save_does_not_reopen_the_question() {
+    let snap = settings_of(Some(updates_view(None, None)));
+    let mut model = model_of(&snap);
+    // Esc answers Not now: the save goes out and the box comes down.
+    let actions = model.handle_key(key(KeyCode::Esc), &snap);
+    assert_eq!(actions, vec![save_updates(false)]);
+    assert!(model.modal.is_none(), "the box stayed up after its answer");
+    // The save is refused: the error notice arrives, the snapshot still says never answered,
+    // and a key is pressed. No box comes back - the question is asked once.
+    let _ = model.push_notice(
+        Notice::Error("the file would not write".to_string()),
+        Instant::now(),
+    );
+    model.sync_selection(&snap);
+    model.handle_key(letter('j'), &snap);
+    assert!(
+        model.modal.is_none(),
+        "the question came back after a refused save"
+    );
+}
+
+#[test]
+fn no_question_when_answered() {
+    for check in [Some(true), Some(false)] {
+        let snap = settings_of(Some(updates_view(check, None)));
+        let model = model_of(&snap);
+        assert!(
+            model.modal.is_none(),
+            "a server that answered was asked again: {:?}",
+            model.modal
+        );
+    }
+    // Nothing has asked yet, and a server with no settings routes, ask nothing either.
+    assert!(model_of(&library()).modal.is_none());
+    let mut unsupported = library();
+    unsupported.settings = SettingsState::Unsupported;
+    assert!(model_of(&unsupported).modal.is_none());
+}
+
+#[test]
+fn no_question_from_an_older_server() {
+    // A server from before the section answers without `updates`: no question, and no section
+    // and no marker either.
+    let snap = settings_of(None);
+    let model = model_of(&snap);
+    assert!(
+        model.modal.is_none(),
+        "an older server was asked: {:?}",
+        model.modal
+    );
+    let mut model = model_of(&snap);
+    model.handle_key(letter('S'), &snap);
+    let text = Screen::new(&model, &snap, 120, 40).text();
+    assert!(
+        !text.contains("Updates"),
+        "the older server lists the Updates section:\n{text}"
+    );
+    let text = Screen::new(&model_of(&snap), &snap, 120, 30).text();
+    assert!(
+        !text.contains("update"),
+        "the older server's header says nothing:\n{text}"
+    );
+}
+
+#[test]
+fn enter_on_check_automatically_saves_true() {
+    let snap = settings_of(Some(updates_view(None, None)));
+    let mut model = model_of(&snap);
+    // The first choice is selected at the start: Right moves to the second, and Enter confirms
+    // it.
+    model.handle_key(key(KeyCode::Right), &snap);
+    let actions = model.handle_key(key(KeyCode::Enter), &snap);
+    assert_eq!(
+        actions,
+        vec![save_updates(true)],
+        "Enter did not save the selected choice"
+    );
+    assert!(model.modal.is_none(), "the box stayed up after its answer");
+
+    // Tab moves too, and Left moves back: Enter on the first choice saves false.
+    let mut model = model_of(&snap);
+    model.handle_key(key(KeyCode::Tab), &snap);
+    model.handle_key(key(KeyCode::Left), &snap);
+    let actions = model.handle_key(key(KeyCode::Enter), &snap);
+    assert_eq!(
+        actions,
+        vec![save_updates(false)],
+        "Left did not move back to the first choice"
+    );
+}
+
+#[test]
+fn tab_left_and_right_move_the_question_selection() {
+    let snap = settings_of(Some(updates_view(None, None)));
+    let mut model = model_of(&snap);
+    // The selected choice is the inverted one, which is what says Left and Right do something
+    // here. These presses go through the model the way the binary makes them - the whole
+    // `handle_key`, not the dialog's own `on_key` alone.
+    let selected = |model: &Model, snap: &Snapshot, choice: &str| {
+        let screen = Screen::new(model, snap, 100, 30);
+        let (column, row) = screen.find(choice).expect("the choice is drawn");
+        screen.bg(column, row)
+    };
+    assert_eq!(
+        selected(&model, &snap, "Not now"),
+        theme::INK_50,
+        "the first choice is not the selected one"
+    );
+    model.handle_key(key(KeyCode::Tab), &snap);
+    assert_eq!(
+        selected(&model, &snap, "Check automatically"),
+        theme::INK_50,
+        "Tab did not move the selection"
+    );
+    model.handle_key(key(KeyCode::Left), &snap);
+    assert_eq!(
+        selected(&model, &snap, "Not now"),
+        theme::INK_50,
+        "Left did not move the selection"
+    );
+    model.handle_key(key(KeyCode::Right), &snap);
+    assert_eq!(
+        selected(&model, &snap, "Check automatically"),
+        theme::INK_50,
+        "Right did not move the selection"
+    );
+}
+
+#[test]
+fn esc_saves_false() {
+    let snap = settings_of(Some(updates_view(None, None)));
+    let mut model = model_of(&snap);
+    // Move to the second choice first: Esc still answers the first one.
+    model.handle_key(key(KeyCode::Right), &snap);
+    let actions = model.handle_key(key(KeyCode::Esc), &snap);
+    assert_eq!(
+        actions,
+        vec![save_updates(false)],
+        "Esc did not answer Not now"
+    );
+    assert!(model.modal.is_none(), "the box stayed up after its answer");
+}
+
+#[test]
+fn a_second_backend_is_asked_once_too() {
+    let local = settings_of(Some(updates_view(None, None)));
+    let mut model = model_of(&local);
+    assert!(
+        matches!(model.modal, Some(Modal::UpdateQuestion { .. })),
+        "the first backend was not asked: {:?}",
+        model.modal
+    );
+    // Answered on the local library, and the save is refused: the snapshot still says never
+    // answered, and this backend is not asked again.
+    let actions = model.handle_key(key(KeyCode::Esc), &local);
+    assert_eq!(actions, vec![save_updates(false)]);
+    assert!(model.modal.is_none(), "the box stayed up after its answer");
+    model.sync_selection(&local);
+    assert!(
+        model.modal.is_none(),
+        "the first backend was asked again: {:?}",
+        model.modal
+    );
+
+    // A second backend - a server this run never asked - is asked once too.
+    let mut server = settings_of(Some(updates_view(None, None)));
+    server.connection = Connection::Remote {
+        name: "bit.example".to_string(),
+        secure: false,
+        auth: "password".to_string(),
+        state: LinkState::Connected,
+    };
+    model.sync_selection(&server);
+    assert!(
+        matches!(model.modal, Some(Modal::UpdateQuestion { .. })),
+        "the second backend was not asked: {:?}",
+        model.modal
+    );
+    // And that backend is asked once: its answer, refused like the first, does not reopen it.
+    let actions = model.handle_key(key(KeyCode::Esc), &server);
+    assert_eq!(actions, vec![save_updates(false)]);
+    model.sync_selection(&server);
+    assert!(
+        model.modal.is_none(),
+        "the second backend was asked again: {:?}",
+        model.modal
+    );
+}
+
+#[test]
+fn a_link_state_change_does_not_ask_the_same_server_again() {
+    // A server snapshot, connected: the box opens, and Esc answers it. The answer's save is
+    // refused - every snapshot below still says never answered - and the link's state moving,
+    // lost with one retry and then another, then held again, is the same server all along.
+    let server = |state: LinkState| {
+        let mut snap = settings_of(Some(updates_view(None, None)));
+        snap.connection = Connection::Remote {
+            name: "bit.example".to_string(),
+            secure: false,
+            auth: "password".to_string(),
+            state,
+        };
+        snap
+    };
+    let mut model = model_of(&server(LinkState::Connected));
+    assert!(
+        matches!(model.modal, Some(Modal::UpdateQuestion { .. })),
+        "the server was not asked: {:?}",
+        model.modal
+    );
+    let actions = model.handle_key(key(KeyCode::Esc), &server(LinkState::Connected));
+    assert_eq!(actions, vec![save_updates(false)]);
+    for state in [
+        LinkState::Lost { retry_in_secs: 2 },
+        LinkState::Lost { retry_in_secs: 4 },
+        LinkState::Connected,
+    ] {
+        let snap = server(state);
+        model.sync_selection(&snap);
+        model.handle_key(letter('j'), &snap);
+        assert!(
+            model.modal.is_none(),
+            "the same server was asked again at {state:?}: {:?}",
+            model.modal
+        );
+    }
+}
+
+#[test]
+fn the_question_on_a_server_says_this_server() {
+    // On a server reached over the network it is the server's own engine that asks GitHub, and
+    // the question says so: the first sentence names the server, not this client.
+    let mut server = settings_of(Some(updates_view(None, None)));
+    server.connection = Connection::Remote {
+        name: "bit.example".to_string(),
+        secure: false,
+        auth: "password".to_string(),
+        state: LinkState::Connected,
+    };
+    let model = model_of(&server);
+    assert!(
+        matches!(model.modal, Some(Modal::UpdateQuestion { .. })),
+        "the question did not open on the server: {:?}",
+        model.modal
+    );
+    // The box is drawn with the server's own words: the server's engine asks GitHub, and the
+    // question says so.
+    let body = Screen::new(&model, &server, 100, 30).text();
+    assert!(
+        body.contains("This server can ask GitHub"),
+        "the question on a server does not say who asks:\n{body}"
+    );
+
+    // On the local library it is this client's own engine that asks, and the question says so.
+    let local = settings_of(Some(updates_view(None, None)));
+    let model = model_of(&local);
+    let body = Screen::new(&model, &local, 100, 30).text();
+    assert!(
+        body.contains("featherbittorrent can ask GitHub"),
+        "the question on the library does not say who asks:\n{body}"
+    );
+}
+
+#[test]
+fn the_question_waits_for_another_modal_to_close() {
+    let snap = settings_of(Some(updates_view(None, None)));
+    // Another dialog holds the screen: the question waits for it to close.
+    let mut model = Model::new();
+    model.modal = Some(Modal::Help);
+    model.sync_selection(&snap);
+    assert!(
+        matches!(model.modal, Some(Modal::Help)),
+        "the question opened over another dialog: {:?}",
+        model.modal
+    );
+    // Esc closes the help, and the question takes the screen the moment it closes.
+    model.handle_key(key(KeyCode::Esc), &snap);
+    assert!(
+        matches!(model.modal, Some(Modal::UpdateQuestion { .. })),
+        "the question did not take the screen: {:?}",
+        model.modal
+    );
+
+    // The settings screen holds it too: it is open before the answer arrives, the question
+    // waits while Settings covers the screen, and takes it the moment the screen closes.
+    let plain = library();
+    let mut model = Model::new();
+    model.handle_key(letter('S'), &plain);
+    assert!(
+        model.settings.is_some(),
+        "S did not open the settings screen"
+    );
+    model.sync_selection(&snap);
+    assert!(
+        model.settings.is_some(),
+        "Settings closed under the question"
+    );
+    assert!(
+        model.modal.is_none(),
+        "the question opened over Settings: {:?}",
+        model.modal
+    );
+    model.handle_key(key(KeyCode::Esc), &snap);
+    assert!(model.settings.is_none(), "Esc left the settings screen up");
+    assert!(
+        matches!(model.modal, Some(Modal::UpdateQuestion { .. })),
+        "the question did not take the screen after Settings closed: {:?}",
+        model.modal
     );
 }

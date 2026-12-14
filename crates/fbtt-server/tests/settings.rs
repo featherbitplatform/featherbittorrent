@@ -11,7 +11,11 @@
 //! instead of a hung test job.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -350,6 +354,67 @@ fn http() -> reqwest::Client {
         .expect("an http client")
 }
 
+/// A web server on `127.0.0.1:0` answering every request with one body, counting the connections it
+/// accepted: the stand-in GitHub the update check asks. A std thread, so the server's own timing
+/// never holds up an answer.
+struct UpdatesServer {
+    addr: SocketAddr,
+    accepted: Arc<AtomicUsize>,
+}
+
+impl UpdatesServer {
+    fn start(body: Vec<u8>) -> UpdatesServer {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let addr = listener.local_addr().expect("its address");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                count.fetch_add(1, Ordering::SeqCst);
+                let body = body.clone();
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() {
+                        return;
+                    }
+                    loop {
+                        let mut header = String::new();
+                        match reader.read_line(&mut header) {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) if header == "\r\n" || header == "\n" => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    let stream = reader.into_inner();
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                });
+            }
+        });
+        UpdatesServer { addr, accepted }
+    }
+
+    /// How many connections the server has accepted: the checker asking is the proof the switch
+    /// reached it.
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+}
+
+/// The answer the stand-in GitHub gives: a release newer than any this workspace ships at, and a
+/// plain release page as its link.
+fn newer_release() -> Vec<u8> {
+    format!(
+        r#"{{"tag_name":"v9.0.0","html_url":"{}tag/v9.0.0"}}"#,
+        fbtt_core::update::RELEASES_PREFIX
+    )
+    .into_bytes()
+}
+
 /// A `GET` with the bearer token.
 async fn get_bearer(client: &reqwest::Client, url: &str, token: &str) -> Response {
     within(client.get(url).bearer_auth(token).send())
@@ -357,11 +422,53 @@ async fn get_bearer(client: &reqwest::Client, url: &str, token: &str) -> Respons
         .expect("the server answered")
 }
 
-/// A `PUT` of `body` with the bearer token.
-async fn put_bearer(client: &reqwest::Client, url: &str, token: &str, body: Value) -> Response {
+/// A `PUT` of `body` with the bearer token: one send, the `Response` as it came. A test that WANTS the
+/// bind refusal (see [`put_bearer`]) sends the save with this.
+async fn put_bearer_once(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    body: Value,
+) -> Response {
     within(client.put(url).bearer_auth(token).json(&body).send())
         .await
         .expect("the server answered")
+}
+
+/// A `PUT` of `body` with the bearer token, sent again when the engine refuses the save because another
+/// socket took its port. Under a proxy the engine reports a peer port it does not hold, another test of
+/// this binary can be handed that port, and the save's rebuild of the engine's network then cannot bind
+/// it and is refused with `500`, the file and the keychain rolled back. The engine has no bound address
+/// left after such a refusal, so the same save sent again binds a new port and applies. Sends the save
+/// up to three times and returns the first answer that is not that refusal, or the last one when all
+/// three are. A test that WANTS the refusal uses [`put_bearer_once`].
+async fn put_bearer(client: &reqwest::Client, url: &str, token: &str, body: Value) -> Response {
+    for attempt in 1..=3 {
+        let response = put_bearer_once(client, url, token, body.clone()).await;
+        let status = response.status();
+        if status != StatusCode::INTERNAL_SERVER_ERROR {
+            return response;
+        }
+        let headers = response.headers().clone();
+        let bytes = within(response.bytes())
+            .await
+            .expect("the refusal's body")
+            .to_vec();
+        let refused = String::from_utf8_lossy(&bytes).contains("cannot bind the peer listener");
+        if !refused || attempt == 3 {
+            // The refusal's body was read to judge it, so the answer is rebuilt from what came: the
+            // same status, headers and bytes.
+            let mut rebuilt = Response::from(
+                axum::http::Response::builder()
+                    .status(status)
+                    .body(bytes)
+                    .expect("the status of the answer"),
+            );
+            rebuilt.headers_mut().extend(headers);
+            return rebuilt;
+        }
+    }
+    unreachable!("the third send answers before the loop ends")
 }
 
 /// A `POST` of `body` with the bearer token.
@@ -3209,8 +3316,19 @@ fn file_proxy(served: &Served) -> Option<ProxySetting> {
         .proxy
 }
 
-/// A `PUT /api/v1/settings/proxy` of `body`, answered as the status and the body's text, so a test can look
-/// for the password in exactly what went over the wire.
+/// A single `PUT /api/v1/settings/proxy` of `body`, answered as the status and the body's text, so a test
+/// can look for the password in exactly what went over the wire. A test that WANTS the bind refusal
+/// (see [`put_proxy`]) sends the save with this.
+async fn put_proxy_once(served: &Served, token: &str, body: Value) -> (StatusCode, String) {
+    let response =
+        put_bearer_once(&http(), &served.url("/api/v1/settings/proxy"), token, body).await;
+    let status = response.status();
+    let text = within(response.text()).await.expect("a body");
+    (status, text)
+}
+
+/// A `PUT /api/v1/settings/proxy` of `body`; the retry is [`put_bearer`]'s, and a test that wants the
+/// refusal uses [`put_proxy_once`].
 async fn put_proxy(served: &Served, token: &str, body: Value) -> (StatusCode, String) {
     let response = put_bearer(&http(), &served.url("/api/v1/settings/proxy"), token, body).await;
     let status = response.status();
@@ -3379,6 +3497,117 @@ async fn put_proxy_keep_allowed_for_a_new_user_name() {
         Some("carol"),
         "the engine logs in as the new user"
     );
+
+    served.stop().await;
+}
+
+/// A proxy save the engine refuses because another test of this binary took the peer port the engine
+/// reports under a proxy is sent again: the refusal leaves the engine without a bound address, and the
+/// save sent again binds a new port and applies.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_proxy_is_sent_again_when_another_socket_took_the_engine_port() {
+    let proxy_port = closed_port();
+    let body = || json!({"type": "socks5", "host": "127.0.0.1", "port": proxy_port, "username": "carol", "password": "keep"});
+
+    // Half one: the engine's reported port is taken, so the first save is refused.
+    let served = Served::start("settings-proxy-port-taken-once", with_proxy(proxy_port)).await;
+    served.save_config(&with_proxy(proxy_port)(served.dir.path()));
+    let token = bearer(&served).await;
+    let engine_port = served
+        .server
+        .engine_local_addrs()
+        .first()
+        .expect("the engine bound its port")
+        .port();
+    let _squatter = std::net::TcpListener::bind(("127.0.0.1", engine_port))
+        .expect("under a proxy the engine does not hold its port");
+
+    let (status, text) = put_proxy_once(&served, &token, body()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+    assert!(
+        text.contains("cannot bind the peer listener"),
+        "a taken engine port refuses the first save: {text}"
+    );
+
+    served.stop().await;
+
+    // Half two: a new server, because the refusal left the first one without an address. Its engine
+    // port is taken the same way, and the retrying helper gets the save through on a new port.
+    let served = Served::start("settings-proxy-port-taken", with_proxy(proxy_port)).await;
+    served.save_config(&with_proxy(proxy_port)(served.dir.path()));
+    let token = bearer(&served).await;
+    let engine_port = served
+        .server
+        .engine_local_addrs()
+        .first()
+        .expect("the engine bound its port")
+        .port();
+    let _squatter = std::net::TcpListener::bind(("127.0.0.1", engine_port))
+        .expect("under a proxy the engine does not hold its port");
+
+    let (status, text) = put_proxy(&served, &token, body()).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the save is sent again and applies on a new port: {text}"
+    );
+    let stored = file_proxy(&served).expect("a proxy in the file");
+    assert_eq!(stored.username.as_deref(), Some("carol"));
+    assert_eq!(
+        served.server.network_settings().proxy.username.as_deref(),
+        Some("carol"),
+        "the engine logs in as the new user on the new port"
+    );
+
+    served.stop().await;
+}
+
+/// A privacy save on a server whose engine's reported port another socket took is sent again too: the
+/// refusal is about the engine's port, not about the section being saved, so the retry reaches a save
+/// that is not a proxy save. A privacy save rebuilds the engine's network when it changes a switch in
+/// it - this one turns the DHT on - and the rebuild is what cannot bind the taken port. The server's
+/// settings are [`quiet`]'s, so the DHT the save turns on bootstraps from no node at all, as every
+/// other privacy save's does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_privacy_save_is_sent_again_when_another_socket_took_the_engine_port() {
+    let proxy_port = closed_port();
+    let fake = FakeInterfaces::new(Vec::new());
+    let served = Served::start_with_options(
+        "settings-privacy-port-taken",
+        without_watcher(&fake),
+        quiet,
+        with_proxy(proxy_port),
+    )
+    .await;
+    served.save_config(&with_proxy(proxy_port)(served.dir.path()));
+    let token = bearer(&served).await;
+    let engine_port = served
+        .server
+        .engine_local_addrs()
+        .first()
+        .expect("the engine bound its port")
+        .port();
+    let _squatter = std::net::TcpListener::bind(("127.0.0.1", engine_port))
+        .expect("under a proxy the engine does not hold its port");
+
+    let response = put_bearer(
+        &http(),
+        &served.url("/api/v1/settings/privacy"),
+        &token,
+        json!({ "dht": true, "pex": false, "lsd": false, "interface": null, "blocklist": null }),
+    )
+    .await;
+    let status = response.status();
+    let text = within(response.text()).await.expect("a body");
+    assert_eq!(status, StatusCode::OK, "the privacy save: {text}");
+    let view: Value = serde_json::from_str(&text).expect("the view");
+    assert_eq!(view["privacy"]["dht"], true, "{view}");
+    assert!(
+        served.server.network_settings().dht_enabled,
+        "the engine runs the DHT the save turned on: {:?}",
+        served.server.network_settings()
+    );
+    assert!(file_privacy(&served).dht, "the file records the save");
 
     served.stop().await;
 }
@@ -3651,7 +3880,9 @@ async fn put_proxy_failed_apply_rolls_back() {
     let squatter = std::net::TcpListener::bind(("127.0.0.1", engine_port))
         .expect("the engine let its port go under an HTTP proxy");
 
-    let response = put_bearer(
+    // The refusal is the point of the test: the save is sent once, because the retry would get the
+    // removal through on a new port (see [`put_bearer_once`]).
+    let response = put_bearer_once(
         &http(),
         &served.url("/api/v1/settings/proxy"),
         &token,
@@ -3834,7 +4065,9 @@ async fn put_proxy_failed_apply_over_a_hand_edit_shows_the_running_proxy() {
     let hand_port = closed_port();
     served.save_config(&with_proxy(hand_port)(served.dir.path()));
 
-    let response = put_bearer(
+    // The refusal is the point of the test: the save is sent once, because the retry would get the
+    // removal through on a new port (see [`put_bearer_once`]).
+    let response = put_bearer_once(
         &http(),
         &served.url("/api/v1/settings/proxy"),
         &token,
@@ -5127,4 +5360,319 @@ async fn an_engine_refusal_puts_the_advanced_settings_back() {
     let Served { dir, server, .. } = served;
     let _ = within(server.shutdown()).await;
     drop(dir);
+}
+
+/// `GET /api/v1/settings` carries the Updates section, unanswered: `check` is null, the version is
+/// the running one, and nothing is known. A server from before the section answers without it; this
+/// one has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_settings_has_the_updates_section_unanswered() {
+    let served = Served::start("settings-updates-unanswered", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+    let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+    let updates = &view["updates"];
+    assert!(updates.is_object(), "the section is there: {view}");
+    assert!(
+        updates["check"].is_null(),
+        "never answered is null, not off: {updates}"
+    );
+    assert_eq!(
+        updates["version"],
+        fbtt_core::update::running_version(),
+        "the version is the running one"
+    );
+    assert!(
+        updates["available"].is_null(),
+        "nothing is known: {updates}"
+    );
+    served.stop().await;
+}
+
+/// A PUT saves the switch and answers with the view: 200, `updates.check` in the answer, in a
+/// following GET, and in the file - both ways round.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_updates_saves_and_answers_with_the_view() {
+    let served = Served::start("settings-updates-save", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/updates"),
+        &token,
+        json!({ "check": true }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = body(response).await;
+    assert_eq!(
+        view["updates"]["check"],
+        json!(true),
+        "the answer carries the saved switch: {view}"
+    );
+    assert_eq!(
+        view["updates"]["version"],
+        fbtt_core::update::running_version(),
+        "{view}"
+    );
+
+    let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+    assert_eq!(
+        view["updates"]["check"],
+        json!(true),
+        "a following GET says so: {view}"
+    );
+
+    let file = Config::load_for_edit(&served.file())
+        .expect("the config reads back")
+        .expect("a file was written");
+    assert_eq!(file.check_updates, Some(true), "the file holds the switch");
+
+    // And off again: the same route, the same answers.
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/updates"),
+        &token,
+        json!({ "check": false }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = body(response).await;
+    assert_eq!(view["updates"]["check"], json!(false), "{view}");
+
+    let file = Config::load_for_edit(&served.file())
+        .expect("the config reads back")
+        .expect("a file was written");
+    assert_eq!(file.check_updates, Some(false), "the file holds the switch");
+
+    served.stop().await;
+}
+
+/// A body missing `check`, carrying a non-boolean one, or carrying an extra key is a badly shaped
+/// request: the status the Advanced route gives a bad body, and the file unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_updates_refuses_a_bad_body() {
+    let served = Served::start("settings-updates-bad-body", with_alice).await;
+    served.save_config(&with_alice(served.dir.path()));
+    let client = http();
+    let token = bearer(&served).await;
+    let before = bytes(&served.file());
+
+    for body in [
+        json!({}),
+        json!({ "check": "yes" }),
+        json!({ "check": true, "x": 1 }),
+    ] {
+        let response = put_bearer(
+            &client,
+            &served.url("/api/v1/settings/updates"),
+            &token,
+            body.clone(),
+        )
+        .await;
+        let (status, code, _) = error_of(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(code, "invalid_request", "{body}");
+    }
+    assert_eq!(bytes(&served.file()), before, "nothing was written");
+
+    served.stop().await;
+}
+
+/// The route needs a login: without the bearer the answer is 401 and nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_updates_needs_a_login() {
+    let served = Served::start("settings-updates-login", with_alice).await;
+    served.save_config(&with_alice(served.dir.path()));
+    let client = http();
+    let before = bytes(&served.file());
+
+    let response = within(
+        client
+            .put(served.url("/api/v1/settings/updates"))
+            .json(&json!({ "check": true }))
+            .send(),
+    )
+    .await
+    .expect("the server answered");
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "the route needs a login"
+    );
+    assert_eq!(bytes(&served.file()), before, "nothing was written");
+
+    served.stop().await;
+}
+
+/// A found update shows in the view and goes when the switch goes off: the stand-in GitHub answers
+/// a newer release, and the server's options point its checker at it - the way the blocklist tests
+/// reach a loopback server, with both test fields set.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_found_update_shows_in_the_view_and_goes_when_switched_off() {
+    let server = UpdatesServer::start(newer_release());
+    let options = EngineOptions::new(false)
+        .with_blocklist_from(server.addr)
+        .with_updates_at(server.addr);
+    let served =
+        Served::start_with_options("settings-updates-found", options, loopback, with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/updates"),
+        &token,
+        json!({ "check": true }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = body(response).await;
+    assert_eq!(view["updates"]["check"], json!(true), "{view}");
+
+    // The check runs on the server's own task: the answer arrives with a later read.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let available = loop {
+        let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+        if view["updates"]["available"].is_object() {
+            break view["updates"]["available"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the found update never showed: {view}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(
+        available["version"],
+        json!("9.0.0"),
+        "the newer release is the parsed one: {available}"
+    );
+    assert_eq!(
+        available["url"],
+        json!(format!("{}tag/v9.0.0", fbtt_core::update::RELEASES_PREFIX)),
+        "the link is the release page: {available}"
+    );
+    assert!(
+        server.accepted() >= 1,
+        "the checker asked the stand-in GitHub: {}",
+        server.accepted()
+    );
+
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/updates"),
+        &token,
+        json!({ "check": false }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = body(response).await;
+    assert_eq!(view["updates"]["check"], json!(false), "{view}");
+    assert!(
+        view["updates"]["available"].is_null(),
+        "the answer to switching off carries no update: {view}"
+    );
+
+    // Switching off stops the schedule and forgets a known update; a read confirms it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+        if view["updates"]["available"].is_null() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the known update never went: {view}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    served.stop().await;
+}
+
+/// A rebind hands the checker the new network: the interface comes back carrying an address the
+/// machine does not have, the watcher rebinds, and the check that follows fails at the bind instead
+/// of going on with the old network. Before the fix the checker kept the old binding, and the
+/// check after the rebind would have reached the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebind_hands_the_checker_the_new_network() {
+    let server = UpdatesServer::start(newer_release());
+    let fake = FakeInterfaces::new(vec![interface(IFACE, &["127.0.0.1"])]);
+    let options = EngineOptions::new(false)
+        .with_interfaces(
+            std::sync::Arc::clone(&fake) as std::sync::Arc<dyn Interfaces>,
+            WATCH,
+        )
+        .with_blocklist_from(server.addr)
+        .with_updates_at(server.addr)
+        .with_update_interval(Duration::from_secs(5));
+    // The first check runs at start and anchors the interval, so the slack below is measured
+    // from before the start, not after it.
+    let started = tokio::time::Instant::now();
+    let served =
+        Served::start_with_options("settings-updates-rebind", options, loopback, |scratch| {
+            Config {
+                privacy: PrivacyConfig {
+                    interface: Some(IFACE.to_string()),
+                    ..PrivacyConfig::default()
+                },
+                check_updates: Some(true),
+                ..with_alice(scratch)
+            }
+        })
+        .await;
+    let client = http();
+    let token = bearer(&served).await;
+
+    // The file says on, so the first check runs at once and reaches the server.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let available = loop {
+        let view = body(get_bearer(&client, &served.url("/api/v1/settings"), &token).await).await;
+        if view["updates"]["available"].is_object() {
+            break view["updates"]["available"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the first check never found the release: {view}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(
+        available["version"],
+        json!("9.0.0"),
+        "the first check found it: {available}"
+    );
+    assert_eq!(
+        server.accepted(),
+        1,
+        "the first check reached the stand-in GitHub"
+    );
+
+    // The interface comes back carrying an address the machine does not have: the watcher reads
+    // the changed list and rebinds, and the checker gets the new network. The interval is five
+    // seconds, so the check that follows runs on the schedule - no save to hand it the network a
+    // second time - and fails at the bind instead of reaching the server. With the old binding it
+    // would have reached it.
+    fake.set(vec![interface(IFACE, &["192.0.2.7"])]);
+    // The rebind lands within a watcher tick of this point. If the machine took more than three
+    // seconds of the five-second interval to get here, the scheduled check may have run before
+    // the rebind and the assertion below would fail for the wrong reason: say so instead.
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the machine was too slow for this test's interval"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while server.accepted() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        server.accepted(),
+        1,
+        "the check that follows a rebind to an address the machine does not have never reached \
+         the server"
+    );
+
+    served.stop().await;
 }

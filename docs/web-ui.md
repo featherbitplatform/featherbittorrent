@@ -279,7 +279,7 @@ creates parent folders, and a name that already exists is refused. The server al
 The `Settings` button in the header opens the Settings page; `Back to torrents` stays at the top of it and
 returns to the list, and so does the browser's back button or a phone's back gesture.
 
-The page shows one section at a time. A list of sections is on the left, in groups: `Torrents` (Downloads, Speed, Proxy, Seeding, Connection, Privacy, Advanced),
+The page shows one section at a time. A list of sections is on the left, in groups: `Torrents` (Downloads, Speed, Proxy, Seeding, Connection, Privacy, Advanced, Updates),
 `Access` (Devices, Keyboard shortcuts) and, in the desktop app only, `This app` (Window, Serve the web UI,
 Instances). Pick a section with a click, `Enter` or `Space` and its heading is focused; the arrow keys (`Home` and
 `End` go to the first and last) move through the list and open each section as they go, but keep the focus
@@ -454,6 +454,35 @@ server's own words, and so is an engine that did not take the change (the server
 what you typed is kept. A server older than the advanced settings says `This server is too old to change its settings
 here. Update it to change them.` The media player is not here: it belongs to the terminal client, which sets its own in
 its Advanced section.
+
+### Updates
+
+The `Updates` section decides whether this server asks GitHub whether a newer featherbittorrent exists. The switch is
+`Check for updates automatically`, with the line `Asks GitHub once a day for a newer version; nothing is downloaded`; it
+is saved at once on change, a toggle with no Save button, and the section also shows the version the engine runs. While
+a check knows a newer release the Settings button in the header carries a dot, its name `Settings, update available`,
+and the section carries the notice `Version X.Y.Z is available.` with its `Download` button: in a browser it opens the
+release page in a new tab, and in the desktop app the app opens the system browser instead (see
+[docs/desktop.md](desktop.md)). Turning the switch off forgets a known update at once, and the dot and the notice leave
+with it. A server from before the update check answers without the section: it is still listed, like its neighbours,
+and says `This server is too old to change its settings here. Update it to change them.`
+
+The check runs on the server, not in the browser: the server's own engine asks GitHub when the check is switched on,
+and each time it starts while the switch is on (no last-check time is stored), and once a day after that while it keeps
+running; the page only shows what the server answers. What is sent is one request to
+`https://api.github.com/repos/featherbitplatform/featherbittorrent/releases/latest` with the two headers
+`User-Agent: featherbittorrent/<version>` and `Accept: application/vnd.github+json`, and nothing else: no identifier,
+no settings, no torrent data. It goes out the way the blocklist fetch does, through the proxy and the network interface
+the Proxy and Privacy sections set, never through the system proxy, and does nothing under `serve --offline`. Nothing is
+downloaded or installed: the notice links to the release page.
+
+The question: after signing in to a server whose settings say nobody has answered yet (`updates.check: null`), the page
+asks `Check for updates?` once. It waits while another dialog is open, while Settings covers the page and while the
+player is full screen, and opens the moment the screen is free. `Check automatically` switches the check on; `Not now`,
+`Escape` and the close button save the answer off (`check_updates: false`), so that server does not ask again. The
+answer is saved on the server, so each server asks once; focus starts on `Not now`, and the dialog works with a keyboard
+and a TV remote. A save the server refuses keeps the question open with the server's reason, and a second `Escape` or
+the close button then walks away without saving; the question returns on the next load.
 
 ### Devices
 

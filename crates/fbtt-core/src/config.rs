@@ -972,6 +972,12 @@ pub struct Config {
         skip_serializing_if = "Option::is_none"
     )]
     pub proxy: Option<ProxySetting>,
+    /// Whether this run asks GitHub once a day for a newer featherbittorrent and says so in the
+    /// settings, where nothing is downloaded or installed. See the update check
+    /// ([`crate::update`]). `None` means never answered, which counts as off; the key is written
+    /// only once a person answers or changes the switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_updates: Option<bool>,
     /// The keys this version does not know, kept as they were read and written back on the next save.
     ///
     /// One `config.yaml` is written by more than one version of this product, and by a person who leaves
@@ -1074,6 +1080,8 @@ impl Config {
             advanced: AdvancedConfig::default(),
             // No proxy: every connection is made directly, exactly as before this setting existed.
             proxy: None,
+            // No answer about update checks either: off until a person answers.
+            check_updates: None,
             unknown_keys: BTreeMap::new(),
         }
     }
@@ -3148,6 +3156,7 @@ mod tests {
             connection: ConnectionConfig::default(),
             privacy: PrivacyConfig::default(),
             advanced: AdvancedConfig::default(),
+            check_updates: None,
             unknown_keys: Default::default(),
         };
         assert_eq!(
@@ -3456,6 +3465,56 @@ mod tests {
             .expect("the save wrote a file");
         assert_eq!(again, chosen, "the whole config round-trips");
         assert_eq!(again.proxy, chosen.proxy);
+    }
+
+    /// A config without the key loads as never answered (`None`), and a save writes no key: a fresh
+    /// file still reads as "never answered" rather than as an answer nobody gave.
+    #[test]
+    fn check_updates_is_absent_until_answered() {
+        let dir = ScratchDir::new("config_check_updates_absent");
+        let paths = library(&dir);
+        let path = paths.config_file();
+
+        fs::write(&path, "listen_port: 51413\n").expect("write a partial config");
+        let ConfigLoad::Loaded(config) = Config::load(&paths).expect("read a partial config")
+        else {
+            panic!("a partial config is still a config");
+        };
+        assert_eq!(config.check_updates, None, "no key is never answered");
+
+        Config::default().save(&path).expect("save the defaults");
+        let written = fs::read_to_string(&path).expect("read the save back");
+        assert_eq!(
+            yaml_value(&written, "check_updates"),
+            None,
+            "a config nobody has asked writes no key: {written}"
+        );
+    }
+
+    /// Both answers survive a save and a load, and the key is written when it is answered.
+    #[test]
+    fn check_updates_round_trips() {
+        let dir = ScratchDir::new("config_check_updates_round_trip");
+        let paths = library(&dir);
+        let path = paths.config_file();
+
+        for (value, word) in [(Some(true), "true"), (Some(false), "false")] {
+            let config = Config {
+                check_updates: value,
+                ..Config::default()
+            };
+            config.save(&path).expect("save the answer");
+            let written = fs::read_to_string(&path).expect("read the save back");
+            assert_eq!(
+                yaml_value(&written, "check_updates"),
+                Some(word),
+                "the answer is written as its word: {written}"
+            );
+            match Config::load(&paths).expect("read them back") {
+                ConfigLoad::Loaded(loaded) => assert_eq!(loaded, config),
+                other => panic!("expected the saved config back, got {other:?}"),
+            }
+        }
     }
 
     /// With a proxy set, the settings a session starts on turn off everything that cannot go through

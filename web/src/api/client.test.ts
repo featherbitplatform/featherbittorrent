@@ -753,3 +753,12 @@ it('set_alt_speed_active_sends_the_switch_only', async () => {
   expect(JSON.parse(String(seen[0].body))).toEqual({ active: true })
   expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
 })
+
+it('save_updates_sends_the_switch_only', async () => {
+  const { seen, client } = clientFor(200, SETTINGS_ANSWER)
+  await client.saveUpdates(true)
+  expect([seen[0].method, seen[0].url]).toEqual(['PUT', '/api/v1/settings/updates'])
+  // The switch, and nothing else: the route refuses a body that leaves it out or carries another key.
+  expect(JSON.parse(String(seen[0].body))).toStrictEqual({ check: true })
+  expect(seen[0].headers.get('x-csrf-token')).toBe('tok')
+})

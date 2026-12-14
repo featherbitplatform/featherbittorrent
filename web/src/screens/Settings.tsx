@@ -1,10 +1,12 @@
 /**
  * The Settings screen: a list of sections on the left and one section at a time on the right.
  *
- * `Back to torrents` stays fixed at the top. Groups: Torrents (Downloads, Speed, Proxy, Seeding, Connection,
- * Privacy, Advanced), Access (Devices, Keyboard
+ * `Back to torrents` stays fixed at the top. Groups: Torrents (Downloads, Speed, Proxy, Seeding,
+ * Connection, Privacy, Advanced, Updates), Access (Devices, Keyboard
  * shortcuts) and, inside the desktop app only, This app (Window, Serve the web UI, Instances, supplied
- * by {@link useDesktopSettings}); a section that is not built yet is not listed. Each section has its
+ * by {@link useDesktopSettings}); a section that is not built yet is not listed. The `Updates` section
+ * is listed on every server, like its neighbours: on a server from before the feature it says the
+ * server is too old. Each section has its
  * own Save and tells the page when it holds changes (`useSectionDirty`): switching section, pressing
  * `Back to torrents` or unloading the tab then asks to keep or discard them. The page opens on the
  * section a link asked for (`section`: a section id or an old element id), else the last one used. Below
@@ -34,6 +36,7 @@ import PrivacySection from '../components/settings/PrivacySection'
 import ProxySection from '../components/settings/ProxySection'
 import SeedingSection from '../components/settings/SeedingSection'
 import AdvancedSection from '../components/settings/AdvancedSection'
+import UpdatesSection from '../components/settings/UpdatesSection'
 import SpeedSection from '../components/settings/SpeedSection'
 import UnsavedPrompt from '../components/settings/UnsavedPrompt'
 import { SectionDirtyContext } from '../components/settings/useSectionDirty'
@@ -185,6 +188,8 @@ export function Settings({ client: given, onExitGuard, onBack, section = null }:
         return <PrivacySection client={client} />
       case 'advanced':
         return <AdvancedSection client={client} />
+      case 'updates':
+        return <UpdatesSection client={client} />
       case 'devices':
         return <Devices client={client} />
       case 'shortcuts':
