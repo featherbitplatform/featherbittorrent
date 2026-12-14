@@ -33,6 +33,8 @@ const shell = vi.hoisted(() => ({
   saveDownload: vi.fn(() => Promise.resolve()),
   cancelDownload: vi.fn(() => Promise.resolve()),
   openReleasePage: vi.fn(() => Promise.resolve()),
+  /** The address the fake page's Download control carries; null is the latest page. */
+  releaseUrl: null as string | null,
   setTrayInstance: vi.fn(() => Promise.resolve()),
   takeOpened: vi.fn(() => Promise.resolve([] as unknown[])),
   getShortcuts: vi.fn(() => Promise.resolve([])),
@@ -127,8 +129,9 @@ vi.mock('../App', () => ({
           workspace {endpoint.kind === 'bearer' ? `${endpoint.base} ${endpoint.token ?? 'signed out'}` : ''}
         </div>
         {/* The update notice's Download control: inside the app it asks the shell, and the shell's
-            answer is what this file's own tests are about. */}
-        <DownloadLink url={LATEST_RELEASE_URL} />
+            answer is what this file's own tests are about. `shell.releaseUrl` lets one test hand
+            the control an address that is not a plain release page. */}
+        <DownloadLink url={shell.releaseUrl ?? LATEST_RELEASE_URL} />
         <button type="button" onClick={() => void connection.api.torrents().catch(() => {})}>
           read torrents
         </button>
@@ -184,6 +187,7 @@ afterEach(() => {
   shell.saveDownload.mockClear()
   shell.cancelDownload.mockClear()
   shell.openReleasePage.mockClear()
+  shell.releaseUrl = null
   shell.setTrayInstance.mockClear()
   shell.takeOpened.mockReset()
   shell.takeOpened.mockResolvedValue([])
@@ -262,6 +266,21 @@ it('inside the app the Download control asks the shell', async () => {
   ).not.toBeNull()
   fireEvent.click(download!)
   await waitFor(() => expect(shell.openReleasePage).toHaveBeenCalledWith(LATEST_RELEASE_URL))
+})
+
+it('the_shell_gets_the_checked_link_never_the_raw_server_address', async () => {
+  // The control checks the address before it asks the shell: the server's string is not a plain
+  // release page, so what reaches the shell is the fallback latest page, never the raw one.
+  shell.releaseUrl = 'https://evil.example/x'
+  shell.connect.mockResolvedValueOnce(bearer('first'))
+  renderRoot()
+  await screen.findByText(`workspace ${BASE} first`)
+  fireEvent.click(screen.getByRole('button', { name: 'Download' }))
+  await waitFor(() => expect(shell.openReleasePage).toHaveBeenCalled())
+  expect(
+    shell.openReleasePage,
+    'the shell was handed the raw server address',
+  ).toHaveBeenCalledWith(LATEST_RELEASE_URL)
 })
 
 it('switching instances keeps a running download', async () => {
