@@ -4,10 +4,11 @@
  * The server's answer carries the release page's address it found, and a page must not put a
  * server's string into an `href` unjudged: a look-alike host, a query, a fragment, plain `http`, a
  * login in the address or a `javascript:` script would otherwise travel as the link a person
- * clicks. {@link releaseLink} keeps a link only when it is a plain release page under the project's
- * releases directory, and answers the fallback latest page for anything else - the same rule the
- * server's own `update::release_link` applies, so what the page opens and what the check judged are
- * the same kind of address.
+ * clicks. {@link releaseLink} keeps a link only when it is a release's own page: the project's
+ * releases directory latest page, or one release's tag page, and answers the fallback latest page
+ * for anything else - a download's asset among them - the same rule the server's own
+ * `update::release_link` applies, so what the page opens and what the check judged are the same
+ * kind of address.
  *
  * {@link ExternalLinkContext} is how the desktop app opens an outside link: the shell hands the
  * page a function that opens the system browser, and the Download control calls it with the checked
@@ -38,12 +39,13 @@ const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/
 
 /**
  * The release page to open for a link GitHub spelled: the parsed, normalised address when it is a
- * plain release page under the project's releases directory, and {@link LATEST_RELEASE_URL} for
- * anything else. The kept link is the form the checks judged, never the raw text: a character the
- * parser encodes (a space, a quote) comes back encoded, so what the page opens - or what the desktop
- * app hands to a system opener - is what was checked. The checks run on the parsed address as well
- * as the raw one, because the parser folds `..` segments into the path and the raw text can hide a
- * way out behind a prefix that looks right.
+ * release's own page - the latest page, or `tag/` plus exactly one segment - and
+ * {@link LATEST_RELEASE_URL} for anything else, a download's asset among them. The kept link is the
+ * form the checks judged, never the raw text: a character the parser encodes (a space, a quote)
+ * comes back encoded, so what the page opens - or what the desktop app hands to a system opener -
+ * is what was checked. The checks run on the parsed address as well as the raw one, because the
+ * parser folds `..` segments into the path and the raw text can hide a way out behind a prefix
+ * that looks right.
  */
 export function releaseLink(url: string): string {
   if (CONTROL_CHARACTERS.test(url)) return LATEST_RELEASE_URL
@@ -61,6 +63,12 @@ export function releaseLink(url: string): string {
   // The parsed path, not the raw one: `releases/../../other` parses to a path that leaves the
   // releases directory, and the raw prefix check above does not see that.
   if (!parsed.pathname.startsWith(`/${RELEASES_PATH}`)) return LATEST_RELEASE_URL
+  // Only a release's own page: the latest page, or `tag/` plus exactly one segment. A download's
+  // asset, `new`, a tag page with something after the tag, or the directory itself is the
+  // fallback, the way the Rust side rules them: the notice links to a page, and nothing is
+  // downloaded.
+  const rest = parsed.pathname.slice(`/${RELEASES_PATH}`.length)
+  if (rest !== 'latest' && !/^tag\/[^/]+$/.test(rest)) return LATEST_RELEASE_URL
   return parsed.href
 }
 

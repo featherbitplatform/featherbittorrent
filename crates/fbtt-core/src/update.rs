@@ -48,6 +48,10 @@ pub const RELEASES_PREFIX: &str =
 /// The page a link is replaced with when the answer's `html_url` is not a plain release page.
 pub const FALLBACK_URL: &str =
     "https://github.com/featherbitplatform/featherbittorrent/releases/latest";
+/// The releases directory's own path on the host, [`RELEASES_PREFIX`] without the scheme and the
+/// host. A kept link's parsed path starts with it, and is either this plus `/latest`, or this plus
+/// `/tag/` and exactly one segment (see `is_release_page`).
+const RELEASES_PATH: &str = "/featherbitplatform/featherbittorrent/releases";
 /// How often the check runs while the switch is on: once a day.
 pub const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long one check may take, the body included.
@@ -161,16 +165,37 @@ fn version_of(text: &str) -> Option<semver::Version> {
     semver::Version::parse(text).ok()
 }
 
+/// Whether `path` is a release's own page: the releases directory's own latest page, or one
+/// release's page, which is `tag/` plus exactly one non-empty segment and no further slash.
+/// Everything else under the releases directory - a download's asset, `new`, a tag page with
+/// something after the tag, the directory itself - is not a page a notice links to: the notice
+/// says nothing is downloaded, and a download's asset would start a download.
+fn is_release_page(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix(RELEASES_PATH) else {
+        return false;
+    };
+    if rest == "/latest" {
+        return true;
+    }
+    let Some(tag) = rest.strip_prefix("/tag/") else {
+        return false;
+    };
+    !tag.is_empty() && !tag.contains('/')
+}
+
 /// The page to open for a link GitHub spelled: the link when it is a plain release page,
 /// [`FALLBACK_URL`] for anything else.
 ///
 /// A plain release page is https, the host exactly `github.com`, no query, no fragment, no login, no
-/// control or whitespace character, and a path that is under [`RELEASES_PREFIX`] once the address has
-/// been parsed. The last check runs on the PARSED form, because the parser - like every browser -
-/// folds `%2e%2e` and `.%2e` into `..`, reads `\` as `/` for https, and percent-encodes what a path
-/// may not carry raw; the raw text can hide all of it behind a prefix that looks right. The kept
-/// link is therefore the parsed, normalised address, never the raw one, so what a person opens and
-/// what the check judged are the same string.
+/// control or whitespace character, and a parsed path that is a release's own page: the releases
+/// directory's own latest page, or `tag/` plus exactly one segment (`is_release_page`). Anything
+/// else under the releases directory - a download's asset, `new`, a tag page with something after
+/// the tag, the directory itself - is the fallback, because the notice links to a page and says
+/// nothing is downloaded. The path check runs on the PARSED form, because the parser - like every
+/// browser - folds `%2e%2e` and `.%2e` into `..`, reads `\` as `/` for https, and percent-encodes
+/// what a path may not carry raw; the raw text can hide all of it behind a prefix that looks
+/// right. The kept link is therefore the parsed, normalised address, never the raw one, so what a
+/// person opens and what the check judged are the same string.
 pub fn release_link(text: &str) -> String {
     if text.is_empty()
         || text.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -187,7 +212,8 @@ pub fn release_link(text: &str) -> String {
         && url.fragment().is_none()
         && url.username().is_empty()
         && url.password().is_none()
-        && url.as_str().starts_with(RELEASES_PREFIX);
+        && url.as_str().starts_with(RELEASES_PREFIX)
+        && is_release_page(url.path());
     if plain {
         url.as_str().to_owned()
     } else {
@@ -652,6 +678,25 @@ mod tests {
                 "{link} is not a plain release page"
             );
         }
+        // Only a release's own page is kept: these five are under the releases directory and still
+        // not a release's page - a download's asset, `new`, a tag page with something after the
+        // tag, a tag page with an empty tag, and the directory itself - so each is the fallback,
+        // the way the docs say nothing is downloaded.
+        for link in [
+            "https://github.com/featherbitplatform/featherbittorrent/releases/download/v9.9.9/x.dmg",
+            "https://github.com/featherbitplatform/featherbittorrent/releases/new",
+            "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.9.9/extra",
+            "https://github.com/featherbitplatform/featherbittorrent/releases/tag/",
+            "https://github.com/featherbitplatform/featherbittorrent/releases/",
+        ] {
+            let body = format!(r#"{{"tag_name":"v9.0.0","html_url":"{link}"}}"#);
+            let found = parse_release(body.as_bytes(), "1.0.0").expect("an answer");
+            assert_eq!(
+                found.map(|found| found.url),
+                Some(FALLBACK_URL.to_owned()),
+                "only a release's own page is kept: {link}"
+            );
+        }
         // A character the parser percent-encodes is kept as the encoded form, never the raw text:
         // the raw character does not travel, which is what keeping the parsed form buys. The
         // mutation that returns the raw text fails this assertion (and the one in
@@ -697,19 +742,20 @@ mod tests {
         assert_eq!(release_link(plain), plain, "a plain link is kept as it is");
     }
 
-    /// A plain release page under [`RELEASES_PREFIX`] is kept as GitHub spelled it.
+    /// A release's own page is kept as GitHub spelled it: the latest page, and one release's own
+    /// page. Everything else under the releases directory is the fallback (the test above).
     #[test]
     fn plain_release_links_are_kept() {
         for link in [
             "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.0.0",
-            "https://github.com/featherbitplatform/featherbittorrent/releases/9",
+            "https://github.com/featherbitplatform/featherbittorrent/releases/latest",
         ] {
             let body = format!(r#"{{"tag_name":"v9.0.0","html_url":"{link}"}}"#);
             let found = parse_release(body.as_bytes(), "1.0.0").expect("an answer");
             assert_eq!(
                 found.map(|found| found.url),
                 Some(link.to_owned()),
-                "{link} is kept"
+                "only a release's own page is kept: {link}"
             );
         }
     }

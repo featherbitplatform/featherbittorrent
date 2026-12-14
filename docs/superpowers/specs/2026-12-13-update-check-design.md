@@ -44,7 +44,9 @@ person answers or changes the switch.
   and a tag with a prerelease part are ignored. Build metadata is dropped on both sides. An update is
   offered only when the release is newer than the running version (`CARGO_PKG_VERSION`).
 - Link: `html_url` is kept only when it is a plain path under
-  `https://github.com/featherbitplatform/featherbittorrent/releases/`; anything else becomes
+  `https://github.com/featherbitplatform/featherbittorrent/releases/` that is a release's own page:
+  the releases directory's latest page, or one release's page (`tag/` plus exactly one segment).
+  Anything else - a download's asset, `new`, the directory itself - becomes
   `https://github.com/featherbitplatform/featherbittorrent/releases/latest`.
 - The version shown to a person goes through `fbt::display_safe`; in practice it is the parsed semver
   printed again, never the raw tag.

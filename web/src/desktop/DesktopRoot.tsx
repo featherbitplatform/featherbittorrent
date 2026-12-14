@@ -41,7 +41,7 @@
  *
  * The page provides {@link ExternalLinkContext} with the shell's `openReleasePage`: inside the app the
  * update notice's Download opens the system browser, where a browser page opens a new tab instead. The
- * address is checked again in Rust beside, so only a plain release page or the fallback latest page is
+ * address is checked again in Rust beside, so only a release's own page or the fallback latest page is
  * ever opened.
  *
  * @module desktop/DesktopRoot
@@ -433,7 +433,7 @@ function DesktopScreens() {
 
   // The update notice's Download: inside the app a new tab would take the window away, so the shell
   // opens the system browser instead. The address is checked again in Rust beside, so whatever the
-  // page sends only a plain release page or the fallback latest page is opened; a refusal is said on
+  // page sends only a release's own page or the fallback latest page is opened; a refusal is said on
   // the console, the way the tray's naming is.
   const openRelease = useCallback((url: string) => {
     openReleasePage(url).catch((cause: unknown) => {

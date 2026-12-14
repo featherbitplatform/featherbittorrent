@@ -1,7 +1,7 @@
 /**
- * The release link the page may open: a plain release page is kept as it is, and everything else -
+ * The release link the page may open: a release's own page is kept as it is, and everything else -
  * a look-alike host, a `..` in the path, a query, a fragment, plain `http`, a login in the address,
- * a `javascript:` script - becomes the fallback latest page.
+ * a `javascript:` script, a download's asset - becomes the fallback latest page.
  *
  * @module updates.test
  */
@@ -12,9 +12,14 @@ const PLAIN = 'https://github.com/featherbitplatform/featherbittorrent/releases/
 
 describe('releaseLink', () => {
   it('a_plain_release_page_is_kept', () => {
-    expect(releaseLink(PLAIN), 'a plain release page was replaced').toBe(PLAIN)
-    // The releases directory itself is a plain path under it, and the fallback is one too.
-    expect(releaseLink(LATEST_RELEASE_URL), 'the fallback page was replaced').toBe(LATEST_RELEASE_URL)
+    expect(releaseLink(PLAIN), "only a release's own page is kept").toBe(PLAIN)
+    // The releases directory's own latest page is kept too, and the fallback is one: the rule's
+    // two shapes.
+    expect(releaseLink(LATEST_RELEASE_URL), "only a release's own page is kept").toBe(
+      LATEST_RELEASE_URL,
+    )
+    const TAG = 'https://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.9.9'
+    expect(releaseLink(TAG), "only a release's own page is kept").toBe(TAG)
   })
 
   it('a link elsewhere is replaced', () => {
@@ -38,6 +43,19 @@ describe('releaseLink', () => {
       '',
     ]) {
       expect(releaseLink(link), `${link} is not a plain release page`).toBe(LATEST_RELEASE_URL)
+    }
+    // Under the releases directory and still not a release's own page: a download's asset, `new`,
+    // a tag page with something after the tag, a tag page with an empty tag, the directory itself.
+    for (const link of [
+      'https://github.com/featherbitplatform/featherbittorrent/releases/download/v9.9.9/x.dmg',
+      'https://github.com/featherbitplatform/featherbittorrent/releases/new',
+      'https://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.9.9/extra',
+      'https://github.com/featherbitplatform/featherbittorrent/releases/tag/',
+      'https://github.com/featherbitplatform/featherbittorrent/releases/',
+    ]) {
+      expect(releaseLink(link), `only a release's own page is kept: ${link}`).toBe(
+        LATEST_RELEASE_URL,
+      )
     }
   })
 
