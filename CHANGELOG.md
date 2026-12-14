@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-14
+
 ### Added
 
 - The update check, opt-in: every surface asks once whether to check GitHub for a newer version, the switch lives in the Updates section of Settings, and while it is on the engine asks GitHub's latest-release address when the check is switched on, each time it starts while the switch is on, and once a day after that, through the proxy and the interface the settings name (and never under `--offline`), sending one request with the two headers `User-Agent: featherbittorrent/<version>` and `Accept: application/vnd.github+json` and nothing else. A known update is a dot on the Settings button in the web UI and the desktop app and the word `update` in the terminal client's header, plus a notice in the Updates section with the release page: the terminal client prints the address, the web UI opens a new tab, and the desktop app opens the system browser. Nothing is downloaded or installed. ([#119](https://github.com/featherbitplatform/featherbittorrent/pull/119))
@@ -238,6 +240,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docs/reverse-proxy.md` covers running the server behind the featherbit gateway or another reverse proxy, three ways to combine gateway logins with featherbittorrent's own (TLS and rate limits only; gateway OIDC first; gateway only with auth off), the TUI's private-key and gateway-password methods, and why `/api/v1/events` and file streams must never be buffered; `docs/examples/gateway-oidc/` is a runnable stack of gateway, Authelia and server. ([#2](https://github.com/featherbitplatform/featherbittorrent/pull/2))
 - The release workflow publishes archives on a `v*` tag (and refuses any other tag): a universal macOS `.tar.gz`, Linux `.tar.gz` for x86_64 and aarch64 built inside Debian 12 so they run on Raspberry Pi OS 12, Windows `.zip` for x86_64 and aarch64, each holding the binary beside `LICENSE`, `NOTICE` and `README.md`, plus a CycloneDX SBOM and release notes taken from this file. ([#2](https://github.com/featherbitplatform/featherbittorrent/pull/2))
 
+[0.6.0]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0
 [0.5.8]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.8
 [0.5.7]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.7
 [0.5.6]: https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.5.6
