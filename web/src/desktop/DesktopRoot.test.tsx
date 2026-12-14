@@ -388,7 +388,10 @@ it('switching_remounts_with_a_new_connection', async () => {
   renderRoot()
   await screen.findByText(`workspace ${BASE} first`)
   const before = shell.seen[shell.seen.length - 1]!
-  expect(shell.mounts).toBe(1)
+  // The mount count grows in the fake App's passive effect, and `findByText` resolves as soon as
+  // the text is in the DOM: every read of the count waits for it, or a slow runner reads it before
+  // the effect of the mount it counts has run.
+  await waitFor(() => expect(shell.mounts).toBe(1))
 
   switchTo(/Pi at home/)
   await screen.findByText(`workspace ${PI} signed out`)
@@ -396,12 +399,14 @@ it('switching_remounts_with_a_new_connection', async () => {
   expect(shell.probeInstance).toHaveBeenCalledWith('pi')
   const after = shell.seen[shell.seen.length - 1]!
   expect(after, 'the remote instance reused the old connection').not.toBe(before)
-  expect(shell.mounts, 'App was not remounted for the new instance').toBe(2)
+  await waitFor(() =>
+    expect(shell.mounts, 'App was not remounted for the new instance').toBe(2),
+  )
   expect(screen.getByRole('button', { name: 'Instance: Pi at home' })).toBeTruthy()
 
   switchTo(/This computer/)
   await screen.findByText(`workspace ${BASE} again`)
-  expect(shell.mounts).toBe(3)
+  await waitFor(() => expect(shell.mounts).toBe(3))
 })
 
 it('default_instance_unreachable_still_shows_switcher', async () => {
