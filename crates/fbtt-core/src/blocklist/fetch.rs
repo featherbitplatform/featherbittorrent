@@ -72,7 +72,8 @@ pub struct Limits {
     /// How long the whole request, the body included, may take.
     pub deadline: Duration,
     /// Refuse an `http:` address before any connection and on every redirect. The one address a
-    /// test allowed ([`Fetcher::allowing`]) is exempt, so a loopback test server works.
+    /// test allowed (`Fetcher::allowing`, `test-support` only) is exempt, so a loopback test server
+    /// works.
     pub https_only: bool,
 }
 

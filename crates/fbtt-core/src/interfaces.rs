@@ -137,17 +137,16 @@ pub struct EngineOptions {
     /// How often the watcher reads it.
     watch_every: Duration,
     /// The one address a blocklist may be fetched from although it is not a public one: a test's
-    /// loopback server. Only [`with_blocklist_from`](Self::with_blocklist_from) sets it, and that needs
-    /// the `test-support` feature, so a release build always has `None` here.
+    /// loopback server. Only `with_blocklist_from` sets it, and that needs the `test-support`
+    /// feature, so a release build always has `None` here.
     blocklist_exempt: Option<SocketAddr>,
     /// The address the update check asks in place of [`crate::update::LATEST_URL`]: a test's
-    /// loopback server. Only [`with_updates_at`](Self::with_updates_at) sets it, and that needs the
-    /// `test-support` feature, so a release build always has `None` here and only ever asks
-    /// GitHub.
+    /// loopback server. Only `with_updates_at` sets it, and that needs the `test-support` feature,
+    /// so a release build always has `None` here and only ever asks GitHub.
     updates_at: Option<SocketAddr>,
     /// How often the update check runs while the switch is on: [`crate::update::INTERVAL`] in a
-    /// run. Only [`with_update_interval`](Self::with_update_interval) sets it, and that needs the
-    /// `test-support` feature, so a release build always checks once a day.
+    /// run. Only `with_update_interval` sets it, and that needs the `test-support` feature, so a
+    /// release build always checks once a day.
     update_interval: Duration,
 }
 
@@ -212,15 +211,14 @@ impl EngineOptions {
     }
 
     /// The address the update check asks in place of [`crate::update::LATEST_URL`]: `None` outside
-    /// tests, so a release build only ever asks GitHub. Only
-    /// [`with_updates_at`](Self::with_updates_at) sets it.
+    /// tests, so a release build only ever asks GitHub. Only `with_updates_at` (`test-support`
+    /// only) sets it.
     pub fn updates_at(&self) -> Option<SocketAddr> {
         self.updates_at
     }
 
-    /// How often the update check runs while the switch is on. Only
-    /// [`with_update_interval`](Self::with_update_interval) moves it, so a release build always
-    /// checks once a day.
+    /// How often the update check runs while the switch is on. Only `with_update_interval`
+    /// (`test-support` only) moves it, so a release build always checks once a day.
     pub fn update_interval(&self) -> Duration {
         self.update_interval
     }
