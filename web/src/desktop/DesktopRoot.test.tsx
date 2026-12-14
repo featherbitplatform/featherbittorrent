@@ -17,6 +17,8 @@ import { useConnection } from '../connection'
 import { useSavePassword } from '../savePassword'
 import { useDesktopDownload } from '../desktopDownload'
 import { useDesktopSettings } from '../desktopSettings'
+import DownloadLink from '../components/DownloadLink'
+import { LATEST_RELEASE_URL } from '../updates'
 import { effectiveBindings, KEY_BINDINGS, setOverrides } from '../keys'
 import type { Connection } from '../connection'
 import { UNREACHABLE_COPY } from '../live'
@@ -30,6 +32,7 @@ const shell = vi.hoisted(() => ({
   chooseDownloadPlace: vi.fn(() => Promise.resolve('place-1' as string | null)),
   saveDownload: vi.fn(() => Promise.resolve()),
   cancelDownload: vi.fn(() => Promise.resolve()),
+  openReleasePage: vi.fn(() => Promise.resolve()),
   setTrayInstance: vi.fn(() => Promise.resolve()),
   takeOpened: vi.fn(() => Promise.resolve([] as unknown[])),
   getShortcuts: vi.fn(() => Promise.resolve([])),
@@ -47,6 +50,7 @@ vi.mock('./bridge', () => ({
   chooseDownloadPlace: shell.chooseDownloadPlace,
   saveDownload: shell.saveDownload,
   cancelDownload: shell.cancelDownload,
+  openReleasePage: shell.openReleasePage,
   addInstance: vi.fn(),
   removeInstance: vi.fn(),
   setDefaultInstance: vi.fn(),
@@ -122,6 +126,9 @@ vi.mock('../App', () => ({
         <div>
           workspace {endpoint.kind === 'bearer' ? `${endpoint.base} ${endpoint.token ?? 'signed out'}` : ''}
         </div>
+        {/* The update notice's Download control: inside the app it asks the shell, and the shell's
+            answer is what this file's own tests are about. */}
+        <DownloadLink url={LATEST_RELEASE_URL} />
         <button type="button" onClick={() => void connection.api.torrents().catch(() => {})}>
           read torrents
         </button>
@@ -176,6 +183,7 @@ afterEach(() => {
   shell.chooseDownloadPlace.mockClear()
   shell.saveDownload.mockClear()
   shell.cancelDownload.mockClear()
+  shell.openReleasePage.mockClear()
   shell.setTrayInstance.mockClear()
   shell.takeOpened.mockReset()
   shell.takeOpened.mockResolvedValue([])
@@ -240,6 +248,20 @@ it('the_players_download_goes_through_the_shell_for_the_instance_shown', async (
     ),
   )
   expect(shell.chooseDownloadPlace).toHaveBeenCalledWith('movie.mkv')
+})
+
+it('inside the app the Download control asks the shell', async () => {
+  shell.connect.mockResolvedValueOnce(bearer('first'))
+  renderRoot()
+  await screen.findByText(`workspace ${BASE} first`)
+  // Inside the app the control is the button that asks the shell, never the new-tab anchor.
+  const download = screen.queryByRole('button', { name: 'Download' })
+  expect(
+    download,
+    'the Download control is not the button that asks the shell',
+  ).not.toBeNull()
+  fireEvent.click(download!)
+  await waitFor(() => expect(shell.openReleasePage).toHaveBeenCalledWith(LATEST_RELEASE_URL))
 })
 
 it('switching instances keeps a running download', async () => {

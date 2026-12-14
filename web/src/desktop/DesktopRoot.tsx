@@ -39,6 +39,11 @@
  * waiting for a `401`, and reopens Settings at Serve the web UI. The saved keyboard shortcuts are applied
  * when the page starts.
  *
+ * The page provides {@link ExternalLinkContext} with the shell's `openReleasePage`: inside the app the
+ * update notice's Download opens the system browser, where a browser page opens a new tab instead. The
+ * address is checked again in Rust beside, so only a plain release page or the fallback latest page is
+ * ever opened.
+ *
  * @module desktop/DesktopRoot
  */
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
@@ -59,6 +64,7 @@ import { setOverrides } from '../keys'
 import { UNREACHABLE_COPY } from '../live'
 import { SavePasswordContext } from '../savePassword'
 import type { SavePasswordOffer } from '../savePassword'
+import { ExternalLinkContext } from '../updates'
 import {
   connect,
   getShortcuts,
@@ -67,6 +73,7 @@ import {
   cancelDownload,
   chooseDownloadPlace,
   openInPlayer,
+  openReleasePage,
   probeInstance,
   saveDownload,
   savePassword,
@@ -424,6 +431,16 @@ function DesktopScreens() {
     if (fresh !== null && !fresh.items.some((item) => item.id === current)) void open(LOCAL_ID, null)
   }, [reload, open, current])
 
+  // The update notice's Download: inside the app a new tab would take the window away, so the shell
+  // opens the system browser instead. The address is checked again in Rust beside, so whatever the
+  // page sends only a plain release page or the fallback latest page is opened; a refusal is said on
+  // the console, the way the tray's naming is.
+  const openRelease = useCallback((url: string) => {
+    openReleasePage(url).catch((cause: unknown) => {
+      console.warn('The release page could not open:', cause)
+    })
+  }, [])
+
   // The tray names the instance on screen, by the name the switcher shows, whatever phase it is in.
   const shownName = trayName(list, phase.id)
   useEffect(() => {
@@ -524,11 +541,13 @@ function DesktopScreens() {
         shown={{ id: phase.id, connection: phase.phase === 'ready' ? phase.connection : null }}
       />
       <div className="relative flex min-h-0 flex-1 flex-col overflow-auto">
-        <DesktopDownloadContext.Provider value={downloads}>
-          <DesktopSettingsContext.Provider value={desktopSettings}>
-            <SavePasswordContext.Provider value={offer}>{body}</SavePasswordContext.Provider>
-          </DesktopSettingsContext.Provider>
-        </DesktopDownloadContext.Provider>
+        <ExternalLinkContext.Provider value={openRelease}>
+          <DesktopDownloadContext.Provider value={downloads}>
+            <DesktopSettingsContext.Provider value={desktopSettings}>
+              <SavePasswordContext.Provider value={offer}>{body}</SavePasswordContext.Provider>
+            </DesktopSettingsContext.Provider>
+          </DesktopDownloadContext.Provider>
+        </ExternalLinkContext.Provider>
       </div>
     </>
   )

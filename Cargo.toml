@@ -240,6 +240,11 @@ tauri-plugin-single-instance = "=2.5.5"
 # The `magnet:` scheme: registered with the system from `plugins.deep-link` in `tauri.conf.json` when the
 # app is bundled, and the links the system hands the running app (Task 9). Pinned to the spike's version.
 tauri-plugin-deep-link = "=2.6.3"
+# The update notice's Download (plan 2026-12-13-update-check, Task 5): the system browser, opened from
+# the desktop command `open_release_page` alone. The page never calls the plugin, so no opener
+# permission is granted in the capabilities, and the plugin's own JS link opening stays off. Pinned to
+# the newest 2.x that resolves with tauri =2.12.7 without moving any other pinned Tauri crate.
+tauri-plugin-opener = "=2.7.3"
 # The Linux tray check (Task 8): whether a StatusNotifier host owns `org.kde.StatusNotifierWatcher` on the
 # session bus, since the tray builder succeeds without one. Already in the tree through keyring's Linux
 # store, at its default features (async-io and the blocking API), so this adds no crates.

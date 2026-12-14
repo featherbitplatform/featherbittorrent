@@ -30,6 +30,9 @@ tauri-plugin-autostart.workspace = true
 tauri-plugin-single-instance.workspace = true
 # The `magnet:` scheme and the links the system hands the running app (`opened.rs`).
 tauri-plugin-deep-link.workspace = true
+# The update notice's Download: the system browser, opened by the command `open_release_page`
+# (`commands.rs`); the page never calls the plugin.
+tauri-plugin-opener.workspace = true
 # A `.torrent` the app was opened with goes to the page as base64 (`opened.rs`).
 base64.workspace = true
 # The file URLs macOS hands an app that was opened with a `.torrent`.
