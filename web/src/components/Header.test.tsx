@@ -351,3 +351,47 @@ it('a_failed_read_keeps_the_last_shown_state', async () => {
     vi.useRealTimers()
   }
 })
+
+/** The settings body of a server whose last check found a newer release. */
+const UPDATE_BODY = {
+  speed: SETTINGS_BODY.speed,
+  downloads: SETTINGS_BODY.downloads,
+  updates: {
+    check: true,
+    version: '0.5.8',
+    available: { version: '0.6.0', url: 'https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0' },
+  },
+}
+
+it('the_settings_button_says_when_an_update_is_available', async () => {
+  const client = { settings: async () => UPDATE_BODY } as unknown as import('../api/client').Api
+  render(<Header {...headerPropsAlt(client)} />)
+  await flush()
+  const button = screen.getByRole('button', { name: 'Settings, update available' })
+  expect(button.querySelector('[data-update-dot]'), 'the dot is missing from the Settings button').not.toBeNull()
+})
+
+it('no_dot_without_an_update', async () => {
+  // An answer without the `updates` key is an older server's, and `available: null` is the shape a
+  // current server answers when it knows no update: neither lights the dot, and the button keeps
+  // its plain name.
+  const older = { settings: async () => SETTINGS_BODY } as unknown as import('../api/client').Api
+  render(<Header {...headerPropsAlt(older)} />)
+  await flush()
+  const plainOlder = screen.getByRole('button', { name: 'Settings' })
+  expect(plainOlder.querySelector('[data-update-dot]'), 'a dot showed on an older server').toBeNull()
+  expect(screen.queryByRole('button', { name: 'Settings, update available' })).toBeNull()
+  cleanup()
+
+  const current = {
+    settings: async () => ({
+      ...SETTINGS_BODY,
+      updates: { check: true, version: '0.5.8', available: null },
+    }),
+  } as unknown as import('../api/client').Api
+  render(<Header {...headerPropsAlt(current)} />)
+  await flush()
+  const plainCurrent = screen.getByRole('button', { name: 'Settings' })
+  expect(plainCurrent.querySelector('[data-update-dot]'), 'a dot showed on a server that knows no update').toBeNull()
+  expect(screen.queryByRole('button', { name: 'Settings, update available' })).toBeNull()
+})

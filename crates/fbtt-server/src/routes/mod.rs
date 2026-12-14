@@ -169,6 +169,10 @@ pub(crate) struct Shared {
     /// now ask it for a load, under [`changing_config`](Self::changing_config) so loads are asked for in
     /// the order the saves were made, and the view reads its state. Its task is the server's to stop.
     blocklist: fbtt_core::blocklist::Blocklist,
+    /// The update checker's handle ([`fbtt_core::update::Checker`]): the settings save hands the
+    /// switch to it under [`changing_config`](Self::changing_config), and the view reads its known
+    /// update from it. Its task is the server's to stop.
+    checker: fbtt_core::update::Checker,
     /// Where the proxy password is kept instead of `config.yaml`, on the desktop app's engine
     /// ([`crate::DesktopAccess::proxy_password`]); `None` on any other server. Not in a `Debug` printing.
     proxy_password: Option<Arc<crate::KeychainWorker>>,
@@ -273,6 +277,7 @@ impl Shared {
         options: &fbtt_core::EngineOptions,
         binding: fbtt_core::Binding,
         blocklist: fbtt_core::blocklist::Blocklist,
+        checker: fbtt_core::update::Checker,
     ) -> Self {
         // The login stores are built from the server section; a config with none is the defaults, which is
         // what `Server::build` serves on in the same case.
@@ -305,6 +310,7 @@ impl Shared {
             binding: Mutex::new(binding),
             rebind_problem: Mutex::new(None),
             blocklist,
+            checker,
             proxy_password,
             engine_proxy: Mutex::new(engine_proxy),
             automation,
@@ -399,7 +405,13 @@ impl Shared {
         let wanted =
             fbtt_core::interfaces::rebound(&current, &self.base_settings(), &next, self.offline);
         let went_away = was.up() && !next.up();
+        let moved = was != next;
         self.set_binding(next);
+        // The binding moved: the checker's next check goes out on the new one, the same
+        // handover a privacy save makes.
+        if moved {
+            self.set_updates(self.current_config().check_updates == Some(true));
+        }
         if wanted == current {
             // The engine is where it should be (a save or its own retry got it there): a later
             // failure with the same words is news again.
@@ -453,6 +465,19 @@ impl Shared {
     /// The blocklist loader's handle: its state for a view, and the wait for a load to finish.
     pub(crate) fn blocklist(&self) -> &fbtt_core::blocklist::Blocklist {
         &self.blocklist
+    }
+
+    /// The update checker's handle: its known update for the view.
+    pub(crate) fn checker(&self) -> &fbtt_core::update::Checker {
+        &self.checker
+    }
+
+    /// Gives the checker the switch `check` and the network the engine's fetches go out on: the
+    /// settings save that just moved one of the two calls this, so the checker follows the file.
+    /// Called under [`changing_config`](Self::changing_config), like the blocklist's load: the
+    /// check itself runs on the checker's own task, so this never waits for it.
+    pub(crate) fn set_updates(&self, check: bool) {
+        self.checker.set(check, self.blocklist_network());
     }
 
     /// The keychain the proxy password is kept in, when this is the desktop app's engine on a system that
@@ -1823,6 +1848,12 @@ pub(crate) fn router(shared: Arc<Shared>) -> Router {
         .route(
             "/api/v1/settings/advanced",
             put(settings::put_advanced).layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
+        )
+        // The Updates section: the update check's switch, saved to `config.yaml` and handed to this
+        // server's own checker, which starts the check at once when it goes on.
+        .route(
+            "/api/v1/settings/updates",
+            put(settings::put_updates).layer(DefaultBodyLimit::max(settings::MAX_SETTINGS_BODY)),
         )
         // Update now: the blocklist the privacy section names, loaded again. Answers the view once the
         // load is done, or after a few seconds with the load still running.

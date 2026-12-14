@@ -6,6 +6,11 @@
  * appears only inside the app. The page opens on a section a link asked for (the old element ids of the
  * single long page still resolve, `LEGACY_IDS`), else the last one used, else Downloads.
  *
+ * The `Updates` section is listed on every server, like its neighbours: on a server from before the
+ * feature it says the server is too old (`UpdatesSection`), the way the Advanced section does. The
+ * question and the dot do not appear on an older server; the host and the header read the answer
+ * themselves.
+ *
  * @module components/settings/sections
  */
 
@@ -17,6 +22,7 @@ export type SectionId =
   | 'connection'
   | 'privacy'
   | 'advanced'
+  | 'updates'
   | 'devices'
   | 'shortcuts'
   | 'window'
@@ -40,6 +46,7 @@ const ALL: SectionDef[] = [
   { id: 'connection', title: 'Connection', group: 'Torrents' },
   { id: 'privacy', title: 'Privacy', group: 'Torrents' },
   { id: 'advanced', title: 'Advanced', group: 'Torrents' },
+  { id: 'updates', title: 'Updates', group: 'Torrents' },
   { id: 'devices', title: 'Devices', group: 'Access' },
   { id: 'shortcuts', title: 'Keyboard shortcuts', group: 'Access' },
   { id: 'window', title: 'Window', group: 'This app' },
@@ -56,6 +63,7 @@ export const BUILT_SECTIONS: ReadonlySet<SectionId> = new Set<SectionId>([
   'connection',
   'privacy',
   'advanced',
+  'updates',
   'devices',
   'shortcuts',
   'window',

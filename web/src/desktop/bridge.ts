@@ -163,6 +163,11 @@ export async function openInPlayer(id: string, url: string, title: string): Prom
   return invoke<string>('open_in_player', { instance: id, url, title })
 }
 
+/** Opens the release page `url` names in the system browser, for the update notice's Download. The shell checks the address again and opens only a plain release page or the fallback latest page. Rejects with the shell's line. */
+export async function openReleasePage(url: string): Promise<void> {
+  await invoke('open_release_page', { url })
+}
+
 /** Asks the shell whether a saved instance answers, and whether it lets this app's origin in. */
 export async function probeInstance(id: string): Promise<Probe> {
   return invoke<Probe>('probe_instance', { id })

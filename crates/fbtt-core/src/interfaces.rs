@@ -137,9 +137,17 @@ pub struct EngineOptions {
     /// How often the watcher reads it.
     watch_every: Duration,
     /// The one address a blocklist may be fetched from although it is not a public one: a test's
-    /// loopback server. Only [`with_blocklist_from`](Self::with_blocklist_from) sets it, and that needs
-    /// the `test-support` feature, so a release build always has `None` here.
+    /// loopback server. Only `with_blocklist_from` sets it, and that needs the `test-support`
+    /// feature, so a release build always has `None` here.
     blocklist_exempt: Option<SocketAddr>,
+    /// The address the update check asks in place of [`crate::update::LATEST_URL`]: a test's
+    /// loopback server. Only `with_updates_at` sets it, and that needs the `test-support` feature,
+    /// so a release build always has `None` here and only ever asks GitHub.
+    updates_at: Option<SocketAddr>,
+    /// How often the update check runs while the switch is on: [`crate::update::INTERVAL`] in a
+    /// run. Only `with_update_interval` sets it, and that needs the `test-support` feature, so a
+    /// release build always checks once a day.
+    update_interval: Duration,
 }
 
 impl EngineOptions {
@@ -150,6 +158,8 @@ impl EngineOptions {
             interfaces: Arc::new(SystemInterfaces),
             watch_every: WATCH_EVERY,
             blocklist_exempt: None,
+            updates_at: None,
+            update_interval: crate::update::INTERVAL,
         }
     }
 
@@ -174,9 +184,43 @@ impl EngineOptions {
         self
     }
 
+    /// The same options with the update check pointed at `addr` (a test's loopback server, by
+    /// address and port) instead of [`crate::update::LATEST_URL`]. The address is still allowed
+    /// although it is not public only when [`with_blocklist_from`](Self::with_blocklist_from)
+    /// allows it too, so a test that stands one server up for both sets both. Needs the
+    /// `test-support` feature.
+    #[cfg(feature = "test-support")]
+    pub fn with_updates_at(mut self, addr: SocketAddr) -> EngineOptions {
+        self.updates_at = Some(addr);
+        self
+    }
+
+    /// The same options with the update check's interval set to `every` instead of
+    /// [`crate::update::INTERVAL`], clamped to at least 100 ms and at most [`crate::update::INTERVAL`]:
+    /// a test whose schedule must run often enough to watch, and never one that spins. Needs the
+    /// `test-support` feature.
+    #[cfg(feature = "test-support")]
+    pub fn with_update_interval(mut self, every: Duration) -> EngineOptions {
+        self.update_interval = every.clamp(Duration::from_millis(100), crate::update::INTERVAL);
+        self
+    }
+
     /// The one non-public address a blocklist may come from: `None` outside tests.
     pub fn blocklist_exempt(&self) -> Option<SocketAddr> {
         self.blocklist_exempt
+    }
+
+    /// The address the update check asks in place of [`crate::update::LATEST_URL`]: `None` outside
+    /// tests, so a release build only ever asks GitHub. Only `with_updates_at` (`test-support`
+    /// only) sets it.
+    pub fn updates_at(&self) -> Option<SocketAddr> {
+        self.updates_at
+    }
+
+    /// How often the update check runs while the switch is on. Only `with_update_interval`
+    /// (`test-support` only) moves it, so a release build always checks once a day.
+    pub fn update_interval(&self) -> Duration {
+        self.update_interval
     }
 
     /// Where the interface list comes from.

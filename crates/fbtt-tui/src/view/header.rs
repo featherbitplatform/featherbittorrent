@@ -9,7 +9,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use fbtt_core::{Connection, LinkState, Snapshot};
+use fbtt_core::{Connection, LinkState, SettingsState, Snapshot};
 
 use crate::format;
 use crate::graphics::{LogoSize, LogoView, Placement};
@@ -131,9 +131,45 @@ fn rate_spans(snap: &Snapshot) -> Vec<Span<'static>> {
     ]
 }
 
+/// The word the header shows while the loaded settings know a newer release: the marker is the
+/// header's whole news about it, and the Settings section's notice is the rest.
+const UPDATE_MARKER: &str = "update";
+/// The cells the marker takes: the two-cell gap before it and the word itself.
+const UPDATE_MARKER_CELLS: usize = 8;
+
+/// Whether the loaded settings know a newer release: `updates.available` is set. A server from
+/// before the check answers without the section, and nothing is shown for it.
+fn update_known(snap: &Snapshot) -> bool {
+    matches!(
+        &snap.settings,
+        SettingsState::Loaded(view)
+            if view.updates.as_ref().is_some_and(|updates| updates.available.is_some())
+    )
+}
+
+/// `line` with the update marker appended: the word `update` in the stalled colour, two cells
+/// after the line's own text, when the settings know a newer release and the marker fits in
+/// `width` cells. The marker is the last thing on the header's last line, so a narrow terminal
+/// costs it first: the version and the rates sit before it or on another line and keep their
+/// place, and the marker is dropped whole rather than cut in half. Nothing is shown otherwise.
+fn with_update_marker(line: Line<'static>, snap: &Snapshot, width: u16) -> Line<'static> {
+    if !update_known(snap) || line.width().saturating_add(UPDATE_MARKER_CELLS) > usize::from(width)
+    {
+        return line;
+    }
+    let mut line = line;
+    line.spans.push(Span::raw("  "));
+    line.spans.push(Span::styled(
+        UPDATE_MARKER,
+        Style::new().fg(theme::AMBER_500),
+    ));
+    line
+}
+
 /// The rates, plus how many DHT nodes are known and how many torrents the library holds.
-/// A host with no DHT running gets no node count rather than a count of nothing.
-fn totals_line(snap: &Snapshot) -> Line<'static> {
+/// A host with no DHT running gets no node count rather than a count of nothing. The update
+/// marker, when the settings know one and there is room, is the last thing on this line.
+fn totals_line(snap: &Snapshot, width: u16) -> Line<'static> {
     let muted = Style::new().fg(theme::INK_400);
     let mut spans = rate_spans(snap);
     let counts = match snap.totals.dht_nodes {
@@ -141,7 +177,7 @@ fn totals_line(snap: &Snapshot) -> Line<'static> {
         None => format!("  {} torrents", snap.torrents.len()),
     };
     spans.push(Span::styled(counts, muted));
-    Line::from(spans)
+    with_update_marker(Line::from(spans), snap, width)
 }
 
 /// The full view's header: the design's three lines on a tall terminal, and on a short one
@@ -173,13 +209,17 @@ pub(crate) fn draw(
 
     let lines: Vec<Line<'static>> = match (area.height, logo_rect) {
         (0, _) => return None,
-        (1, _) => vec![fallback_line(snap)],
-        (2, _) => vec![title_line(), totals_line(snap)],
+        (1, _) => vec![fallback_line(snap, area.width)],
+        (2, _) => vec![title_line(), totals_line(snap, area.width)],
         (_, Some(rect)) => {
             // The lines stand in the rest of the header, where their first column is what the
             // mark's blank column leaves behind.
             let rest = Rect::new(rect.right() + 1, area.y, area.right() - rect.right() - 1, 3);
-            let lines = vec![title_line(), connection_line(snap), totals_line(snap)];
+            let lines = vec![
+                title_line(),
+                connection_line(snap),
+                totals_line(snap, rest.width),
+            ];
             frame.render_widget(Paragraph::new(lines), rest);
             let small = logos
                 .logos
@@ -195,27 +235,33 @@ pub(crate) fn draw(
                 prepared: Some(Arc::new(small)),
             });
         }
-        _ => vec![title_line(), connection_line(snap), totals_line(snap)],
+        _ => vec![
+            title_line(),
+            connection_line(snap),
+            totals_line(snap, area.width),
+        ],
     };
     frame.render_widget(Paragraph::new(lines), area);
     None
 }
 
-/// The name and the rates on one line: the header both views fall back to.
-fn fallback_line(snap: &Snapshot) -> Line<'static> {
+/// The name and the rates on one line: the header both views fall back to. The update marker,
+/// when the settings know one and there is room, is the last thing on it.
+fn fallback_line(snap: &Snapshot, width: u16) -> Line<'static> {
     let mut spans = vec![title_span(), Span::raw("  ")];
     spans.extend(rate_spans(snap));
-    Line::from(spans)
+    with_update_marker(Line::from(spans), snap, width)
 }
 
 /// Below this many columns the minimal view drops its own title, because the rates are the
 /// reason a person put a terminal in that corner and the name is what gets cut in half.
 const MINIMAL_TITLE_WIDTH: u16 = 26;
 
-/// The minimal view's header: one line, with the name left out where it would not fit.
+/// The minimal view's header: one line, with the name left out where it would not fit. The update
+/// marker, when the settings know one and there is room, is the last thing on it.
 pub(crate) fn draw_minimal(frame: &mut Frame, area: Rect, snap: &Snapshot) {
     let line = if area.width >= MINIMAL_TITLE_WIDTH {
-        fallback_line(snap)
+        fallback_line(snap, area.width)
     } else {
         Line::from(rate_spans(snap))
     };

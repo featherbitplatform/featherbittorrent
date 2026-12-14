@@ -29,6 +29,7 @@ use crate::config::{
 };
 use crate::interfaces::{Binding, Interface};
 use crate::proxy::{ProxyProblem, ProxySetting, ProxyType};
+use crate::update::Available;
 
 /// The alternative limits as a surface sees them: rates, the switch, and the window.
 ///
@@ -103,6 +104,33 @@ pub fn validate_advanced(change: &AdvancedChange) -> Result<(), SettingsProblem>
         return Err(SettingsProblem::BadCacheSize);
     }
     Ok(())
+}
+
+/// The Updates section as a screen shows it: the switch, the running version, and the update known,
+/// if any.
+///
+/// `check` and `available` serialize as `null` when they are `None`, never left out: `null` is an
+/// answer of its own ("never answered" for `check`, "nothing newer is known" for `available`), and a
+/// screen tells it apart from an answer that is absent because a server from before this section
+/// answered without the whole section ([`SettingsView::updates`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatesView {
+    /// Whether this run asks GitHub once a day for a newer version. `None`: never answered.
+    pub check: Option<bool>,
+    /// The running version, as this engine reads it.
+    pub version: String,
+    /// The newer release known, when one is: the version and the page to open.
+    pub available: Option<Available>,
+}
+
+/// The Updates section as a form submits it: the switch, and nothing else.
+///
+/// Like its neighbouring `*Change` types it carries no `deny_unknown_fields`: the route's own body
+/// shape is where an unknown key is refused, not the section's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatesChange {
+    /// Whether to check for updates automatically.
+    pub check: bool,
 }
 
 /// The connection settings as a surface sees them: the file's `listen_port` beside the engine's own
@@ -398,6 +426,11 @@ pub struct SettingsView {
     /// from that answer.
     #[serde(default)]
     pub advanced: AdvancedView,
+    /// The Updates section: the switch, the running version and the update known, if any. A server
+    /// from before this section answers without it, which reads as `None` - no question, no section
+    /// and no dot on any surface - and is not the same as an answer of "never answered".
+    #[serde(default)]
+    pub updates: Option<UpdatesView>,
 }
 
 /// The downloads section of the view: the folders, the switch, the program, and the latest complaint
@@ -1027,7 +1060,7 @@ mod tests {
         AdvancedView, AltSpeedConfig, ConnectionChange, ConnectionView, DownloadsChange,
         DownloadsConfig, DownloadsView, Encryption, ForcedOff, OnCompleteSet, OnCompleteView,
         PasswordChange, PasswordStorage, PrivacyView, ProxyChange, ProxyView, SettingsProblem,
-        SettingsView, batch_file, next_base, port_change, port_not_free, privacy_base,
+        SettingsView, UpdatesView, batch_file, next_base, port_change, port_not_free, privacy_base,
         validate_alt_speed, validate_connection, validate_downloads, validate_privacy,
         validate_seeding,
     };
@@ -1653,6 +1686,7 @@ mod tests {
                 recheck_on_completion: true,
                 preallocate: false,
             },
+            updates: None,
         };
 
         let json = serde_json::to_value(&view).expect("a view is JSON");
@@ -1782,6 +1816,86 @@ mod tests {
         assert_eq!(
             again, cleared,
             "a cleared program reads back as a cleared program"
+        );
+    }
+
+    /// An answer without the `updates` field is a server from before the section: it reads as `None`,
+    /// which is not an answer of "never answered" but no question, no section and no dot.
+    #[test]
+    fn an_older_servers_answer_has_no_updates_section() {
+        let older = serde_json::json!({
+            "speed": {
+                "download_kib": 0,
+                "upload_kib": 0,
+                "active_downloads": null,
+                "active_seeds": null,
+                "active_total": null,
+            },
+            "downloads": {
+                "default_dir": "/srv/downloads/alice",
+                "unfinished_dir": null,
+                "start_paused": false,
+                "watch_dir": null,
+                "on_complete": { "program": null, "editable": false },
+                "watch_problem": null,
+                "on_complete_problem": null,
+            },
+        });
+        let view: SettingsView =
+            serde_json::from_value(older).expect("an older server's answer still reads");
+        assert_eq!(
+            view.updates, None,
+            "no `updates` field is no section, not an unanswered one"
+        );
+    }
+
+    /// The Updates section reads and writes its three fields, with `check` and `available` as `null`
+    /// when they are `None`: the shape the spec's JSON shows.
+    #[test]
+    fn the_updates_section_reads_and_writes_its_three_fields() {
+        let json = serde_json::json!({
+            "check": null,
+            "version": "0.5.8",
+            "available": null,
+        });
+        let updates: UpdatesView = serde_json::from_value(json.clone()).expect("the shape reads");
+        assert_eq!(
+            updates,
+            UpdatesView {
+                check: None,
+                version: "0.5.8".to_owned(),
+                available: None,
+            },
+            "null is never answered and nothing known"
+        );
+        assert_eq!(
+            serde_json::to_value(&updates).expect("the section is JSON"),
+            json,
+            "the section writes back as nulls, never left out"
+        );
+
+        let known = serde_json::json!({
+            "check": true,
+            "version": "0.5.8",
+            "available": {
+                "version": "0.6.0",
+                "url": "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0",
+            },
+        });
+        let updates: UpdatesView = serde_json::from_value(known.clone()).expect("the shape reads");
+        assert_eq!(
+            updates.available,
+            Some(crate::update::Available {
+                version: "0.6.0".to_owned(),
+                url: "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0"
+                    .to_owned(),
+            }),
+            "the known update carries its version and its page"
+        );
+        assert_eq!(
+            serde_json::to_value(&updates).expect("the section is JSON"),
+            known,
+            "the answered section writes back exactly"
         );
     }
 

@@ -15,6 +15,7 @@ import {
   desktopInfo,
   inDesktop,
   listInstances,
+  openReleasePage,
   probeInstance,
   savePassword,
   setCloseAction,
@@ -83,4 +84,11 @@ it('close_and_tray_commands_reach_the_shell', async () => {
   expect(shell.invoke).toHaveBeenLastCalledWith('set_tray_instance', { name: 'studio' })
   await setStartAtLogin(true)
   expect(shell.invoke).toHaveBeenLastCalledWith('set_start_at_login', { on: true })
+})
+
+it('the_release_page_command_reaches_the_shell', async () => {
+  shell.invoke.mockResolvedValue(undefined)
+  const url = 'https://github.com/featherbitplatform/featherbittorrent/releases/latest'
+  await openReleasePage(url)
+  expect(shell.invoke).toHaveBeenLastCalledWith('open_release_page', { url })
 })

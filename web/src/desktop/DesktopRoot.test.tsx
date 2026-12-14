@@ -17,6 +17,8 @@ import { useConnection } from '../connection'
 import { useSavePassword } from '../savePassword'
 import { useDesktopDownload } from '../desktopDownload'
 import { useDesktopSettings } from '../desktopSettings'
+import DownloadLink from '../components/DownloadLink'
+import { LATEST_RELEASE_URL } from '../updates'
 import { effectiveBindings, KEY_BINDINGS, setOverrides } from '../keys'
 import type { Connection } from '../connection'
 import { UNREACHABLE_COPY } from '../live'
@@ -30,6 +32,9 @@ const shell = vi.hoisted(() => ({
   chooseDownloadPlace: vi.fn(() => Promise.resolve('place-1' as string | null)),
   saveDownload: vi.fn(() => Promise.resolve()),
   cancelDownload: vi.fn(() => Promise.resolve()),
+  openReleasePage: vi.fn(() => Promise.resolve()),
+  /** The address the fake page's Download control carries; null is the latest page. */
+  releaseUrl: null as string | null,
   setTrayInstance: vi.fn(() => Promise.resolve()),
   takeOpened: vi.fn(() => Promise.resolve([] as unknown[])),
   getShortcuts: vi.fn(() => Promise.resolve([])),
@@ -47,6 +52,7 @@ vi.mock('./bridge', () => ({
   chooseDownloadPlace: shell.chooseDownloadPlace,
   saveDownload: shell.saveDownload,
   cancelDownload: shell.cancelDownload,
+  openReleasePage: shell.openReleasePage,
   addInstance: vi.fn(),
   removeInstance: vi.fn(),
   setDefaultInstance: vi.fn(),
@@ -122,6 +128,10 @@ vi.mock('../App', () => ({
         <div>
           workspace {endpoint.kind === 'bearer' ? `${endpoint.base} ${endpoint.token ?? 'signed out'}` : ''}
         </div>
+        {/* The update notice's Download control: inside the app it asks the shell, and the shell's
+            answer is what this file's own tests are about. `shell.releaseUrl` lets one test hand
+            the control an address that is not a plain release page. */}
+        <DownloadLink url={shell.releaseUrl ?? LATEST_RELEASE_URL} />
         <button type="button" onClick={() => void connection.api.torrents().catch(() => {})}>
           read torrents
         </button>
@@ -176,6 +186,8 @@ afterEach(() => {
   shell.chooseDownloadPlace.mockClear()
   shell.saveDownload.mockClear()
   shell.cancelDownload.mockClear()
+  shell.openReleasePage.mockClear()
+  shell.releaseUrl = null
   shell.setTrayInstance.mockClear()
   shell.takeOpened.mockReset()
   shell.takeOpened.mockResolvedValue([])
@@ -240,6 +252,35 @@ it('the_players_download_goes_through_the_shell_for_the_instance_shown', async (
     ),
   )
   expect(shell.chooseDownloadPlace).toHaveBeenCalledWith('movie.mkv')
+})
+
+it('inside the app the Download control asks the shell', async () => {
+  shell.connect.mockResolvedValueOnce(bearer('first'))
+  renderRoot()
+  await screen.findByText(`workspace ${BASE} first`)
+  // Inside the app the control is the button that asks the shell, never the new-tab anchor.
+  const download = screen.queryByRole('button', { name: 'Download' })
+  expect(
+    download,
+    'the Download control is not the button that asks the shell',
+  ).not.toBeNull()
+  fireEvent.click(download!)
+  await waitFor(() => expect(shell.openReleasePage).toHaveBeenCalledWith(LATEST_RELEASE_URL))
+})
+
+it('the_shell_gets_the_checked_link_never_the_raw_server_address', async () => {
+  // The control checks the address before it asks the shell: the server's string is not a plain
+  // release page, so what reaches the shell is the fallback latest page, never the raw one.
+  shell.releaseUrl = 'https://evil.example/x'
+  shell.connect.mockResolvedValueOnce(bearer('first'))
+  renderRoot()
+  await screen.findByText(`workspace ${BASE} first`)
+  fireEvent.click(screen.getByRole('button', { name: 'Download' }))
+  await waitFor(() => expect(shell.openReleasePage).toHaveBeenCalled())
+  expect(
+    shell.openReleasePage,
+    'the shell was handed the raw server address',
+  ).toHaveBeenCalledWith(LATEST_RELEASE_URL)
 })
 
 it('switching instances keeps a running download', async () => {
@@ -347,7 +388,10 @@ it('switching_remounts_with_a_new_connection', async () => {
   renderRoot()
   await screen.findByText(`workspace ${BASE} first`)
   const before = shell.seen[shell.seen.length - 1]!
-  expect(shell.mounts).toBe(1)
+  // The mount count grows in the fake App's passive effect, and `findByText` resolves as soon as
+  // the text is in the DOM: every read of the count waits for it, or a slow runner reads it before
+  // the effect of the mount it counts has run.
+  await waitFor(() => expect(shell.mounts).toBe(1))
 
   switchTo(/Pi at home/)
   await screen.findByText(`workspace ${PI} signed out`)
@@ -355,12 +399,14 @@ it('switching_remounts_with_a_new_connection', async () => {
   expect(shell.probeInstance).toHaveBeenCalledWith('pi')
   const after = shell.seen[shell.seen.length - 1]!
   expect(after, 'the remote instance reused the old connection').not.toBe(before)
-  expect(shell.mounts, 'App was not remounted for the new instance').toBe(2)
+  await waitFor(() =>
+    expect(shell.mounts, 'App was not remounted for the new instance').toBe(2),
+  )
   expect(screen.getByRole('button', { name: 'Instance: Pi at home' })).toBeTruthy()
 
   switchTo(/This computer/)
   await screen.findByText(`workspace ${BASE} again`)
-  expect(shell.mounts).toBe(3)
+  await waitFor(() => expect(shell.mounts).toBe(3))
 })
 
 it('default_instance_unreachable_still_shows_switcher', async () => {

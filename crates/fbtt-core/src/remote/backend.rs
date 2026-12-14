@@ -809,4 +809,43 @@ mod tests {
         backend.poll_proxy(start + Duration::from_secs(60)).await;
         assert_eq!(asked(&answer), 1, "an older server is not asked again");
     }
+
+    /// A server's Updates section is taken in as remote input: the link is checked against the
+    /// releases prefix and each version is printed from its parsed value, so the snapshot holds
+    /// the cleaned view and never the server's raw text - an unparseable version drops the
+    /// notice, and a link elsewhere becomes the fallback.
+    #[tokio::test]
+    async fn a_remote_servers_updates_section_is_cleaned() {
+        let answer = Arc::new(Answer::default());
+        // The settings answer with an Updates section whose `version` carries an escape the
+        // parser reads as one character of nothing, and whose `available` links somewhere the
+        // releases prefix does not cover.
+        let view = r#"{"speed":{"download_kib":0,"upload_kib":0,"active_downloads":null,"active_seeds":null,"active_total":null},"downloads":{"default_dir":"/d","unfinished_dir":null,"start_paused":false,"watch_dir":null,"on_complete":{"program":null,"editable":false},"watch_problem":null,"on_complete_problem":null},"updates":{"check":true,"version":"9.0.0\u001b[31m","available":{"version":"9.0.0","url":"https://example.com/elsewhere"}}}"#
+            .to_string();
+        *answer.settings.lock().expect("reply") = Some((200, view));
+        let mut backend = backend_against(Arc::clone(&answer)).await;
+        backend.refresh().await;
+
+        let updates = match &backend.settings {
+            SettingsState::Loaded(view) => view.updates.clone().expect("the section came in"),
+            _ => panic!("the settings read loaded the view: {:?}", backend.settings),
+        };
+        assert_eq!(updates.check, Some(true), "the switch travels as it is");
+        assert_eq!(
+            updates.version, "",
+            "a version that does not parse becomes the empty string"
+        );
+        let found = updates
+            .available
+            .expect("the notice stays: the available version parses");
+        assert_eq!(
+            found.version, "9.0.0",
+            "the version is printed from the parsed value"
+        );
+        assert_eq!(
+            found.url,
+            crate::update::FALLBACK_URL,
+            "a link elsewhere is replaced: {found:?}"
+        );
+    }
 }

@@ -33,6 +33,20 @@ const SIZES: Record<'md' | 'sm', string> = {
   sm: 'min-h-9 px-3 text-[13px]',
 }
 
+/**
+ * The classes one weight of the button draws at one size: the shared base, the size's and the
+ * variant's. Exported from here on purpose, because a control that is not a `<button>` - the
+ * Download control, which is an anchor in a browser - draws itself with the same weight's classes
+ * instead of a hand copy, and a copy in another file is how the two drift apart.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function buttonClasses(size: 'md' | 'sm', variant: 'primary' | 'secondary' | 'danger'): string {
+  return (
+    'inline-flex cursor-pointer items-center justify-center gap-2 rounded-control ' +
+    `transition-colors disabled:cursor-default disabled:opacity-55 ${SIZES[size]} ${VARIANTS[variant]}`
+  )
+}
+
 export default function Button({
   variant = 'primary',
   size = 'md',
@@ -43,11 +57,7 @@ export default function Button({
   return (
     <button
       type={type}
-      className={
-        'inline-flex cursor-pointer items-center justify-center gap-2 rounded-control ' +
-        'transition-colors disabled:cursor-default disabled:opacity-55 ' +
-        `${SIZES[size]} ${VARIANTS[variant]} ${className}`
-      }
+      className={`${buttonClasses(size, variant)} ${className}`}
       {...rest}
     />
   )

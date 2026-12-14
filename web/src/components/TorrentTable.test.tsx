@@ -510,6 +510,8 @@ describe('phone width', () => {
     const client = {
       torrents: async () => [],
       session: async () => SESSION_BODY,
+      // The update question's read: an answer without the `updates` section, so the question never shows.
+      settings: async () => ({}),
     } as unknown as Api
     const { container } = render(
       <Torrents signedIn signOutError={null} onSignOut={() => {}} onSettings={() => {}} onShowTorrents={() => {}} client={client} />,

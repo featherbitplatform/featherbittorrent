@@ -132,6 +132,8 @@ function fakeClient(options: {
     addFile: async () => torrentInfo('added'),
     roots: async (): Promise<string[]> => options.roots ?? ['/downloads'],
     list: async (path: string) => ({ path, dirs: [] }),
+    // The update question's read: an answer without the `updates` section, so the question never shows.
+    settings: async () => ({}),
   }
   return { client: client as unknown as Api, calls }
 }

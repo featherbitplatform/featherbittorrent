@@ -19,12 +19,12 @@ const ids = (desktop: boolean, built: ReadonlySet<SectionId> = BUILT_SECTIONS) =
 it('visible_sections_browser_has_no_this_app_group', () => {
   const sections = visibleSections({ desktop: false, built: BUILT_SECTIONS })
   expect(sections.some((s) => s.group === 'This app')).toBe(false)
-  expect(sections.map((s) => s.id)).toEqual(['downloads', 'speed', 'proxy', 'seeding', 'connection', 'privacy', 'advanced', 'devices', 'shortcuts'])
+  expect(sections.map((s) => s.id)).toEqual(['downloads', 'speed', 'proxy', 'seeding', 'connection', 'privacy', 'advanced', 'updates', 'devices', 'shortcuts'])
 })
 
 it('visible_sections_desktop_order', () => {
   expect(ids(true)).toEqual([
-    'downloads', 'speed', 'proxy', 'seeding', 'connection', 'privacy', 'advanced', 'devices', 'shortcuts', 'window', 'serving', 'instances',
+    'downloads', 'speed', 'proxy', 'seeding', 'connection', 'privacy', 'advanced', 'updates', 'devices', 'shortcuts', 'window', 'serving', 'instances',
   ])
 })
 
@@ -53,7 +53,7 @@ it('seeding_is_listed_after_proxy', () => {
 it('sections_are_listed_in_order', () => {
   const v = visibleSections({ desktop: false, built: BUILT_SECTIONS })
   expect(v.map((s) => s.id)).toEqual([
-    'downloads', 'speed', 'proxy', 'seeding', 'connection', 'privacy', 'advanced', 'devices', 'shortcuts',
+    'downloads', 'speed', 'proxy', 'seeding', 'connection', 'privacy', 'advanced', 'updates', 'devices', 'shortcuts',
   ])
   expect(v.filter((s) => s.id === 'connection' || s.id === 'privacy').map((s) => [s.title, s.group])).toEqual([
     ['Connection', 'Torrents'],
@@ -63,14 +63,16 @@ it('sections_are_listed_in_order', () => {
   expect(resolveSection('privacy', v)).toBe('privacy')
 })
 
-it('advanced_is_last_in_torrents', () => {
+it('updates_is_last_in_torrents', () => {
   for (const desktop of [false, true]) {
     const v = visibleSections({ desktop, built: BUILT_SECTIONS })
     const torrents = v.filter((s) => s.group === 'Torrents')
-    expect(torrents[torrents.length - 1]).toEqual({ id: 'advanced', title: 'Advanced', group: 'Torrents' })
+    expect(torrents[torrents.length - 1]).toEqual({ id: 'updates', title: 'Updates', group: 'Torrents' })
     const ids = v.map((s) => s.id)
     expect(ids.indexOf('advanced')).toBe(ids.indexOf('privacy') + 1)
+    expect(ids.indexOf('updates')).toBe(ids.indexOf('advanced') + 1)
     expect(resolveSection('advanced', v)).toBe('advanced')
+    expect(resolveSection('updates', v)).toBe('updates')
   }
 })
 

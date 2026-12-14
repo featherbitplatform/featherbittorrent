@@ -110,6 +110,26 @@ export interface AdvancedSettings {
   preallocate: boolean
 }
 
+/** One release the server knows is newer than this one: its version, and the release page's address. */
+export interface AvailableUpdate {
+  version: string
+  url: string
+}
+
+/**
+ * The update check, as `GET /api/v1/settings` answers it under `updates` (the server's
+ * `UpdatesView`): whether this server asks GitHub once a day for a newer version (`check`, `null`
+ * when nobody has answered yet), the version the engine runs (`version`), and the newer release the
+ * last check found (`available`, `null` when none is known). The answer to switching the check on
+ * does not wait for the check: right after it goes on, `available` is usually still `null` and
+ * arrives with a later read.
+ */
+export interface UpdatesSettings {
+  check: boolean | null
+  version: string
+  available: AvailableUpdate | null
+}
+
 /** How peer connections are encrypted, lower case on the wire as in the config file. */
 export type Encryption = 'forced' | 'preferred' | 'disabled'
 
@@ -290,6 +310,8 @@ export interface ProductSettings {
   privacy?: PrivacySettings
   /** The disk cache and the two disk switches. A server older than this feature has no `advanced`. */
   advanced?: AdvancedSettings
+  /** The update check's switch, the running version and a known update. A server older than this feature has no `updates`. */
+  updates?: UpdatesSettings
 }
 
 /** The kind of track a file carries, as the media probe says it. */
@@ -436,6 +458,7 @@ export interface Api {
   saveConnection(change: ConnectionChange): Promise<ProductSettings>
   savePrivacy(change: PrivacyChange): Promise<ProductSettings>
   saveAdvanced(advanced: AdvancedSettings): Promise<ProductSettings>
+  saveUpdates(check: boolean): Promise<ProductSettings>
   interfaces(): Promise<NetworkInterface[]>
   updateBlocklist(): Promise<ProductSettings>
   saveDownloads(downloads: DownloadsInput, options?: { onComplete?: OnCompleteChange }): Promise<ProductSettings>
@@ -739,6 +762,16 @@ export function createClient(
           interface: change.interface ?? null,
           blocklist: change.blocklist ?? null,
         }),
+        'application/json',
+      ),
+    // The switch, and nothing else: the route refuses a body that leaves it out or carries any key
+    // it does not know. The answer does not wait for the check: `available` arrives with a later
+    // read, and a switch going off forgets a known update at once inside the same save.
+    saveUpdates: (check) =>
+      json(
+        `${SETTINGS}/updates`,
+        'PUT',
+        JSON.stringify({ check }),
         'application/json',
       ),
     interfaces: () => json(`${SETTINGS}/interfaces`, 'GET'),

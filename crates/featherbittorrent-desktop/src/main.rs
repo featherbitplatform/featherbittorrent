@@ -87,6 +87,14 @@ fn main() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![lifecycle::BACKGROUND_FLAG]),
         ))
+        // The update notice's Download: the system browser, opened by the command `open_release_page`
+        // (`commands.rs`) alone. The page never calls the plugin, so no opener permission is granted
+        // in the capabilities, and the plugin's own JS link opening stays off.
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .manage(DesktopState::starting())
         .manage(opened::OpenedState::new())
         .manage(download::Downloads::new())
@@ -129,6 +137,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::desktop_info,
             commands::connect,
+            commands::open_release_page,
             download::choose_download_place,
             download::save_download,
             download::cancel_download,
