@@ -269,11 +269,11 @@ mod tests {
         );
     }
 
-    /// Only a plain release page is ever opened: the address the page hands over is checked again
+    /// Only a release's own page is ever opened: the address the page hands over is checked again
     /// in Rust, so a look-alike host, a `file:` path, a `javascript:` script, an address with
-    /// `%2e%2e` that parses out of the releases directory and an empty string each open the
-    /// fallback latest page, and a real release page is opened as it is. The opener records the
-    /// address instead of opening a browser, so no test opens anything.
+    /// `%2e%2e` that parses out of the releases directory, an empty string and an over-long
+    /// address each open the fallback latest page, and a release's own page is opened as it is.
+    /// The opener records the address instead of opening a browser, so no test opens anything.
     #[test]
     fn only_a_release_page_is_ever_opened() {
         use fbtt_core::update::FALLBACK_URL;
@@ -296,16 +296,22 @@ mod tests {
                 "javascript:alert(1)",
                 "https://github.com/featherbitplatform/featherbittorrent/releases/%2e%2e/%2e%2e/evil",
                 "",
-                long.as_str(),
             ] {
                 open_release_page_with(url, &mut record).expect("the command answers");
             }
+            open_release_page_with(long.as_str(), &mut record).expect("the command answers");
             open_release_page_with(page, &mut record).expect("the command answers");
         }
-        let (refused, kept) = opened.split_at(opened.len() - 1);
+        let (refused, rest) = opened.split_at(opened.len() - 2);
+        let (long_opened, kept) = rest.split_at(1);
         assert!(
             refused.iter().all(|address| address == FALLBACK_URL),
             "every address that is not kept opens the fallback: {refused:?}"
+        );
+        assert_eq!(
+            long_opened,
+            [FALLBACK_URL.to_owned()],
+            "an over-long address was parsed"
         );
         assert_eq!(
             kept,
