@@ -316,17 +316,19 @@ async fn a_rebind_hands_the_checker_the_new_network() {
     // fail for the wrong reason. One attempt says so instead of failing (see [`rebind_scenario`]),
     // and the test tries again on a longer interval, where the same stretch of the machine is
     // slack enough. Each attempt runs on a library of its own, so two attempts never share state.
-    for (interval, tag) in [
+    let attempts = [
         (Duration::from_secs(5), "updates_rebind_5s"),
         (Duration::from_secs(15), "updates_rebind_15s"),
         (Duration::from_secs(45), "updates_rebind_45s"),
-    ] {
+    ];
+    let intervals = attempts.map(|(interval, _)| interval);
+    for (interval, tag) in attempts {
         match rebind_scenario(interval, tag).await {
             Outcome::Conclusive => return,
             Outcome::TooSlow => {}
         }
     }
-    panic!("the machine was too slow for all three intervals: 5 s, 15 s and 45 s");
+    panic!("the machine was too slow for all three intervals: {intervals:?}");
 }
 
 /// Whether one attempt at the rebind scenario proved the point: the machine got from the start to
@@ -364,9 +366,10 @@ async fn rebind_scenario(interval: Duration, tag: &str) -> Outcome {
         .with_blocklist_from(server.addr)
         .with_updates_at(server.addr)
         .with_update_interval(interval);
-    // The first check runs at start and anchors the interval, so the slack below is measured
+    // The first check runs at start and anchors the schedule, so the slack below is measured
     // from before the start, not after it.
     let started = std::time::Instant::now();
+    let slack = interval / 5 * 3;
     let lock = LibraryLock::acquire(&lib.paths.lock_file()).expect("lock the library");
     let (mut client, task, _session, _automation) =
         within(LocalBackend::start_for_test_with_options(
@@ -399,6 +402,15 @@ async fn rebind_scenario(interval: Duration, tag: &str) -> Outcome {
         found.version, "9.0.0",
         "the first check found it: {found:?}"
     );
+    // The first check's own start anchored the schedule, and it started before this point: if
+    // the machine took the whole slack to get here, the second check is due already and may
+    // have run on the old network, so the count below would not be a real one. Under the slack
+    // no second check can be due yet, so the assertion below is one. Say too slow when it is
+    // not.
+    if started.elapsed() >= slack {
+        shutdown(client, task).await;
+        return Outcome::TooSlow;
+    }
     assert_eq!(
         server.accepted(),
         1,
@@ -414,15 +426,15 @@ async fn rebind_scenario(interval: Duration, tag: &str) -> Outcome {
     // of the interval to get here, the scheduled check may have run before the rebind and the
     // assertion below would fail for the wrong reason: shut down cleanly and say too slow, so
     // the caller can try a longer interval instead of the test failing on a loaded machine.
-    let slack = interval / 5 * 3;
     if started.elapsed() >= slack {
         shutdown(client, task).await;
         return Outcome::TooSlow;
     }
-    // The wait covers the scheduled check: the interval is anchored at the start, so the check
-    // runs at `started + interval`, and the machine gets the same slack after it to fail at the
-    // bind and leave the count where it is.
-    let deadline = started + interval + slack;
+    // The wait covers the scheduled check: the schedule is anchored at the first check's own
+    // start, which is at or after `started`, so the scheduled check is due before `now +
+    // interval`; the three seconds after that give it time to fail at the bind and leave the
+    // count where it is.
+    let deadline = std::time::Instant::now() + interval + Duration::from_secs(3);
     while server.accepted() < 2 && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
