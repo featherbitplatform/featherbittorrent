@@ -5598,6 +5598,43 @@ async fn a_found_update_shows_in_the_view_and_goes_when_switched_off() {
 /// check after the rebind would have reached the server.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rebind_hands_the_checker_the_new_network() {
+    // A loaded machine can take the whole interval to get from the server's start to the rebind,
+    // and then the scheduled check may have run on the old network and the last assertion would
+    // fail for the wrong reason. One attempt says so instead of failing (see [`rebind_scenario`]),
+    // and the test tries again on a longer interval, where the same stretch of the machine is
+    // slack enough. Each attempt runs on a server of its own, so two attempts never share state.
+    for (interval, tag) in [
+        (Duration::from_secs(5), "settings-updates-rebind-5s"),
+        (Duration::from_secs(15), "settings-updates-rebind-15s"),
+        (Duration::from_secs(45), "settings-updates-rebind-45s"),
+    ] {
+        match rebind_scenario(interval, tag).await {
+            Outcome::Conclusive => return,
+            Outcome::TooSlow => {}
+        }
+    }
+    panic!("the machine was too slow for all three intervals: 5 s, 15 s and 45 s");
+}
+
+/// Whether one attempt at the rebind scenario proved the point: the machine got from the start to
+/// the rebind inside the interval's slack, so the check scheduled after the rebind ran on the new
+/// network and the count says it never reached the server.
+enum Outcome {
+    Conclusive,
+    /// The machine took the whole slack to get to the rebind: the scheduled check may already have
+    /// run on the old network, so the scenario proves nothing and the caller can try a longer
+    /// interval.
+    TooSlow,
+}
+
+/// The rebind scenario on its own: a server on `interval` with a library in a scratch directory
+/// named after `tag`, the interface comes back carrying an address the machine does not have, and
+/// the check that follows must fail at the bind instead of reaching the server. The slack is three
+/// fifths of the interval, as the three seconds of the five-second interval this replaced were:
+/// inside it the rebind lands before the scheduled check and the run is conclusive; past it, the
+/// run shuts down cleanly and answers [`Outcome::TooSlow`] instead of failing, because the
+/// scheduled check may already have run on the old network.
+async fn rebind_scenario(interval: Duration, tag: &str) -> Outcome {
     let server = UpdatesServer::start(newer_release());
     let fake = FakeInterfaces::new(vec![interface(IFACE, &["127.0.0.1"])]);
     let options = EngineOptions::new(false)
@@ -5607,22 +5644,19 @@ async fn a_rebind_hands_the_checker_the_new_network() {
         )
         .with_blocklist_from(server.addr)
         .with_updates_at(server.addr)
-        .with_update_interval(Duration::from_secs(5));
+        .with_update_interval(interval);
     // The first check runs at start and anchors the interval, so the slack below is measured
     // from before the start, not after it.
     let started = tokio::time::Instant::now();
-    let served =
-        Served::start_with_options("settings-updates-rebind", options, loopback, |scratch| {
-            Config {
-                privacy: PrivacyConfig {
-                    interface: Some(IFACE.to_string()),
-                    ..PrivacyConfig::default()
-                },
-                check_updates: Some(true),
-                ..with_alice(scratch)
-            }
-        })
-        .await;
+    let served = Served::start_with_options(tag, options, loopback, |scratch| Config {
+        privacy: PrivacyConfig {
+            interface: Some(IFACE.to_string()),
+            ..PrivacyConfig::default()
+        },
+        check_updates: Some(true),
+        ..with_alice(scratch)
+    })
+    .await;
     let client = http();
     let token = bearer(&served).await;
 
@@ -5651,19 +5685,23 @@ async fn a_rebind_hands_the_checker_the_new_network() {
     );
 
     // The interface comes back carrying an address the machine does not have: the watcher reads
-    // the changed list and rebinds, and the checker gets the new network. The interval is five
-    // seconds, so the check that follows runs on the schedule - no save to hand it the network a
-    // second time - and fails at the bind instead of reaching the server. With the old binding it
-    // would have reached it.
+    // the changed list and rebinds, and the checker gets the new network. The check that follows
+    // runs on the schedule - no save to hand it the network a second time - and fails at the bind
+    // instead of reaching the server. With the old binding it would have reached it.
     fake.set(vec![interface(IFACE, &["192.0.2.7"])]);
-    // The rebind lands within a watcher tick of this point. If the machine took more than three
-    // seconds of the five-second interval to get here, the scheduled check may have run before
-    // the rebind and the assertion below would fail for the wrong reason: say so instead.
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "the machine was too slow for this test's interval"
-    );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    // The rebind lands within a watcher tick of this point. If the machine took the whole slack
+    // of the interval to get here, the scheduled check may have run before the rebind and the
+    // assertion below would fail for the wrong reason: shut down cleanly and say too slow, so
+    // the caller can try a longer interval instead of the test failing on a loaded machine.
+    let slack = interval / 5 * 3;
+    if started.elapsed() >= slack {
+        served.stop().await;
+        return Outcome::TooSlow;
+    }
+    // The wait covers the scheduled check: the interval is anchored at the start, so the check
+    // runs at `started + interval`, and the machine gets the same slack after it to fail at the
+    // bind and leave the count where it is.
+    let deadline = started + interval + slack;
     while server.accepted() < 2 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -5675,4 +5713,5 @@ async fn a_rebind_hands_the_checker_the_new_network() {
     );
 
     served.stop().await;
+    Outcome::Conclusive
 }
