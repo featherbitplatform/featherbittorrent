@@ -29,26 +29,37 @@ export const LATEST_RELEASE_URL = `${RELEASES_PREFIX}latest`
 const RELEASES_PATH = 'featherbitplatform/featherbittorrent/releases/'
 
 /**
- * A control character in the raw text: tab, newline and the rest of C0. The parser either strips
- * them or hides them behind a prefix that looks right, so the raw text is refused before it is
- * parsed, the way the Rust side refuses whitespace and control characters.
+ * A control character in the raw text: C0, DEL and the C1 range, which the Rust side refuses as
+ * `char::is_control`. The parser either strips them or hides them behind a prefix that looks
+ * right, so the raw text is refused before it is parsed.
  */
 // The regex is about control characters by definition.
 // eslint-disable-next-line no-control-regex
-const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u
+
+/**
+ * A whitespace character in the raw text, which the Rust side refuses as `char::is_whitespace`:
+ * `\s` plus U+0085, which JS's `\s` does not cover.
+ */
+const WHITESPACE = /[\s\u0085]/u
 
 /**
  * The release page to open for a link GitHub spelled: the parsed, normalised address when it is a
  * release's own page - the latest page, or `tag/` plus exactly one segment - and
- * {@link LATEST_RELEASE_URL} for anything else, a download's asset among them. The kept link is the
- * form the checks judged, never the raw text: a character the parser encodes (a space, a quote)
- * comes back encoded, so what the page opens - or what the desktop app hands to a system opener -
- * is what was checked. The checks run on the parsed address as well as the raw one, because the
- * parser folds `..` segments into the path and the raw text can hide a way out behind a prefix
- * that looks right.
+ * {@link LATEST_RELEASE_URL} for anything else, a download's asset among them. The raw text is
+ * refused before it is parsed the way the Rust side refuses it there: control characters,
+ * whitespace, and a `?` or `#` that leaves an empty query or fragment. The kept link is the form
+ * the checks judged, never the raw text: a character the parser encodes (a quote) comes back
+ * encoded, so what the page opens - or what the desktop app hands to a system opener - is what was
+ * checked. The checks run on the parsed address as well as the raw one, because the parser folds
+ * `..` segments into the path and the raw text can hide a way out behind a prefix that looks right.
  */
 export function releaseLink(url: string): string {
-  if (CONTROL_CHARACTERS.test(url)) return LATEST_RELEASE_URL
+  if (CONTROL_CHARACTERS.test(url) || WHITESPACE.test(url)) return LATEST_RELEASE_URL
+  // An empty query or fragment: the Rust side's `query()` and `fragment()` answer `Some("")` for a
+  // trailing `?` or `#` and are refused, while `search` and `hash` here read as empty strings and
+  // would keep the mark in the `href`.
+  if (url.includes('?') || url.includes('#')) return LATEST_RELEASE_URL
   if (!url.startsWith(RELEASES_PREFIX)) return LATEST_RELEASE_URL
   let parsed: URL
   try {

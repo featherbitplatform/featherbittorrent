@@ -1,7 +1,8 @@
 /**
  * The release link the page may open: a release's own page is kept as it is, and everything else -
  * a look-alike host, a `..` in the path, a query, a fragment, plain `http`, a login in the address,
- * a `javascript:` script, a download's asset - becomes the fallback latest page.
+ * a `javascript:` script, a download's asset, an empty `?` or `#`, whitespace in the raw text -
+ * becomes the fallback latest page.
  *
  * @module updates.test
  */
@@ -57,15 +58,30 @@ describe('releaseLink', () => {
         LATEST_RELEASE_URL,
       )
     }
+    // The page keeps what the server refuses: an empty query or fragment, a space in the tag
+    // (inside or at the end), a no-break space and U+0085 are refused in the raw text here as the
+    // Rust side refuses them, before the parser can strip, fold or encode them.
+    for (const link of [
+      'https://github.com/featherbitplatform/featherbittorrent/releases/tag/v1?',
+      'https://github.com/featherbitplatform/featherbittorrent/releases/tag/v1#',
+      'https://github.com/featherbitplatform/featherbittorrent/releases/tag/a b',
+      'https://github.com/featherbitplatform/featherbittorrent/releases/tag/v1 ',
+      'https://github.com/featherbitplatform/featherbittorrent/releases/tag/a\u00a0b',
+      'https://github.com/featherbitplatform/featherbittorrent/releases/tag/a\u0085b',
+    ]) {
+      expect(releaseLink(link), `the page keeps what the server refuses: ${link}`).toBe(
+        LATEST_RELEASE_URL,
+      )
+    }
   })
 
   it('the_link_kept_is_the_parsed_form', () => {
-    // The kept link is the parsed, normalised address: a character the parser encodes comes back
-    // encoded, never the raw text, so what the page opens is what the checks judged.
+    // The kept link is the parsed, normalised address: a character the parser encodes and the raw
+    // text does not refuse comes back encoded, never the raw text, so what the page opens is what
+    // the checks judged. A space is refused in the raw text (the Rust side refuses whitespace
+    // there too), so the parser never gets to encode it and the link answers the fallback.
     const spaced = 'https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0 name'
-    expect(releaseLink(spaced), 'the link kept is the parsed form, never the raw text').toBe(
-      'https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0%20name',
-    )
+    expect(releaseLink(spaced), 'the page keeps what the server refuses').toBe(LATEST_RELEASE_URL)
     const quoted = 'https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0"1'
     expect(releaseLink(quoted), 'the link kept is the parsed form, never the raw text').toBe(
       'https://github.com/featherbitplatform/featherbittorrent/releases/tag/v0.6.0%221',
