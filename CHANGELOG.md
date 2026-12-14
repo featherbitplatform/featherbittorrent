@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The update check, opt-in: every surface asks once whether to check GitHub for a newer version, the switch lives in the Updates section of Settings, and while it is on the engine asks GitHub's latest-release address once a day through the proxy and the interface the settings name (and never under `--offline`), sending the request and `featherbittorrent/<version>` as the user agent and nothing else. A known update is a dot on the Settings entry plus a notice with a link to the release page: the terminal client prints the address, the web UI opens a new tab, and the desktop app opens the system browser. Nothing is downloaded or installed. ([#119](https://github.com/featherbitplatform/featherbittorrent/pull/119))
+
 ## [0.5.8] - 2026-12-12
 
 ### Changed

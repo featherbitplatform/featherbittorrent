@@ -22,6 +22,7 @@ Binding design: `docs/superpowers/specs/2026-11-14-featherbittorrent-design.md`.
 - **Product copy** (UI strings, docs, README): no emoji and no em-dashes. Naming other torrent clients is allowed, since interop and migration are part of the domain.
 - **No source file headers.** `LICENSE` and `NOTICE` at the root cover everything.
 - **Remote input never panics, hangs or allocates without bound.** A server, a peer or a torrent file must not take the TUI or the server down.
+- **The update check is opt-in and asks one fixed address.** `fbtt_core::update` asks GitHub's latest-release address only when `check_updates` is `true`, through the blocklist's fetcher (the set proxy and interface, nothing under `--offline`), and no build has a setting that changes the address. Tests never ask it: they pass their own answer or a loopback server.
 - **Cross-platform.** Builds and tests pass on macOS, Linux and Windows.
 - **Packages never install, enable or start a service** (the owner's rule): no maintainer scripts, nothing under `/lib/systemd`, `/usr/lib/systemd`, `/etc/systemd`, `/etc/init.d` or `/Library/Launch*`, and no service account created. The systemd, launchd and Task Scheduler examples live under `packaging/` and ship as documentation only: `/usr/share/doc/featherbittorrent/examples/` in the `.deb` and `.rpm`, `examples/` inside the archives. `check_no_service` in `dev/package-linux.sh` enforces it at build time and `dev/smoke-linux.sh` after an install, and a package owns nothing of the user's: `apt purge` and `dnf remove` leave the config and library where they are.
 - **The desktop app's Linux floor is higher: glibc 2.35, built inside `ubuntu:22.04`.** Tauri 2 links WebKitGTK 4.1, GTK 3 and libsoup 3 from the distribution, and Ubuntu 22.04 is the oldest system that has them, so RHEL 9 and its rebuilds are out for the desktop app (the CLI keeps 2.34). `dev/check-linux-binary.sh --desktop` holds the binary to GLIBC_2.35 and to an allow list extended by the libraries it links (`libgtk-3`, `libgdk-3`, `libgdk_pixbuf-2.0`, `libgobject-2.0`, `libglib-2.0`, `libgio-2.0`, `libpango-1.0`, `libcairo`, `libcairo-gobject`, `libdbus-1`, `libwebkit2gtk-4.1`, `libjavascriptcoregtk-4.1`, `libsoup-3.0`); a new library goes into that list and into `bundle.linux` `deb.depends` and `rpm.depends` in `crates/featherbittorrent-desktop/tauri.conf.json` together. The tray's AppIndicator library is dlopened, not linked, so no package declares it. The same no-service rule holds for the desktop packages: no maintainer script, no scriptlet, and start at login is the app's own setting written at runtime, never by a package.
@@ -227,6 +228,8 @@ on the real system, by eye, before a release (the plan's last step is a pass on 
 - MSE playback of a video in WebView2, WKWebView and WebKitGTK.
 - Download from the player (a file the webview cannot play): the save dialog opens, the file is written where
   chosen, and the window stays on the app.
+- The Download button of the Updates section opening the release page in the system browser on each
+  system.
 - Saved passwords in the macOS keychain, the Windows credential manager and a Linux Secret Service, and the
   `This system has no keychain` line where there is none.
 - Serving the web UI to a phone on the same network.
