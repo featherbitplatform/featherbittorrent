@@ -467,19 +467,22 @@ release page in a new tab, and in the desktop app the app opens the system brows
 with it. A server from before the update check answers without the section: it is still listed, like its neighbours,
 and says `This server is too old to change its settings here. Update it to change them.`
 
-The check runs on the server, not in the browser: the server's own engine asks GitHub once a day while the switch is
-on, and at once when it is switched on, and the page only shows what the server answers. What is sent is one request to
-`https://api.github.com/repos/featherbitplatform/featherbittorrent/releases/latest` with the user agent
-`featherbittorrent/<version>` and nothing else: no identifier, no settings, no torrent data. It goes out the way the
-blocklist fetch does, through the proxy and the network interface the Proxy and Privacy sections set, never through the
-system proxy, and does nothing under `serve --offline`. Nothing is downloaded or installed: the notice links to the
-release page.
+The check runs on the server, not in the browser: the server's own engine asks GitHub when the check is switched on,
+and each time it starts while the switch is on (no last-check time is stored), and once a day after that while it keeps
+running; the page only shows what the server answers. What is sent is one request to
+`https://api.github.com/repos/featherbitplatform/featherbittorrent/releases/latest` with the two headers
+`User-Agent: featherbittorrent/<version>` and `Accept: application/vnd.github+json`, and nothing else: no identifier,
+no settings, no torrent data. It goes out the way the blocklist fetch does, through the proxy and the network interface
+the Proxy and Privacy sections set, never through the system proxy, and does nothing under `serve --offline`. Nothing is
+downloaded or installed: the notice links to the release page.
 
 The question: after signing in to a server whose settings say nobody has answered yet (`updates.check: null`), the page
-asks `Check for updates?` once: `Check automatically` switches the check on, and `Not now`, `Escape` and the close
-button leave it off. The answer is saved on the server, so each server asks once and never asks again once answered;
-focus starts on `Not now`, and the dialog works with a keyboard and a TV remote. A save the server refuses keeps the
-question open with the server's reason, and a second `Escape` or the close button then walks away without saving.
+asks `Check for updates?` once. It waits while another dialog is open, while Settings covers the page and while the
+player is full screen, and opens the moment the screen is free. `Check automatically` switches the check on; `Not now`,
+`Escape` and the close button save the answer off (`check_updates: false`), so that server does not ask again. The
+answer is saved on the server, so each server asks once; focus starts on `Not now`, and the dialog works with a keyboard
+and a TV remote. A save the server refuses keeps the question open with the server's reason, and a second `Escape` or
+the close button then walks away without saving; the question returns on the next load.
 
 ### Devices
 
