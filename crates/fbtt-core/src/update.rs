@@ -62,9 +62,11 @@ pub const MAX_BYTES: u64 = 1024 * 1024;
 /// The longest version [`cleaned`] keeps from a remote server's answer: a version longer than this
 /// is not one this product would show, however it parses.
 const MAX_CLEANED_VERSION_CHARS: usize = 64;
-/// The longest link [`cleaned`] keeps from a remote server's answer: a longer one becomes the
-/// fallback instead of travelling.
-const MAX_CLEANED_LINK_CHARS: usize = 2048;
+/// The longest link this product keeps from a remote answer: a longer one becomes the fallback
+/// instead of travelling. `cleaned` bounds the link a remote server's Updates section carries with
+/// it, and the desktop app's open-release command bounds the address the page hands it with the
+/// same bound.
+pub const MAX_CLEANED_LINK_CHARS: usize = 2048;
 
 /// What a check says when the answer is not the JSON it was asked for.
 const NOT_JSON: &str = "the answer is not the one that was asked for";

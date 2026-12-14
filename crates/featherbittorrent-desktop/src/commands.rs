@@ -153,10 +153,14 @@ pub async fn connect(
 
 /// The page to open for a link the page handed over:
 /// [`release_link`](fbtt_core::update::release_link)'s judgement run again in Rust, because the
-/// page's own check is not trusted and the shell opens only what this answers. Whatever the page
-/// sends, only a plain release page under the releases prefix, or the fallback latest page, is
-/// ever opened.
+/// page's own check is not trusted and the shell opens only what this answers. An address longer
+/// than [`MAX_CLEANED_LINK_CHARS`](fbtt_core::update::MAX_CLEANED_LINK_CHARS) is the fallback
+/// without being parsed, the bound the core's `cleaned` uses. Whatever the page sends, only a
+/// release's own page, or the fallback latest page, is ever opened.
 fn release_page_to_open(url: &str) -> String {
+    if url.chars().count() > fbtt_core::update::MAX_CLEANED_LINK_CHARS {
+        return fbtt_core::update::FALLBACK_URL.to_owned();
+    }
     fbtt_core::update::release_link(url)
 }
 
@@ -172,9 +176,11 @@ fn open_release_page_with(
 
 /// Opens the release page `url` names in the system browser, for the update notice's Download. The
 /// page hands over the address its settings answer named, and the address is checked again here in
-/// Rust ([`release_page_to_open`]), so only a plain release page under the releases prefix, or the
-/// fallback latest page, is ever opened, whatever the page sends. The page never calls the opener
-/// plugin itself: this command is the app's one way out to the browser.
+/// Rust ([`release_page_to_open`]), so only a release's own page, or the fallback latest page, is
+/// ever opened, whatever the page sends. The page never calls the opener plugin itself: this
+/// command is the app's one way out to the browser. The address must only ever reach `open_url`
+/// through [`open_release_page_with`], so the check and the bound are the one place a run and the
+/// tests share.
 #[tauri::command]
 pub fn open_release_page(url: String, app: tauri::AppHandle) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
@@ -273,6 +279,12 @@ mod tests {
         use fbtt_core::update::FALLBACK_URL;
         let mut opened: Vec<String> = Vec::new();
         let page = "https://github.com/featherbitplatform/featherbittorrent/releases/tag/v9.9.9";
+        // The bound is the core's own: a valid release page longer than it is the fallback without
+        // being parsed.
+        let long = format!(
+            "https://github.com/featherbitplatform/featherbittorrent/releases/tag/{}",
+            "x".repeat(5000)
+        );
         {
             let mut record = |address: String| -> Result<(), String> {
                 opened.push(address);
@@ -284,6 +296,7 @@ mod tests {
                 "javascript:alert(1)",
                 "https://github.com/featherbitplatform/featherbittorrent/releases/%2e%2e/%2e%2e/evil",
                 "",
+                long.as_str(),
             ] {
                 open_release_page_with(url, &mut record).expect("the command answers");
             }
@@ -292,7 +305,7 @@ mod tests {
         let (refused, kept) = opened.split_at(opened.len() - 1);
         assert!(
             refused.iter().all(|address| address == FALLBACK_URL),
-            "every address that is not a plain release page opens the fallback: {refused:?}"
+            "every address that is not kept opens the fallback: {refused:?}"
         );
         assert_eq!(
             kept,
