@@ -14,8 +14,9 @@
  * link opens the system browser through `ExternalLinkContext`; in a browser it is a new-tab anchor.
  *
  * A server older than the update check answers without the `updates` object: the section says so and
- * shows nothing else, the way the Advanced section says so. (The section is also not listed at all
- * for such a server; the filter lives in `Settings.tsx`.)
+ * shows nothing else, the way the Advanced section says so. The section is listed on every server,
+ * like its neighbours: the list in `sections.ts` names it unconditionally, and the too-old line is
+ * what an older server shows in place of the form.
  *
  * @module components/settings/UpdatesSection
  */
