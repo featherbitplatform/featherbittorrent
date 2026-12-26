@@ -19,13 +19,18 @@ function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 }
 
-function server(roots: string[], dirs: Record<string, string[]>) {
+function server(
+  roots: string[],
+  dirs: Record<string, string[]>,
+  beforeList?: (path: string) => Promise<void> | void,
+) {
   const listed: string[] = []
   const fetchFn = async (input: RequestInfo | URL, _init?: RequestInit): Promise<Response> => {
     const url = String(input)
     if (url === '/api/v1/fs/roots') return json(200, roots)
     if (url.startsWith('/api/v1/fs/list')) {
       const path = new URL(url, BASE).searchParams.get('path') ?? ''
+      if (beforeList !== undefined) await beforeList(path)
       listed.push(path)
       return json(200, { path, dirs: dirs[path] ?? [] })
     }
@@ -134,6 +139,39 @@ describe('the first saved row scroll', () => {
       await waitFor(() => expect(row(container, '/data/saved')).not.toBeNull())
       await flush()
       expect(scrollIntoView).toHaveBeenCalledTimes(1)
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original
+    }
+  })
+})
+
+describe('a pick before the first scroll', () => {
+  it('disarms the initial scroll so a slow folder never moves the list', async () => {
+    let release = () => {}
+    const slow = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const { client } = server(
+      ['/'],
+      { '/': ['slow'], '/slow': ['place'], '/slow/place': [] },
+      async (path) => {
+        if (path === '/slow') await slow
+      },
+    )
+    const scrollIntoView = vi.fn()
+    const original = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = scrollIntoView
+
+    try {
+      const { container } = render(
+        <FolderPicker client={client} value="/slow/place" keep onPathChange={vi.fn()} />,
+      )
+      await waitFor(() => expect(row(container, '/slow')).not.toBeNull())
+      fireEvent.click(row(container, '/') as Element)
+      release()
+      await waitFor(() => expect(row(container, '/slow/place')).not.toBeNull())
+      await flush()
+      expect(scrollIntoView).not.toHaveBeenCalled()
     } finally {
       HTMLElement.prototype.scrollIntoView = original
     }

@@ -313,6 +313,8 @@ export default function FolderPicker({ client, value, onPathChange, start, keep 
   const defaultRoot = start === undefined ? roots[0] : start
 
   function pick(path: string): void {
+    // A person's pick wins over a slow initial reveal: never scroll the list afterwards.
+    initialScrollPending.current = false
     setCreateError(null)
     if (path === value) {
       // Clicking the picked folder again closes its list: the row is the only handle on it.
@@ -329,6 +331,7 @@ export default function FolderPicker({ client, value, onPathChange, start, keep 
 
   /** Make the folder inside the one shown, send the name as typed (the server owns the rules), then open it. */
   async function create(): Promise<void> {
+    initialScrollPending.current = false
     if (creating || folderName.trim() === '' || value === '') return
     setCreating(true)
     try {

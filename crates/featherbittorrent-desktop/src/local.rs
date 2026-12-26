@@ -10,14 +10,16 @@
 //! second app (or a `serve` pointed at the same directories) is refused before it changes anything.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fbtt_core::config::ConfigError;
 use fbtt_core::fs_list::{browse_roots, inside_roots, machine_roots};
 use fbtt_core::{Config, ConfigLoad, EngineOptions, LibraryLock, LockError, Paths, ServerConfig};
 use fbtt_desktop_core::{DesktopPaths, launch_secret};
-use fbtt_server::{DesktopAccess, KeychainCallError, KeychainWorker, Server};
+use fbtt_server::{
+    DesktopAccess, DesktopRoots, KeychainCallError, KeychainWorker, Server, ServerError,
+};
 
 /// What the app says, and the whole of what it says, when its library is already held by another run.
 pub const ALREADY_RUNNING: &str = "featherbittorrent is already running.";
@@ -173,6 +175,8 @@ pub(crate) async fn start_with_options(
         roots: Some(roots),
         proxy_password: Some(proxy_password),
     };
+    let download_dir = config.download_dir.clone();
+    let config_file = library.config_file();
     let server = Server::start_desktop_with_options(
         settings(&engine),
         config,
@@ -182,7 +186,12 @@ pub(crate) async fn start_with_options(
         options,
     )
     .await
-    .map_err(|problem| format!("This computer could not start: {problem}"))?;
+    .map_err(|problem| match problem {
+        ServerError::RootAt { path, .. } if download_dir.starts_with(&path) => {
+            download_folder_problem(&download_dir, &config_file)
+        }
+        other => format!("This computer could not start: {other}"),
+    })?;
     Ok(ThisComputer {
         server,
         secret,
@@ -276,6 +285,23 @@ fn move_password_to_keychain(config: &mut Config, paths: &Paths, store: &Keychai
     }
 }
 
+const DOWNLOAD_FOLDER_PROBLEM_PREFIX: &str = "The download folder ";
+
+/// Whether a start error is the desktop's unusable-default-download-folder refusal.
+pub(crate) fn is_download_folder_problem(problem: &str) -> bool {
+    problem.starts_with(DOWNLOAD_FOLDER_PROBLEM_PREFIX)
+}
+
+/// The line shown when the default download folder cannot be prepared. Both paths are display-safe;
+/// the config path is the full path, not just `config.yaml`'s name.
+fn download_folder_problem(download_dir: &Path, config_file: &Path) -> String {
+    format!(
+        "{DOWNLOAD_FOLDER_PROBLEM_PREFIX}{} cannot be used. Connect the drive and start the app again, or change download_dir in {} to a usable folder.",
+        fbt::display_safe(&download_dir.to_string_lossy(), fbt::MAX_DISPLAY_CHARS),
+        fbt::display_safe(&config_file.to_string_lossy(), fbt::MAX_DISPLAY_CHARS),
+    )
+}
+
 /// The config this desktop engine starts on: a missing `server:` section is added in memory, then the
 /// config is resolved. Runtime-only folders are returned separately by [`run_roots`], so this config can
 /// always be written back without serializing them.
@@ -288,41 +314,63 @@ fn with_allowed_roots(mut config: Config, paths: &Paths) -> Config {
 
 /// The folders this run may name, kept outside `Config` and handed to the server separately.
 ///
-/// A window-only engine ignores the config's roots and uses the download folder, home and the file
-/// system's own roots. A serving engine starts with the config's roots, or the download folder when they
-/// are empty, and appends downloads folders not already inside one of them. Containment is resolved with
-/// [`inside_roots`] over [`browse_roots`], so a link leading out of a root is appended rather than hidden
-/// by a lexical prefix. This function touches the disk and runs on the blocking pool.
-fn run_roots(config: &Config, serve: bool) -> Vec<PathBuf> {
+/// A window-only engine requires the download folder and makes home and the file system's own roots
+/// optional. A serving engine requires the config's roots and the download folder, while unfinished and
+/// watch folders are optional. Required roots come first in the picker, then optional roots. Containment
+/// is resolved with [`inside_roots`] over [`browse_roots`], so a link leading out of a root is included
+/// rather than hidden by a lexical prefix. This function touches the disk and runs on the blocking pool.
+fn run_roots(config: &Config, serve: bool) -> DesktopRoots {
     if !serve {
-        return machine_roots(&config.download_dir);
+        let download_dir = config.download_dir.clone();
+        let optional = machine_roots(&download_dir)
+            .into_iter()
+            .filter(|root| root != &download_dir)
+            .collect();
+        return DesktopRoots {
+            required: vec![download_dir],
+            optional,
+        };
     }
-    let mut roots = config
+
+    let configured = config
         .server
         .as_ref()
         .map(|server| server.allowed_roots.clone())
         .unwrap_or_default();
-    if roots.is_empty() {
-        roots.push(config.download_dir.clone());
+    let mut required = if configured.is_empty() {
+        vec![config.download_dir.clone()]
+    } else {
+        configured
+    };
+    if !folder_contained(&required, &config.download_dir) {
+        required.push(config.download_dir.clone());
     }
-    let folders = [
-        Some(config.download_dir.clone()),
+
+    let mut optional = Vec::new();
+    for folder in [
         config.downloads.unfinished_dir.clone(),
         config.downloads.watch_dir.clone(),
-    ];
-    for folder in folders.into_iter().flatten() {
-        let browse = browse_roots(&roots);
-        // A missing root is about to be created, so its future children are contained lexically.
-        // Existing roots always go through the resolved check, which catches a link leading out.
-        let contained = roots
-            .iter()
-            .any(|root| root == &folder || (!root.exists() && folder.starts_with(root)))
-            || inside_roots(&browse, &folder);
-        if !contained {
-            roots.push(folder);
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let mut roots = required.clone();
+        roots.extend(optional.iter().cloned());
+        if !folder_contained(&roots, &folder) {
+            optional.push(folder);
         }
     }
+    DesktopRoots { required, optional }
+}
+
+/// Whether `folder` is already covered by `roots`, using resolved containment for existing roots. A
+/// missing root is about to be created, so its future children are contained lexically instead.
+fn folder_contained(roots: &[PathBuf], folder: &Path) -> bool {
+    let browse = browse_roots(roots);
     roots
+        .iter()
+        .any(|root| root == folder || (!root.exists() && folder.starts_with(root)))
+        || inside_roots(&browse, folder)
 }
 
 impl ThisComputer {
@@ -844,8 +892,8 @@ pub(crate) mod tests {
 
     /// The saved config must not contain a host-wide root or the person's home directory. The home
     /// path is only named here; no real home directory is listed or written.
-    fn assert_no_machine_roots(paths: &DesktopPaths) {
-        let saved = Config::load_for_edit(&paths.library().config_file())
+    fn assert_no_machine_roots_in_file(file: &std::path::Path) {
+        let saved = Config::load_for_edit(file)
             .expect("the config reads")
             .expect("the config was written");
         let roots = saved
@@ -876,6 +924,10 @@ pub(crate) mod tests {
                 assert_ne!(&root, home, "the home folder was saved");
             }
         }
+    }
+
+    fn assert_no_machine_roots(paths: &DesktopPaths) {
+        assert_no_machine_roots_in_file(&paths.library().config_file());
     }
 
     /// The window-only engine can save a default folder beside the old one, without adding a server
@@ -1045,24 +1097,23 @@ pub(crate) mod tests {
         this.stop().await;
     }
 
-    /// A config renamed aside because it cannot be parsed still leaves a safe base config for the
-    /// first settings save after the window engine starts.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_unparsable_config_does_not_write_runtime_roots_on_the_next_save() {
+    /// A config renamed aside because it cannot be parsed still produces a config with no wide roots.
+    /// This test does not start an engine, so it never uses the host's real Downloads folder.
+    #[test]
+    fn an_unparsable_config_does_not_write_runtime_roots_on_the_next_save() {
         let dir = ScratchDir::new("desktop-local-unparsable-config-speed");
         let paths = scratch_paths(&dir);
         let file = paths.library().config_file();
         std::fs::write(&file, "server: [not, a, section").expect("break the config");
-        let this = start_offline(&paths).await.expect("This computer starts");
+        let config = super::library_config(&paths.library()).expect("the defaults");
+        let config = super::with_allowed_roots(config, &paths.library());
+        let saved_file = dir.path().join("saved-config.yaml");
+        config.save(&saved_file).expect("save to scratch");
         assert!(
             file.with_extension("yaml.bad").exists(),
             "the bad file was kept"
         );
-        let (base, secret) = this.endpoint();
-        let (status, text) = put_json(&base, &secret, "/api/v1/settings/speed", speed_body()).await;
-        assert_eq!(status, StatusCode::OK, "{text}");
-        assert_no_machine_roots(&paths);
-        this.stop().await;
+        assert_no_machine_roots_in_file(&saved_file);
     }
 
     /// An exposed desktop engine pins the config's own root, not an unfinished folder added only to
@@ -1116,38 +1167,60 @@ pub(crate) mod tests {
         this.stop().await;
     }
 
-    /// A download folder below a regular file cannot be made, but the window engine must still start
-    /// and accept a save to a usable folder.
+    /// An unusable default download folder refuses the start with guidance, leaves `session.state`
+    /// byte-for-byte unchanged, and releases the library lock for a later start with a usable folder.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_unmakeable_download_folder_does_not_stop_the_window_engine() {
-        let dir = ScratchDir::new("desktop-local-unmakeable-download");
+    async fn an_unusable_download_folder_refuses_start_without_touching_the_library() {
+        let dir = ScratchDir::new("desktop-local-unusable-download-refused");
         let paths = scratch_paths(&dir);
-        let file = paths.library().config_file();
+        let initial = start_offline(&paths)
+            .await
+            .expect("the initial engine starts");
+        initial.stop().await;
+        let library = paths.library();
+        let state_file = library.state_file();
+        let known_state = std::fs::read(&state_file).expect("the known session state");
+        assert!(!known_state.is_empty(), "the initial engine wrote a state");
+
+        let file = library.config_file();
         let mut config = Config::load_for_edit(&file)
             .expect("the config reads")
             .expect("the scratch config is there");
         let blocker = dir.path().join("regular-file");
         std::fs::write(&blocker, "not a folder").expect("make the regular file");
-        config.download_dir = blocker.join("downloads");
+        let download = blocker.join("downloads");
+        config.download_dir = download.clone();
         config
             .save(&file)
             .expect("write the unusable download folder");
 
-        let this = start_offline(&paths)
+        let problem = start_offline(&paths)
             .await
-            .expect("the window engine starts without the unusable root");
-        let usable = dir.path().join("usable");
-        std::fs::create_dir_all(&usable).expect("make the usable folder");
-        let (base, secret) = this.endpoint();
-        let (status, text) = put_json(
-            &base,
-            &secret,
-            "/api/v1/settings/downloads",
-            downloads_body(&usable),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{text}");
-        this.stop().await;
+            .expect_err("the unusable download folder refuses the start");
+        for expected in [
+            download.to_string_lossy().to_string(),
+            "Connect the drive".to_string(),
+            "start the app again".to_string(),
+            "download_dir".to_string(),
+            library.config_file().to_string_lossy().to_string(),
+        ] {
+            assert!(
+                problem.contains(&expected),
+                "missing {expected:?} in {problem}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&state_file).expect("the state is still there"),
+            known_state,
+            "the refused start did not touch session.state"
+        );
+
+        std::fs::remove_file(&blocker).expect("remove the regular file");
+        std::fs::create_dir_all(&download).expect("make the download folder usable");
+        let later = start_offline(&paths)
+            .await
+            .expect("the lock was released and the later start works");
+        later.stop().await;
     }
 
     /// An unusable watch folder is omitted from the serving engine's roots with a warning, and the
@@ -1162,7 +1235,8 @@ pub(crate) mod tests {
             .expect("the scratch config is there");
         let blocker = dir.path().join("regular-file");
         std::fs::write(&blocker, "not a folder").expect("make the regular file");
-        config.downloads.watch_dir = Some(blocker.join("watch"));
+        let watch = blocker.join("watch");
+        config.downloads.watch_dir = Some(watch.clone());
         config.server = Some(ServerConfig {
             bind: "127.0.0.1:0".parse().expect("a loopback bind"),
             ..ServerConfig::default()
@@ -1173,6 +1247,20 @@ pub(crate) mod tests {
             .await
             .expect("the exposed engine starts without the unusable watch root");
         assert!(this.exposed(), "the engine remains exposed");
+        let (base, secret) = this.endpoint();
+        let answer = tokio::time::timeout(
+            DEADLINE,
+            reqwest::Client::new()
+                .get(format!("{base}/api/v1/fs/roots"))
+                .bearer_auth(&secret)
+                .send(),
+        )
+        .await
+        .expect("an answer within the deadline")
+        .expect("the request completed");
+        assert_eq!(answer.status(), StatusCode::OK);
+        let roots: Vec<String> = answer.json().await.expect("a list of roots");
+        assert!(!roots.contains(&watch.to_string_lossy().to_string()));
         this.stop().await;
     }
 
@@ -1208,7 +1296,7 @@ pub(crate) mod tests {
         let (base, secret) = this.endpoint();
         let client = reqwest::Client::new();
         let mut view = serde_json::Value::Null;
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(DEADLINE, async {
             loop {
                 let response = client
                     .get(format!("{base}/api/v1/settings"))
@@ -1349,15 +1437,26 @@ pub(crate) mod tests {
             machine.len() > 1,
             "a download-only list is not enough: {machine:?}"
         );
-        assert_eq!(roots, machine);
+        assert_eq!(roots.required, vec![download_dir.clone()]);
+        let expected_optional = machine
+            .iter()
+            .filter(|root| *root != &download_dir)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(roots.optional, expected_optional);
         if let Some(home) = fbtt_core::fs_list::browse_paths(&download_dir)
             .get(1)
             .filter(|home| home.is_dir())
         {
             assert!(machine.contains(home), "the real home folder is a root");
         }
-        let unique: std::collections::BTreeSet<_> = roots.iter().collect();
-        assert_eq!(unique.len(), roots.len(), "no root is repeated: {roots:?}");
+        let unique: std::collections::BTreeSet<_> =
+            roots.required.iter().chain(roots.optional.iter()).collect();
+        assert_eq!(
+            unique.len(),
+            roots.required.len() + roots.optional.len(),
+            "no root is repeated"
+        );
         let after = Config::load_for_edit(&library.config_file())
             .expect("the config reads")
             .expect("still there");
@@ -1399,23 +1498,31 @@ pub(crate) mod tests {
         );
         let roots = super::run_roots(&config, true);
         assert_eq!(
-            roots,
-            vec![configured, download.clone(), outside],
-            "configured roots first, then only the outside downloads folders"
+            roots.required,
+            vec![configured, download.clone()],
+            "configured roots and the download folder are required, in that order"
+        );
+        assert_eq!(
+            roots.optional,
+            vec![outside],
+            "only the outside downloads folders are optional"
         );
         assert!(
-            !roots.contains(&inside),
+            !roots.optional.contains(&inside),
             "the contained watch folder is not appended"
         );
         let browse = fbtt_core::fs_list::browse_paths(&download);
         if let Some(home) = browse.get(1) {
             assert!(
-                !roots.contains(home),
+                !roots.required.contains(home) && !roots.optional.contains(home),
                 "home is not added to a serving engine"
             );
         }
         #[cfg(not(windows))]
-        assert!(!roots.contains(&std::path::PathBuf::from("/")));
+        assert!(
+            !roots.required.contains(&std::path::PathBuf::from("/"))
+                && !roots.optional.contains(&std::path::PathBuf::from("/"))
+        );
     }
 
     /// Empty serving roots mean the download folder, not home or `/`; folders below it are already
@@ -1447,7 +1554,8 @@ pub(crate) mod tests {
             vec![download.clone()]
         );
         let roots = super::run_roots(&config, true);
-        assert_eq!(roots, vec![download, outside]);
+        assert_eq!(roots.required, vec![download]);
+        assert_eq!(roots.optional, vec![outside]);
     }
 
     /// A symlink inside a serving root that leads outside it is not considered contained. The runtime
@@ -1477,8 +1585,8 @@ pub(crate) mod tests {
         let config = super::with_allowed_roots(config, &library);
         let roots = super::run_roots(&config, true);
         assert!(
-            roots.contains(&link),
-            "the escaping link was appended: {roots:?}"
+            roots.optional.contains(&link),
+            "the escaping link was appended as optional: {roots:?}"
         );
     }
 

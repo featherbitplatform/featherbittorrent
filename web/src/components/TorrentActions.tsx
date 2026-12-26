@@ -29,6 +29,7 @@ import { useMenuFit } from '../useMenuFit'
 import Button from './Button'
 import FolderPicker from './FolderPicker'
 import TorrentLimits from './TorrentLimits'
+import { useDownloadDefaults } from '../useDownloadDefaults'
 
 const QUEUE_BOTTOM = 2147483647
 
@@ -80,6 +81,7 @@ function MoveDialog({
   onMove(path: string): void
 }) {
   const [path, setPath] = useState('')
+  const defaults = useDownloadDefaults(client)
   const onPathChange = useCallback((next: string) => {
     setPath(next)
   }, [])
@@ -97,7 +99,16 @@ function MoveDialog({
         </h2>
       </div>
       <div className="px-5.5 py-5">
-        <FolderPicker client={client} value={path} onPathChange={onPathChange} />
+        {defaults?.client === client ? (
+          <FolderPicker
+            client={client}
+            value={path}
+            start={defaults.dir}
+            onPathChange={onPathChange}
+          />
+        ) : (
+          <p className="px-3 py-2 font-mono text-[12px] text-muted">Reading the folders...</p>
+        )}
       </div>
       <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-ink-700 px-5.5 py-4">
         <Button data-cancel variant="secondary" onClick={onCancel}>

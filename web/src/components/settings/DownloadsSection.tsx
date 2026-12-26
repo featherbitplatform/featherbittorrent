@@ -81,7 +81,7 @@ function FolderField({ client, label, value, start, onChange }: FolderFieldProps
         {value === '' ? (
           <span className="text-[12px] text-muted">Choose a folder.</span>
         ) : (
-          <code className="min-w-0 truncate font-mono text-[12px] text-strong">{value}</code>
+          <code className="min-w-0 break-all font-mono text-[12px] text-strong">{value}</code>
         )}
         <Button
           variant="secondary"

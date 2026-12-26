@@ -470,9 +470,12 @@ the window is held to the same folders, so turn serving off, or add the folder t
 choose one elsewhere. Before turning serving on, choose a default folder of its own for other machines to
 browse, not the home folder or a whole disk.
 
-An unusable desktop root is skipped with a warning instead of stopping the start, although startup still
-fails if no usable root remains. The blocklist file named at startup is allowed only to the blocklist
-loader and never becomes a folder root.
+When the default download folder is on a drive that is not connected, the app does not start This computer
+and says which folder is missing, so the library is not touched. An unfinished or watch folder that is
+missing is left out until the next start. On Windows, a drive connected while the app runs appears in the
+folder list after the app is restarted. Keep a drive that holds torrents connected when the app starts, and
+use `Recheck` on a torrent whose drive was missing. The blocklist file named at startup is allowed only to
+the blocklist loader and never becomes a folder root.
 
 The app itself is unaffected either way: its window keeps reaching the engine on the private loopback port
 with its own secret, port open or closed, and the sign-in you complete in a browser is the browser's own.

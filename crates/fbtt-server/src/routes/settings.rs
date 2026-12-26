@@ -235,6 +235,8 @@ pub(super) async fn put_downloads(
     // memory, so pinning them would expose the whole disk to the next serving run.
     let roots = shared.served_roots();
     let pin_roots = !shared.auth.secret_only();
+    let desktop_engine = shared.program_editable;
+    let home = fbtt_core::fs_list::home_dir();
     // The automation is put under the settings the file now holds - inside the same lock the write was made
     // under - so the watch folder and the completion program follow a save without a restart, and two saves
     // racing cannot leave it on the older settings. This runs after the write: a write that failed changed
@@ -244,7 +246,13 @@ pub(super) async fn put_downloads(
         .write_config(
             move |config| {
                 if pin_roots {
-                    pin_roots_before_moving(config, &change, &roots);
+                    pin_roots_before_moving(
+                        config,
+                        &change,
+                        &roots,
+                        desktop_engine,
+                        home.as_deref(),
+                    );
                 }
                 config.download_dir = change.default_dir.clone();
                 config.downloads.apply(&change);
@@ -1534,24 +1542,41 @@ fn submitted_folders(change: &DownloadsChange) -> impl Iterator<Item = &Path> {
     .flatten()
 }
 
-/// The folders this run serves, pinned into the file before a change moves the download folder, so the
-/// allowed folders do not move with it.
+/// The config's own roots, pinned into the file before a change moves the download folder when doing so
+/// is safe. On a desktop engine, home, an ancestor of home, and file system roots are never pinned;
+/// leaving the list empty confines the next start to the new default folder. The CLI is unchanged.
 ///
 /// An empty `server.allowed_roots` in the file means "the download folder", which [`Config::resolve`] fills
-/// in at startup with the folders this run serves. Writing a new download folder without first naming the
-/// roots would leave the next run with "the *new* download folder" as its allowed folders, so a change that
-/// moves it pins the roots this run serves into the file first. This is done only when the file already has
-/// a `server` section: adding one where there was none would choose the defaults for an address this server
-/// is not serving on, and a file that named its roots already keeps them.
-fn pin_roots_before_moving(config: &mut Config, change: &DownloadsChange, roots: &[PathBuf]) {
+/// in at startup with the config's roots. Writing a new download folder without first naming the roots
+/// would leave the next run with "the *new* download folder" as its allowed folders, so a change that moves
+/// it pins the config's own roots into the file first. This is done only when the file already has a
+/// `server` section: adding one where there was none would choose the defaults for an address this server
+/// is not serving on, and a file that named its roots already keeps them. `home` is supplied by the caller
+/// so tests can use scratch paths instead of the real home directory.
+fn pin_roots_before_moving(
+    config: &mut Config,
+    change: &DownloadsChange,
+    roots: &[PathBuf],
+    desktop_engine: bool,
+    home: Option<&Path>,
+) {
     if config.download_dir == change.default_dir {
         return;
     }
-    if let Some(server) = config.server.as_mut()
-        && server.allowed_roots.is_empty()
-    {
-        server.allowed_roots = roots.to_vec();
+    let Some(server) = config.server.as_mut() else {
+        return;
+    };
+    if !server.allowed_roots.is_empty() {
+        return;
     }
+    if desktop_engine
+        && roots
+            .iter()
+            .any(|root| root.parent().is_none() || home.is_some_and(|home| home.starts_with(root)))
+    {
+        return;
+    }
+    server.allowed_roots = roots.to_vec();
 }
 
 /// A refused downloads section in this API's error shape: `403 outside_roots` for a folder the server does
@@ -1572,16 +1597,109 @@ fn problem_error(problem: SettingsProblem) -> RouteError {
 #[cfg(test)]
 mod tests {
     use super::{
-        Rollback, engine_refused, keychain_refused, safe_health, safe_health_with_keychain,
+        Rollback, engine_refused, keychain_refused, pin_roots_before_moving, safe_health,
+        safe_health_with_keychain,
     };
     use crate::{KeychainWorker, ProxyPasswordStore};
-    use fbtt_core::ProxySetting;
     use fbtt_core::ProxyType;
     use fbtt_core::proxy::ProxyHealth;
+    use fbtt_core::scratch::ScratchDir;
+    use fbtt_core::{Config, DownloadsChange, ProxySetting, ServerConfig};
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
     const KEYCHAIN_PASSWORD: &str = "keychain-pass-hunter2";
+
+    /// A desktop pin never makes the person's home folder a permanent serving root. The home path is
+    /// a scratch argument, not the host's real home.
+    #[test]
+    fn desktop_pinning_leaves_home_roots_empty() {
+        let dir = ScratchDir::new("settings-desktop-pin-home");
+        let home = dir.path().join("home");
+        let mut config = Config {
+            download_dir: dir.path().join("downloads"),
+            server: Some(ServerConfig::default()),
+            ..Config::default()
+        };
+        let change = DownloadsChange {
+            default_dir: dir.path().join("new-default"),
+            unfinished_dir: None,
+            start_paused: false,
+            watch_dir: None,
+            on_complete: None,
+        };
+        pin_roots_before_moving(
+            &mut config,
+            &change,
+            std::slice::from_ref(&home),
+            true,
+            Some(&home),
+        );
+        assert!(
+            config
+                .server
+                .expect("a server section")
+                .allowed_roots
+                .is_empty()
+        );
+
+        let mut ancestor_config = Config {
+            download_dir: dir.path().join("downloads"),
+            server: Some(ServerConfig::default()),
+            ..Config::default()
+        };
+        pin_roots_before_moving(
+            &mut ancestor_config,
+            &change,
+            &[dir.path().to_path_buf()],
+            true,
+            Some(&home),
+        );
+        assert!(
+            ancestor_config
+                .server
+                .expect("a server section")
+                .allowed_roots
+                .is_empty(),
+            "an ancestor of home is not pinned either"
+        );
+    }
+
+    /// A desktop pin never makes `/` permanent. The home argument is scratch too; no real home is
+    /// read or written by this test.
+    #[cfg(unix)]
+    #[test]
+    fn desktop_pinning_leaves_filesystem_roots_empty() {
+        let dir = ScratchDir::new("settings-desktop-pin-root");
+        let home = dir.path().join("home");
+        let mut config = Config {
+            download_dir: dir.path().join("downloads"),
+            server: Some(ServerConfig::default()),
+            ..Config::default()
+        };
+        let change = DownloadsChange {
+            default_dir: dir.path().join("new-default"),
+            unfinished_dir: None,
+            start_paused: false,
+            watch_dir: None,
+            on_complete: None,
+        };
+        pin_roots_before_moving(
+            &mut config,
+            &change,
+            &[PathBuf::from("/")],
+            true,
+            Some(&home),
+        );
+        assert!(
+            config
+                .server
+                .expect("a server section")
+                .allowed_roots
+                .is_empty()
+        );
+    }
 
     /// A keychain holding [`KEYCHAIN_PASSWORD`] that, when `hold` is set, keeps every `get` waiting until
     /// the test lets it go (or ten seconds pass).

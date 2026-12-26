@@ -83,6 +83,11 @@ impl Root {
     }
 }
 
+/// The person's home directory when the host has one, without reading or listing it.
+pub fn home_dir() -> Option<PathBuf> {
+    UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
+}
+
 /// The folders a listing on this machine may name: the download folder this run saves to, and the
 /// person's own home directory when their host has one.
 ///
@@ -91,8 +96,7 @@ impl Root {
 /// blocking task. A host with no home directory gets the download folder alone.
 pub fn browse_paths(download_dir: &Path) -> Vec<PathBuf> {
     let mut given = vec![download_dir.to_path_buf()];
-    if let Some(dirs) = UserDirs::new() {
-        let home = dirs.home_dir().to_path_buf();
+    if let Some(home) = home_dir() {
         // The same folder named twice would show up twice in the list someone picks from.
         if !given.contains(&home) {
             given.push(home);

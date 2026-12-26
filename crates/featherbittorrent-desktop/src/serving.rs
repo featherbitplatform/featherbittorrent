@@ -145,6 +145,7 @@ impl Serving {
             match local::start_with(&self.paths, serve, self.keychain(), settings.clone()).await {
                 Ok(running) => return Ok(running),
                 Err(problem) if !serve || problem == local::ALREADY_RUNNING => return Err(problem),
+                Err(problem) if local::is_download_folder_problem(&problem) => return Err(problem),
                 Err(problem) => problem,
             }
         };
@@ -413,6 +414,9 @@ impl Serving {
                 let saved = self.save_switch(change.enabled);
                 (Some(running), saved)
             }
+            Err(problem) if change.enabled && local::is_download_folder_problem(&problem) => {
+                (None, Err(problem))
+            }
             Err(problem) if change.enabled => {
                 // Back to the window's own engine, and the switch saved off: the line says why.
                 let back = local::start_with(&self.paths, false, self.keychain(), settings)
@@ -502,8 +506,8 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     use std::time::Duration;
 
-    use fbtt_core::Config;
     use fbtt_core::scratch::ScratchDir;
+    use fbtt_core::{AuthConfig, Config, ServerConfig, UserEntry};
     use reqwest::StatusCode;
 
     use super::{PASSWORD_NEEDED, Serving, ServingRequest};
@@ -875,6 +879,49 @@ mod tests {
             this.stop().await;
         }
         drop(app);
+    }
+
+    /// A refused default download folder is returned to the caller without turning the serving switch
+    /// off in `desktop.yaml`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_download_folder_keeps_the_serving_switch_on() {
+        let dir = ScratchDir::new("desktop-serving-download-refused");
+        let paths = scratch_paths(&dir);
+        let file = paths.library().config_file();
+        let mut config = Config::load_for_edit(&file)
+            .expect("the config reads")
+            .expect("the scratch config is there");
+        let blocker = dir.path().join("regular-file");
+        std::fs::write(&blocker, "not a folder").expect("make the regular file");
+        config.download_dir = blocker.join("downloads");
+        config.server = Some(ServerConfig {
+            bind: "127.0.0.1:0".parse().expect("a loopback bind"),
+            auth: AuthConfig {
+                enabled: Some(true),
+                users: vec![UserEntry {
+                    name: "alice".to_string(),
+                    password_hash: "not-used-before-root-preparation".to_string(),
+                }],
+                ..AuthConfig::default()
+            },
+            ..ServerConfig::default()
+        });
+        config.save(&file).expect("write the serving config");
+        let store = SettingsStore::new(paths.settings_file());
+        store
+            .change(|settings| {
+                settings.serve.enabled = true;
+                Ok(())
+            })
+            .expect("save the switch on");
+        let serving = Serving::new(paths, store.clone(), memory_keychain());
+
+        let problem = serving
+            .start_this_computer(true, offline)
+            .await
+            .expect_err("the download folder refusal is returned");
+        assert!(problem.contains("Connect the drive"), "{problem}");
+        assert!(store.read().expect("the settings read").serve.enabled);
     }
 
     /// With the switch saved on but logins turned off in `config.yaml` since (or every user removed), the
