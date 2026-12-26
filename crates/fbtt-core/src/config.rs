@@ -1363,7 +1363,7 @@ impl Config {
     /// This config as it belongs in a file: the roots unnamed when they are the one directory
     /// [`resolve`](Self::resolve) would fill in anyway, and no `server` section added when this
     /// config has none. See [`save`](Self::save).
-    fn for_the_file(&self) -> Config {
+    pub fn for_the_file(&self) -> Config {
         let mut out = self.clone();
         let pins_only_downloads = out.server.as_ref().is_some_and(|server| {
             server.allowed_roots.len() == 1 && server.allowed_roots[0] == out.download_dir

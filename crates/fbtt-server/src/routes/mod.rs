@@ -116,7 +116,9 @@ pub(crate) struct Shared {
     changing_config: tokio::sync::Mutex<()>,
     /// What this run started on, its folders already rooted in the library. The config to write back
     /// when `config.yaml` is not there yet, so that saving a device cannot invent a different library
-    /// than the one being served.
+    /// than the one being served. Kept as it belongs in a file ([`Config::for_the_file`]): roots that are
+    /// only the resolved download folder are left empty, so a save that moves the folder decides whether
+    /// to pin the old one exactly as it does with a file that is there.
     base_config: Config,
     /// The config as the last write left it, this run's own to begin with: what the settings route
     /// reports the downloads section from, so a screen reads back what a save wrote rather than what the
@@ -301,7 +303,7 @@ impl Shared {
             users: server.auth.users.clone(),
             devices,
             changing_config: tokio::sync::Mutex::new(()),
-            base_config: config,
+            base_config: config.for_the_file(),
             current,
             program_editable,
             paths,

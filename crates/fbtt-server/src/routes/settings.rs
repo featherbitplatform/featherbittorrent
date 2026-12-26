@@ -1605,7 +1605,6 @@ mod tests {
     use fbtt_core::proxy::ProxyHealth;
     use fbtt_core::scratch::ScratchDir;
     use fbtt_core::{Config, DownloadsChange, ProxySetting, ServerConfig};
-    use std::path::PathBuf;
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
@@ -1688,7 +1687,7 @@ mod tests {
         pin_roots_before_moving(
             &mut config,
             &change,
-            &[PathBuf::from("/")],
+            &[std::path::PathBuf::from("/")],
             true,
             Some(&home),
         );

@@ -2824,6 +2824,43 @@ async fn changing_default_folder_pins_empty_roots() {
     served.stop().await;
 }
 
+/// The same on `serve` when `config.yaml` is not there: the save starts from this run's own config, and the
+/// folder it serves is still pinned, so moving the default does not move what other machines may reach.
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_default_folder_without_a_file_pins_the_served_folder() {
+    let served = Served::start("settings-pin-no-file", with_alice).await;
+    let client = http();
+    let token = bearer(&served).await;
+    assert!(!served.file().exists(), "this library has no config.yaml");
+    let old = served.download_dir();
+
+    let moved = old.join("shows");
+    let response = put_bearer(
+        &client,
+        &served.url("/api/v1/settings/downloads"),
+        &token,
+        downloads_body(&moved, None, None, false, None),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK, "a downloads save");
+
+    let after = Config::load_for_edit(&served.file())
+        .expect("the config reads back")
+        .expect("the save wrote a file");
+    assert_eq!(after.download_dir, moved);
+    assert_eq!(
+        after
+            .server
+            .as_ref()
+            .expect("a server section")
+            .allowed_roots,
+        vec![old],
+        "the folder this run serves is pinned",
+    );
+
+    served.stop().await;
+}
+
 /// Every config write goes through one lock, because each is a read-modify-write of the same file: two
 /// that read before either writes leave one of them with a change nobody asked for and the other with
 /// nothing at all. A speed save, a downloads save and a device add, all at once, all end up in the file.

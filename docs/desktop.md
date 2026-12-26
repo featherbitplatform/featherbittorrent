@@ -233,6 +233,15 @@ torrent whose move or program failed keeps the files it has, where they are, and
 
 Settings shows one section at a time, with the list of sections on the left ([docs/web-ui.md](web-ui.md) describes the page). The desktop app adds a `This app` group to it with three sections of their own: `Window` (what closing the window does, `Start at login` and, on Linux, `Use the system title bar`), `Serve the web UI` and `Instances`. `Keyboard shortcuts` sits under `Access` and is editable here. `Torrents` also has a `Proxy` section: the proxy type, host, port and login of the instance you are connected to, described in [docs/web-ui.md](web-ui.md), a `Seeding` section: the share ratio and seeding time, and the action taken when a limit is reached, a `Connection` section: the listening port, port forwarding, the peer limits and encryption, a `Privacy` section: the DHT, peer exchange and local peer discovery switches, the network interface and the IP blocklist, and an `Advanced` section: the disk cache size, the check when a download completes and reserving disk space for new torrents, all described there too. On This computer the password goes into the system keychain, and where there is no keychain it stays in `config.yaml` and the section says so (see [Saved passwords, and the keychain](#saved-passwords-and-the-keychain)). On This computer with Serve the web UI off, the folder picker offers the download folder, the home folder and the whole disk, external drives included, and a blocklist file in `Privacy` may be inside any of those folders. While serving is on, the picker and a blocklist file are held to the serving engine's folders instead; a file anywhere else is refused with `Choose a file inside the server's allowed folders.`, and a web address has no such limit. The Torrents and Access sections belong to the instance you are connected to; the `This app` sections are the app's own and do not change when you switch instance.
 
+When the default download folder is on a drive that is not connected, the app does not start This computer
+and says which folder is missing, so the library is not touched. This check cannot notice a missing drive
+when its mount point is an ordinary folder you can write to: the app then makes the download folder there
+and starts. An unfinished or watch folder that is missing is left out until the next start. On Windows, a
+drive connected while the app runs appears in the folder list after the app is restarted. Keep a drive that
+holds torrents connected when the app starts, and use `Recheck` on a torrent whose drive was missing. The
+blocklist file named at startup is allowed only to the blocklist loader and never becomes a folder root. A
+blocklist file that is missing when the app starts may be refused until the app is restarted.
+
 The same update check is here as in the web UI: the question `Check for updates?` asked once per server, and the `Updates` section of Settings with its switch, the running version and the notice when a check found a newer release ([docs/web-ui.md](web-ui.md) describes both). For `This computer` it is the app's own engine that asks GitHub, and for a remote instance the instance asks it itself. The one difference is the notice's `Download` button: inside the app a new tab would take the window away, so the button opens the release page in the system browser instead, and the app checks the address again before it opens, so only a release's own page, or the latest page, is ever opened. On Linux the button starts the system browser through `xdg-open`, or another desktop opener such as `gio open` or `kde-open` when that one is missing; on macOS and Windows through the system's own handler; on a system with none of them the button does nothing, and the releases are at `https://github.com/featherbitplatform/featherbittorrent/releases`. No package dependency is added for the openers.
 
 ## Instances
@@ -469,13 +478,6 @@ resolved folders named by the Downloads settings. Those additions are in memory 
 the window is held to the same folders, so turn serving off, or add the folder to `server.allowed_roots`, to
 choose one elsewhere. Before turning serving on, choose a default folder of its own for other machines to
 browse, not the home folder or a whole disk.
-
-When the default download folder is on a drive that is not connected, the app does not start This computer
-and says which folder is missing, so the library is not touched. An unfinished or watch folder that is
-missing is left out until the next start. On Windows, a drive connected while the app runs appears in the
-folder list after the app is restarted. Keep a drive that holds torrents connected when the app starts, and
-use `Recheck` on a torrent whose drive was missing. The blocklist file named at startup is allowed only to
-the blocklist loader and never becomes a folder root.
 
 The app itself is unaffected either way: its window keeps reaching the engine on the private loopback port
 with its own secret, port open or closed, and the sign-in you complete in a browser is the browser's own.

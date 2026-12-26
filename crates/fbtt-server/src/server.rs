@@ -86,10 +86,13 @@ pub enum ServerError {
 }
 
 /// The folders a desktop run may name, separated by whether an unusable folder must stop the start.
-/// Required roots are prepared strictly; optional roots are warned about and omitted. The vectors are
-/// kept in picker order: required first, then optional.
+/// Checked and required folders are prepared strictly; optional roots are warned about and omitted. The
+/// roots are kept in picker order: required first, then optional. A checked folder is not a root.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DesktopRoots {
+    /// Folders that must be usable before the engine starts, prepared first and never listed: a download
+    /// folder one of the roots below already covers is still one the library cannot run without.
+    pub check: Vec<PathBuf>,
     /// Folders required for this run, including the default download folder.
     pub required: Vec<PathBuf>,
     /// Folders that may be omitted when they cannot be used.
@@ -1071,7 +1074,9 @@ async fn prepare_optional_roots(configured: &[PathBuf]) -> Result<Vec<fs::Root>,
 }
 
 /// Prepare a desktop run's required roots first and its optional roots second, preserving picker order.
+/// The checked folders come before both, so their problem is the one reported, and are not in the answer.
 async fn prepare_desktop_roots(configured: DesktopRoots) -> Result<Vec<fs::Root>, ServerError> {
+    prepare_required_roots(&configured.check).await?;
     let mut roots = prepare_required_roots(&configured.required).await?;
     roots.extend(prepare_optional_roots(&configured.optional).await?);
     Ok(roots)

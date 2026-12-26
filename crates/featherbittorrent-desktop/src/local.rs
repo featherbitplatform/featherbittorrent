@@ -316,7 +316,10 @@ fn with_allowed_roots(mut config: Config, paths: &Paths) -> Config {
 ///
 /// A window-only engine requires the download folder and makes home and the file system's own roots
 /// optional. A serving engine requires the config's roots and the download folder, while unfinished and
-/// watch folders are optional. Required roots come first in the picker, then optional roots. Containment
+/// watch folders are optional. A serving engine's download folder is also checked on its own, because a
+/// configured root that is there says nothing about a drive mounted below it, and an engine started
+/// without its download folder loses the library's progress; the check adds no row to the picker.
+/// Required roots come first in the picker, then optional roots. Containment
 /// is resolved with [`inside_roots`] over [`browse_roots`], so a link leading out of a root is included
 /// rather than hidden by a lexical prefix. This function touches the disk and runs on the blocking pool.
 fn run_roots(config: &Config, serve: bool) -> DesktopRoots {
@@ -327,6 +330,7 @@ fn run_roots(config: &Config, serve: bool) -> DesktopRoots {
             .filter(|root| root != &download_dir)
             .collect();
         return DesktopRoots {
+            check: Vec::new(),
             required: vec![download_dir],
             optional,
         };
@@ -360,7 +364,11 @@ fn run_roots(config: &Config, serve: bool) -> DesktopRoots {
             optional.push(folder);
         }
     }
-    DesktopRoots { required, optional }
+    DesktopRoots {
+        check: vec![config.download_dir.clone()],
+        required,
+        optional,
+    }
 }
 
 /// Whether `folder` is already covered by `roots`, using resolved containment for existing roots. A
@@ -1097,6 +1105,47 @@ pub(crate) mod tests {
         this.stop().await;
     }
 
+    /// The old default folder is not left behind as an allowed folder when the file was deleted: a scratch
+    /// folder stands in for an old default that was the home folder, which the next serving run would
+    /// otherwise share with other machines for good.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn moving_the_default_after_the_config_was_deleted_leaves_the_roots_empty() {
+        let dir = ScratchDir::new("desktop-local-deleted-config-old-default");
+        let paths = scratch_paths(&dir);
+        let file = paths.library().config_file();
+        let old_default = dir.path().join("home-stand-in");
+        let new_default = dir.path().join("new-default");
+        std::fs::create_dir_all(&old_default).expect("make the old default folder");
+        std::fs::create_dir_all(&new_default).expect("make the new default folder");
+        let mut config = Config::load_for_edit(&file)
+            .expect("the config reads")
+            .expect("the scratch config is there");
+        config.download_dir = old_default;
+        config.save(&file).expect("write the old default");
+
+        let this = start_offline(&paths).await.expect("This computer starts");
+        std::fs::remove_file(&file).expect("delete the config while the engine runs");
+        let (base, secret) = this.endpoint();
+        let (status, text) = put_json(
+            &base,
+            &secret,
+            "/api/v1/settings/downloads",
+            downloads_body(&new_default),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let saved = Config::load_for_edit(&file)
+            .expect("the config reads")
+            .expect("the config was written");
+        assert_eq!(saved.download_dir, new_default);
+        let roots = saved
+            .server
+            .map(|server| server.allowed_roots)
+            .unwrap_or_default();
+        assert!(roots.is_empty(), "the file names no root: {roots:?}");
+        this.stop().await;
+    }
+
     /// A config renamed aside because it cannot be parsed still produces a config with no wide roots.
     /// This test does not start an engine, so it never uses the host's real Downloads folder.
     #[test]
@@ -1221,6 +1270,101 @@ pub(crate) mod tests {
             .await
             .expect("the lock was released and the later start works");
         later.stop().await;
+    }
+
+    /// Serving with a configured root that is there and a download folder inside it that cannot be used is
+    /// refused with the download folder's own line, and `session.state` is left byte for byte. Two ways to
+    /// be unusable that fail on every platform: a path below a regular file, and a regular file itself,
+    /// which containment counts as inside the root.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serving_refuses_an_unusable_download_folder_inside_a_configured_root() {
+        let dir = ScratchDir::new("desktop-local-serving-contained-download-refused");
+        let paths = scratch_paths(&dir);
+        let initial = start_offline(&paths)
+            .await
+            .expect("the initial engine starts");
+        initial.stop().await;
+        let state_file = paths.library().state_file();
+        let known_state = std::fs::read(&state_file).expect("the known session state");
+        assert!(!known_state.is_empty(), "the initial engine wrote a state");
+
+        let file = paths.library().config_file();
+        let parent = dir.path().join("media");
+        std::fs::create_dir_all(&parent).expect("make the configured root");
+        let blocker = parent.join("regular-file");
+        std::fs::write(&blocker, "not a folder").expect("make the regular file");
+        for download in [blocker.join("downloads"), blocker.clone()] {
+            let mut config = Config::load_for_edit(&file)
+                .expect("the config reads")
+                .expect("the scratch config is there");
+            config.download_dir = download.clone();
+            config.server = Some(ServerConfig {
+                bind: "127.0.0.1:0".parse().expect("a loopback bind"),
+                allowed_roots: vec![parent.clone()],
+                ..ServerConfig::default()
+            });
+            config.save(&file).expect("write the serving config");
+
+            let problem = match start_exposed_offline(&paths).await {
+                Ok(started) => {
+                    started.stop().await;
+                    panic!("the engine started without {}", download.display());
+                }
+                Err(problem) => problem,
+            };
+            assert!(super::is_download_folder_problem(&problem), "{problem}");
+            assert!(
+                problem.contains(&download.to_string_lossy().to_string()),
+                "{problem}"
+            );
+            assert_eq!(
+                std::fs::read(&state_file).expect("the state is still there"),
+                known_state,
+                "the refused start did not touch session.state"
+            );
+        }
+    }
+
+    /// A download folder inside a configured root is made before the engine starts, and the folder list
+    /// still names the configured root alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_contained_download_folder_is_made_but_not_listed_twice() {
+        let dir = ScratchDir::new("desktop-local-serving-contained-download-listed-once");
+        let paths = scratch_paths(&dir);
+        let file = paths.library().config_file();
+        let mut config = Config::load_for_edit(&file)
+            .expect("the config reads")
+            .expect("the scratch config is there");
+        let parent = dir.path().join("media");
+        std::fs::create_dir_all(&parent).expect("make the configured root");
+        let download = parent.join("usb").join("downloads");
+        config.download_dir = download.clone();
+        config.server = Some(ServerConfig {
+            bind: "127.0.0.1:0".parse().expect("a loopback bind"),
+            allowed_roots: vec![parent.clone()],
+            ..ServerConfig::default()
+        });
+        config.save(&file).expect("write the serving config");
+
+        let this = start_exposed_offline(&paths)
+            .await
+            .expect("the exposed engine starts");
+        assert!(download.is_dir(), "the download folder was made");
+        let (base, secret) = this.endpoint();
+        let answer = tokio::time::timeout(
+            DEADLINE,
+            reqwest::Client::new()
+                .get(format!("{base}/api/v1/fs/roots"))
+                .bearer_auth(&secret)
+                .send(),
+        )
+        .await
+        .expect("an answer within the deadline")
+        .expect("the request completed");
+        assert_eq!(answer.status(), StatusCode::OK);
+        let roots: Vec<String> = answer.json().await.expect("a list of roots");
+        assert_eq!(roots, vec![parent.to_string_lossy().to_string()]);
+        this.stop().await;
     }
 
     /// An unusable watch folder is omitted from the serving engine's roots with a warning, and the
