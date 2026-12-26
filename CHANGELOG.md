@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Desktop app: downloads can now be saved to any folder on this computer, including the home folder and external drives, while serving remains confined to its configured folders.
+- Desktop app: the download folder of This computer can be any folder on the computer, external drives included, where only subfolders of the current one could be chosen. Adding and moving torrents follow the same rule. While Serve the web UI is on, the folders stay limited to `server.allowed_roots`, or the download folder, and the folders the Downloads settings name. ([#123](https://github.com/featherbitplatform/featherbittorrent/pull/123))
+- Desktop app: when the default download folder cannot be used, for example because its drive is not connected, the message at the start names the folder and says what to do, and the library is left as it is. An unfinished or watch folder that is missing no longer matters to the start. ([#123](https://github.com/featherbitplatform/featherbittorrent/pull/123))
+- The folder list in Settings, Add torrent and Move files scrolls inside its own box and fits a phone screen, and Move files opens on the current default folder. ([#123](https://github.com/featherbitplatform/featherbittorrent/pull/123))
 
 ## [0.6.0] - 2026-12-14
 
