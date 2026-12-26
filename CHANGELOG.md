@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Desktop app: downloads can now be saved to any folder on this computer, including the home folder and external drives, while serving remains confined to its configured folders.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added

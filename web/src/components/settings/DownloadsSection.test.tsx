@@ -44,7 +44,12 @@ function json(status: number, body: unknown): Response {
 /** The real client over a fake fetch that answers the settings routes and the two folder routes. */
 function server(
   downloads: Partial<DownloadsSettings> = {},
-  options: { put?: (body: Record<string, unknown>) => Response; settings?: () => Response } = {},
+  options: {
+    put?: (body: Record<string, unknown>) => Response
+    settings?: () => Response
+    roots?: string[]
+    dirs?: Record<string, string[]>
+  } = {},
 ) {
   const calls: Call[] = []
   const held = { ...BASE, ...downloads }
@@ -56,8 +61,12 @@ function server(
       body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined,
     }
     calls.push(call)
-    if (url === '/api/v1/fs/roots') return json(200, ['/data'])
-    if (url.startsWith('/api/v1/fs/list')) return json(200, { path: '/data', dirs: ['part', 'watch'] })
+    if (url === '/api/v1/fs/roots') return json(200, options.roots ?? ['/data'])
+    if (url.startsWith('/api/v1/fs/list')) {
+      const path = new URL(url, 'http://localhost').searchParams.get('path') ?? ''
+      const dirs = options.dirs ?? { '/data': ['part', 'watch'] }
+      return json(200, { path, dirs: dirs[path] ?? [] })
+    }
     if (call.method === 'PUT') {
       if (options.put !== undefined) return options.put(call.body!)
       const next = { ...held, ...call.body, on_complete: held.on_complete }
@@ -73,6 +82,8 @@ function server(
 const puts = (calls: Call[]) => calls.filter((c) => c.method === 'PUT')
 const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save' }))
 const paused = () => screen.getByRole('checkbox', { name: 'Start torrents paused' }) as HTMLInputElement
+const folderNote = (path: string): string =>
+  document.querySelector(`[data-folder="${path}"]`)?.textContent ?? ''
 
 describe('the Downloads section', () => {
   it('shows what the server holds', async () => {
@@ -226,6 +237,29 @@ describe('the Downloads section', () => {
     save()
     await screen.findByText('Saved.')
     expect(puts(calls)[0].body!.unfinished_dir).toBe('/data/part')
+  })
+
+  it('moves the default note only after the default folder is saved', async () => {
+    const { client } = server(
+      {},
+      { roots: ['/data', '/new'], dirs: { '/data': [], '/new': [] } },
+    )
+    render(<DownloadsSection client={client} />)
+    await screen.findByText('/data')
+    fireEvent.click(screen.getByRole('button', { name: 'Choose Default folder' }))
+    await waitFor(() => {
+      if (document.querySelector('[data-folder="/new"]') === null) throw new Error('roots not loaded')
+    })
+
+    expect(folderNote('/data')).toContain('default')
+    fireEvent.click(document.querySelector('[data-folder="/new"]') as Element)
+    expect(folderNote('/data')).toContain('default')
+    expect(folderNote('/new')).not.toContain('default')
+
+    save()
+    await screen.findByText('Saved.')
+    await waitFor(() => expect(folderNote('/new')).toContain('default'))
+    expect(folderNote('/data')).not.toContain('default')
   })
 
   it('an old server says it is too old and shows no form', async () => {

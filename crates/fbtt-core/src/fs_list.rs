@@ -6,8 +6,9 @@
 //! so it answers with what a picker needs and nothing else: folder names, sorted, no files, no sizes,
 //! nothing hidden. Which folders may be named at all is the caller's: a server keeps
 //! `server.allowed_roots` ([`Root::prepare`]), the local backend keeps its download folder and the
-//! person's home directory ([`browse_roots`]). What a listing then does with that list is decided here,
-//! once.
+//! person's home directory ([`browse_paths`]). The desktop window-only engine can also use
+//! [`machine_roots`], which adds the file system's own roots without writing them to the config. What a
+//! listing then does with that list is decided here, once.
 //!
 //! Two spellings of every root are kept: as it was named, and canonicalised. A path is refused before the
 //! file system is touched at all unless it is absolute, has no `..` in it and sits below a root in one of
@@ -23,6 +24,8 @@
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+
+use directories::UserDirs;
 
 use crate::engine::map::clean;
 
@@ -78,6 +81,56 @@ impl Root {
         }
         Ok(roots)
     }
+}
+
+/// The folders a listing on this machine may name: the download folder this run saves to, and the
+/// person's own home directory when their host has one.
+///
+/// Home is in the list because that is where everything else they own already is. This costs no directory
+/// reads, so the backend's own thread may call it while everything that reads a directory happens on the
+/// blocking task. A host with no home directory gets the download folder alone.
+pub fn browse_paths(download_dir: &Path) -> Vec<PathBuf> {
+    let mut given = vec![download_dir.to_path_buf()];
+    if let Some(dirs) = UserDirs::new() {
+        let home = dirs.home_dir().to_path_buf();
+        // The same folder named twice would show up twice in the list someone picks from.
+        if !given.contains(&home) {
+            given.push(home);
+        }
+    }
+    given
+}
+
+/// The folders the desktop window-only engine may name, in memory and without duplicates.
+///
+/// The download folder comes first even when it does not exist yet, because [`Root::prepare`] makes it.
+/// Home and the file system's own roots come next, but only when they are existing directories. On Unix
+/// the last root is `/`; on Windows every existing drive root from `A:\` to `Z:\` is considered. The
+/// caller decides whether this wide list belongs to a window-only engine or to a server.
+pub fn machine_roots(download_dir: &Path) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    let filesystem_roots: Vec<PathBuf> = (b'A'..=b'Z')
+        .map(|letter| PathBuf::from(format!("{}:{}", letter as char, std::path::MAIN_SEPARATOR)))
+        .collect();
+    #[cfg(not(windows))]
+    let filesystem_roots = vec![PathBuf::from("/")];
+    machine_roots_from(download_dir, browse_paths(download_dir), filesystem_roots)
+}
+
+/// The same list with its candidates supplied, so tests can use scratch folders rather than the host's
+/// home or file system roots. The download folder is the one candidate that need not exist.
+fn machine_roots_from(
+    download_dir: &Path,
+    given: Vec<PathBuf>,
+    filesystem_roots: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for candidate in given.into_iter().chain(filesystem_roots) {
+        if (candidate == download_dir || candidate.is_dir()) && !roots.contains(&candidate) {
+            roots.push(candidate);
+        }
+    }
+    roots
 }
 
 /// The folders a listing browses on the machine it runs on, none of them made: each one in both
@@ -334,10 +387,77 @@ fn listed_dir(roots: &[Root], entry: &std::fs::DirEntry) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Root, browse_roots, inside_lexically, inside_roots, list_dirs};
+    use super::{
+        Root, browse_roots, inside_lexically, inside_roots, list_dirs, machine_roots,
+        machine_roots_from,
+    };
     use crate::scratch::ScratchDir;
     use std::fs;
     use std::path::PathBuf;
+
+    /// The wide list keeps its order, omits missing non-download folders and never repeats a folder.
+    /// All candidates here are scratch paths; the host's home and `/` are only named by the public
+    /// function's own smoke test below, never listed or written.
+    #[test]
+    fn machine_roots_orders_filters_and_deduplicates_candidates() {
+        let dir = ScratchDir::new("fs_list_machine_roots");
+        let download = dir.path().join("downloads");
+        let home = dir.path().join("home");
+        let existing_root = dir.path().join("existing-root");
+        let missing_home = dir.path().join("missing-home");
+        let missing_root = dir.path().join("missing-root");
+        fs::create_dir_all(&home).expect("make the home candidate");
+        fs::create_dir_all(&existing_root).expect("make the file system root candidate");
+
+        let roots = machine_roots_from(
+            &download,
+            vec![
+                download.clone(),
+                home.clone(),
+                missing_home.clone(),
+                download.clone(),
+            ],
+            vec![existing_root.clone(), missing_root.clone(), home.clone()],
+        );
+        assert_eq!(roots, vec![download.clone(), home, existing_root]);
+        assert!(!roots.contains(&missing_home));
+        assert!(!roots.contains(&missing_root));
+        assert!(
+            !download.exists(),
+            "the absent download folder is named without being made"
+        );
+
+        let duplicate = machine_roots_from(
+            &download,
+            vec![download.clone(), download.clone()],
+            vec![download.clone()],
+        );
+        assert_eq!(
+            duplicate,
+            vec![download],
+            "download equal to home appears once"
+        );
+    }
+
+    /// The public function starts with the download folder and returns each candidate once. It only
+    /// checks the host's home and file system roots with `is_dir`; no real directory is listed or written.
+    #[test]
+    fn machine_roots_starts_with_the_download_folder_without_duplicates() {
+        let dir = ScratchDir::new("fs_list_machine_roots_public");
+        let download = dir.path().join("downloads");
+        let roots = machine_roots(&download);
+        assert_eq!(roots.first(), Some(&download));
+        let unique: std::collections::BTreeSet<_> = roots.iter().collect();
+        assert_eq!(unique.len(), roots.len(), "no root is repeated: {roots:?}");
+
+        #[cfg(not(windows))]
+        if std::path::Path::new("/").is_dir() {
+            assert_eq!(
+                roots.last().map(PathBuf::as_path),
+                Some(std::path::Path::new("/"))
+            );
+        }
+    }
 
     /// The roots a person's own machine is browsed with, and the ones a server is started with, differ in
     /// one thing: browsing does not make anything. A download folder that no torrent has made yet is

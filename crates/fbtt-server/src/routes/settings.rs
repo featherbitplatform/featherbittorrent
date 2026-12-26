@@ -231,8 +231,10 @@ pub(super) async fn put_downloads(
     // asks the file system, so it runs on the blocking pool like every other disk call here.
     folders_are_inside(&shared, &change).await?;
     // The roots this run serves, as spelled: pinned into the file before a change moves the download folder,
-    // so the allowed folders do not move with it.
+    // so the allowed folders do not move with it. A window-only desktop engine has wide roots only in
+    // memory, so pinning them would expose the whole disk to the next serving run.
     let roots = shared.served_roots();
+    let pin_roots = !shared.auth.secret_only();
     // The automation is put under the settings the file now holds - inside the same lock the write was made
     // under - so the watch folder and the completion program follow a save without a restart, and two saves
     // racing cannot leave it on the older settings. This runs after the write: a write that failed changed
@@ -241,7 +243,9 @@ pub(super) async fn put_downloads(
     let config = shared
         .write_config(
             move |config| {
-                pin_roots_before_moving(config, &change, &roots);
+                if pin_roots {
+                    pin_roots_before_moving(config, &change, &roots);
+                }
                 config.download_dir = change.default_dir.clone();
                 config.downloads.apply(&change);
                 Ok(())

@@ -13,6 +13,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use fbtt_core::config::ConfigError;
+use fbtt_core::fs_list::machine_roots;
 use fbtt_core::{Config, ConfigLoad, EngineOptions, LibraryLock, LockError, Paths, ServerConfig};
 use fbtt_desktop_core::{DesktopPaths, launch_secret};
 use fbtt_server::{DesktopAccess, KeychainCallError, KeychainWorker, Server};
@@ -141,7 +142,7 @@ pub(crate) async fn start_with_options(
     let (config, engine) = tokio::task::spawn_blocking(move || {
         let mut config = config;
         move_password_to_keychain(&mut config, &paths_for, &store);
-        let config = with_allowed_roots(config, &paths_for);
+        let config = with_allowed_roots(config, &paths_for, serve);
         // The engine logs in with the keychain's password; `config` keeps saying what the file holds,
         // which is what the server reports from and writes back. A keychain that does not answer in time
         // is no password at hand: the engine then starts on the proxy with no login, never direct.
@@ -272,15 +273,38 @@ fn move_password_to_keychain(config: &mut Config, paths: &Paths, store: &Keychai
     }
 }
 
-/// `config` as the engine runs it: a library whose file names no `server:` section (the desktop's default)
-/// gets one in memory, resolved the way `featherbittorrent serve` resolves an absent one, so the folders
-/// the engine may name are the download folder rather than none at all (every add would be refused as
-/// outside the allowed folders). Nothing is written: the file stays the person's own, with no section.
-fn with_allowed_roots(mut config: Config, paths: &Paths) -> Config {
-    if config.server.is_none() {
-        config.server = Some(ServerConfig::default());
+/// `config` as the engine runs it, with the folders this desktop engine may name kept only in memory.
+///
+/// A window-only engine ignores the file's `server.allowed_roots`: its loopback listener and launch
+/// secret are for this window, not for other machines. It uses the download folder, home and the file
+/// system's own roots instead. A serving engine keeps the configured roots, or the download folder when
+/// they are empty, and adds any downloads folder that is not already inside one of them. A missing
+/// `server:` section is added in memory in either mode. This function runs on the blocking pool because
+/// the window-only list checks which folders exist; it never saves this config.
+fn with_allowed_roots(mut config: Config, paths: &Paths, serve: bool) -> Config {
+    config = config.resolve(paths);
+    let download_dir = config.download_dir.clone();
+    let downloads_folders = [
+        Some(download_dir.clone()),
+        config.downloads.unfinished_dir.clone(),
+        config.downloads.watch_dir.clone(),
+    ];
+    let server = config.server.get_or_insert_with(ServerConfig::default);
+    if serve {
+        if server.allowed_roots.is_empty() {
+            server.allowed_roots.push(download_dir);
+        }
+        let mut roots = server.allowed_roots.clone();
+        for folder in downloads_folders.into_iter().flatten() {
+            if !roots.iter().any(|root| folder.starts_with(root)) {
+                roots.push(folder);
+            }
+        }
+        server.allowed_roots = roots;
+    } else {
+        server.allowed_roots = machine_roots(&download_dir);
     }
-    config.resolve(paths)
+    config
 }
 
 impl ThisComputer {
@@ -332,7 +356,7 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use fbtt_core::scratch::ScratchDir;
-    use fbtt_core::{Config, EngineOptions, ProxySetting, ProxyType};
+    use fbtt_core::{Config, EngineOptions, ProxySetting, ProxyType, ServerConfig};
     use fbtt_desktop_core::DesktopPaths;
     use fbtt_server::{KeychainWorker, ProxyPasswordStore};
     use reqwest::StatusCode;
@@ -742,6 +766,143 @@ pub(crate) mod tests {
             .status()
     }
 
+    /// A downloads section that moves only the default folder, with the other folders left off.
+    fn downloads_body(default_dir: &std::path::Path) -> serde_json::Value {
+        serde_json::json!({
+            "default_dir": default_dir.to_string_lossy(),
+            "unfinished_dir": null,
+            "start_paused": false,
+            "watch_dir": null,
+        })
+    }
+
+    /// The window-only engine can save a default folder beside the old one, without adding a server
+    /// section to the file that did not have one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_window_can_save_the_default_folder_outside_the_old_one() {
+        let dir = ScratchDir::new("desktop-local-window-outside-default");
+        let paths = scratch_paths(&dir);
+        let outside = dir.path().join("beside-downloads");
+        std::fs::create_dir_all(&outside).expect("make the outside folder");
+        let this = start_offline(&paths).await.expect("This computer starts");
+        let (base, secret) = this.endpoint();
+        let answer = tokio::time::timeout(
+            DEADLINE,
+            reqwest::Client::new()
+                .put(format!("{base}/api/v1/settings/downloads"))
+                .bearer_auth(&secret)
+                .json(&downloads_body(&outside))
+                .send(),
+        )
+        .await
+        .expect("an answer within the deadline")
+        .expect("the request completed");
+        let status = answer.status();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            answer.text().await.unwrap_or_default()
+        );
+
+        let saved = Config::load_for_edit(&paths.library().config_file())
+            .expect("the config reads")
+            .expect("the scratch config is there");
+        assert_eq!(saved.download_dir, outside);
+        assert!(
+            saved.server.is_none(),
+            "the file still has no server section"
+        );
+        this.stop().await;
+    }
+
+    /// A magnet can name a folder beside the download folder when the engine belongs to this window.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_magnet_add_outside_the_download_folder_succeeds() {
+        let dir = ScratchDir::new("desktop-local-window-outside-magnet");
+        let paths = scratch_paths(&dir);
+        let outside = dir.path().join("magnet-outside");
+        std::fs::create_dir_all(&outside).expect("make the outside folder");
+        let this = start_offline(&paths).await.expect("This computer starts");
+        let (base, secret) = this.endpoint();
+        let body = serde_json::json!({
+            "magnet": format!("magnet:?xt=urn:btih:{}", "cd".repeat(20)),
+            "save_path": outside.to_string_lossy(),
+        });
+        let added = tokio::time::timeout(
+            DEADLINE,
+            reqwest::Client::new()
+                .post(format!("{base}/api/v1/torrents"))
+                .bearer_auth(&secret)
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .send(),
+        )
+        .await
+        .expect("an answer within the deadline")
+        .expect("the request completed");
+        let status = added.status();
+        assert!(
+            status.is_success(),
+            "{status}: {}",
+            added.text().await.unwrap_or_default()
+        );
+        this.stop().await;
+    }
+
+    /// Moving the default folder never pins the window's wide, in-memory roots into a file that had
+    /// an empty `server.allowed_roots` list.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changing_the_folder_never_writes_the_whole_disk_into_the_config() {
+        let dir = ScratchDir::new("desktop-local-window-no-wide-pin");
+        let paths = scratch_paths(&dir);
+        let file = paths.library().config_file();
+        let mut config = Config::load_for_edit(&file)
+            .expect("the config reads")
+            .expect("the scratch config is there");
+        config.server = Some(ServerConfig {
+            allowed_roots: Vec::new(),
+            ..ServerConfig::default()
+        });
+        config.save(&file).expect("write the empty roots");
+        let outside = dir.path().join("outside-with-empty-roots");
+        std::fs::create_dir_all(&outside).expect("make the outside folder");
+
+        let this = start_offline(&paths).await.expect("This computer starts");
+        let (base, secret) = this.endpoint();
+        let answer = tokio::time::timeout(
+            DEADLINE,
+            reqwest::Client::new()
+                .put(format!("{base}/api/v1/settings/downloads"))
+                .bearer_auth(&secret)
+                .json(&downloads_body(&outside))
+                .send(),
+        )
+        .await
+        .expect("an answer within the deadline")
+        .expect("the request completed");
+        let status = answer.status();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            answer.text().await.unwrap_or_default()
+        );
+
+        let saved = Config::load_for_edit(&file)
+            .expect("the config reads")
+            .expect("the config is still there");
+        assert_eq!(saved.download_dir, outside);
+        assert!(
+            saved
+                .server
+                .as_ref()
+                .is_some_and(|server| server.allowed_roots.is_empty()),
+            "the file's allowed roots stayed empty"
+        );
+        this.stop().await;
+    }
+
     /// The engine answers on loopback, opens for the launch secret and nothing else, and holds the library
     /// so a second start on the same directories is refused with the one line the app shows.
     #[tokio::test(flavor = "multi_thread")]
@@ -789,9 +950,9 @@ pub(crate) mod tests {
     }
 
     /// The first run on a library with no config.yaml: the config it writes names no server, and the
-    /// engine's copy has the download folder as its one allowed root, as `serve` would have it. Nothing
-    /// starts and nothing is created but the scratch config file (the download folder may be the host's,
-    /// so it is only named, never made).
+    /// window-only engine's in-memory list starts with the download folder, followed by the existing
+    /// home and file system roots. Nothing starts and nothing is created but the scratch config file
+    /// (the download folder may be the host's, so it is only named, never made).
     #[test]
     fn a_fresh_library_gets_the_download_folder_as_its_root() {
         let dir = ScratchDir::new("desktop-local-fresh-roots-unit");
@@ -806,15 +967,84 @@ pub(crate) mod tests {
         assert!(written.server.is_none(), "no server section was written");
 
         let download_dir = config.download_dir.clone();
-        let engine = super::with_allowed_roots(config, &library);
-        assert_eq!(
-            engine.server.expect("a section in memory").allowed_roots,
-            vec![download_dir]
-        );
+        let engine = super::with_allowed_roots(config, &library, false);
+        let roots = engine.server.expect("a section in memory").allowed_roots;
+        assert_eq!(roots.first(), Some(&download_dir));
+        let unique: std::collections::BTreeSet<_> = roots.iter().collect();
+        assert_eq!(unique.len(), roots.len(), "no root is repeated: {roots:?}");
         let after = Config::load_for_edit(&library.config_file())
             .expect("the config reads")
             .expect("still there");
         assert!(after.server.is_none(), "still no server section on disk");
+    }
+
+    /// Serving keeps the configured roots and appends only downloads folders outside them. Home and
+    /// file system roots are not added, and a watch folder already inside a root is not repeated.
+    #[test]
+    fn serving_roots_stay_confined_and_append_only_outside_download_folders() {
+        let dir = ScratchDir::new("desktop-local-serving-roots");
+        let paths = scratch_paths(&dir);
+        let library = paths.library();
+        let mut config = Config::load_for_edit(&library.config_file())
+            .expect("the config reads")
+            .expect("the scratch config is there");
+        let download = dir.path().join("downloads");
+        let configured = dir.path().join("configured");
+        let outside = dir.path().join("unfinished-outside");
+        let inside = configured.join("watch");
+        std::fs::create_dir_all(&outside).expect("make the outside folder");
+        config.download_dir = download.clone();
+        config.downloads.unfinished_dir = Some(outside.clone());
+        config.downloads.watch_dir = Some(inside.clone());
+        config.server = Some(ServerConfig {
+            allowed_roots: vec![configured.clone()],
+            ..ServerConfig::default()
+        });
+
+        let engine = super::with_allowed_roots(config, &library, true);
+        let roots = engine.server.expect("a section in memory").allowed_roots;
+        assert_eq!(
+            roots,
+            vec![configured, download.clone(), outside],
+            "configured roots first, then only the outside downloads folders"
+        );
+        assert!(
+            !roots.contains(&inside),
+            "the contained watch folder is not appended"
+        );
+        let browse = fbtt_core::fs_list::browse_paths(&download);
+        if let Some(home) = browse.get(1) {
+            assert!(
+                !roots.contains(home),
+                "home is not added to a serving engine"
+            );
+        }
+        #[cfg(not(windows))]
+        assert!(!roots.contains(&std::path::PathBuf::from("/")));
+    }
+
+    /// Empty serving roots mean the download folder, not home or `/`; folders below it are already
+    /// covered, while an outside watch folder is appended once.
+    #[test]
+    fn serving_empty_roots_use_the_download_folder_and_its_download_folders() {
+        let dir = ScratchDir::new("desktop-local-serving-empty-roots");
+        let paths = scratch_paths(&dir);
+        let library = paths.library();
+        let mut config = Config::load_for_edit(&library.config_file())
+            .expect("the config reads")
+            .expect("the scratch config is there");
+        let download = dir.path().join("downloads");
+        let inside = download.join("unfinished");
+        let outside = dir.path().join("watch-outside");
+        std::fs::create_dir_all(&outside).expect("make the outside folder");
+        config.download_dir = download.clone();
+        config.downloads.unfinished_dir = Some(inside);
+        config.downloads.watch_dir = Some(outside.clone());
+        config.server = Some(ServerConfig::default());
+
+        let engine = super::with_allowed_roots(config, &library, true);
+        let roots = engine.server.expect("a section in memory").allowed_roots;
+        assert_eq!(roots, vec![download, outside]);
     }
 
     /// A config.yaml whose `proxy:` cannot be used is the startup problem: This computer does not start an

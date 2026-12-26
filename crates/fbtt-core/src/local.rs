@@ -12,11 +12,10 @@
 //! new one, never between them.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use directories::UserDirs;
 use fbt::{
     AddTorrent, InfoHashV1, InfoHashes, Magnet, Metainfo, Priority, RateLimit, RemoveMode, Session,
     SessionError, Settings, TorrentHandle,
@@ -493,26 +492,6 @@ fn rows(
             .map(|stats| stats.nodes_v4.saturating_add(stats.nodes_v6)),
     };
     (torrents, totals)
-}
-
-/// The folders a listing on this machine may name: the download folder this run saves to, and the
-/// person's own home directory when their host has one.
-///
-/// Home is in the list because that is where everything else they own already is, and it is also the
-/// bound that keeps a picker inside the two places a torrent plausibly goes rather than anywhere on the
-/// file system. This costs no directory reads - which is why the backend's own thread may call it, while
-/// everything that does read a directory happens in the blocking task ([`Backend::list_dirs"]). A host
-/// with no home directory gets the download folder alone, which is the one thing a listing can say here.
-fn browse_paths(download_dir: &Path) -> Vec<PathBuf> {
-    let mut given = vec![download_dir.to_path_buf()];
-    if let Some(dirs) = UserDirs::new() {
-        let home = dirs.home_dir().to_path_buf();
-        // The same folder named twice would show up twice in the list someone picks from.
-        if !given.contains(&home) {
-            given.push(home);
-        }
-    }
-    given
 }
 
 /// One browse of this machine's folders, answered: the folders to start from when none was named, and
@@ -1881,8 +1860,8 @@ impl Backend {
     async fn list_dirs(&mut self, path: Option<PathBuf>) {
         let asked = path.clone();
         // Which folders may be named at all is this backend's own rule, and reading it costs no directory
-        // reads (see `browse_paths`); the task below does all of those.
-        let browsable = browse_paths(&self.config.download_dir);
+        // reads (see [`fs_list::browse_paths`]); the task below does all of those.
+        let browsable = fs_list::browse_paths(&self.config.download_dir);
         let roots = browsable.clone();
         let outcome = tokio::task::spawn_blocking(move || listing_of(browsable, path)).await;
         self.dirs = Some(match outcome {
