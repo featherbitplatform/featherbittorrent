@@ -741,6 +741,11 @@ async fn blocklist_is_inside(shared: &Arc<Shared>, source: Option<&str>) -> Resu
     else {
         return Ok(());
     };
+    // A desktop engine may keep the file it started with even when that file is outside the folder
+    // roots. Its loader has a file-only exception; a different path still goes through the normal check.
+    if shared.program_editable && shared.current_config().privacy.blocklist.as_deref() == source {
+        return Ok(());
+    }
     let roots = Arc::clone(&shared.roots);
     let inside = tokio::task::spawn_blocking(move || inside_roots(&roots, &path))
         .await

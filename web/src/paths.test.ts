@@ -22,6 +22,7 @@ describe('folder path helpers', () => {
   it('foldersTo builds the chain with childPath for POSIX and Windows', () => {
     expect(foldersTo('/', '/mnt/usb/x')).toEqual(['/', '/mnt', '/mnt/usb', '/mnt/usb/x'])
     expect(foldersTo('/home/ann/dl', '/home/ann/dl')).toEqual(['/home/ann/dl'])
+    expect(foldersTo('/data', '/data/a\\b')).toEqual(['/data', '/data/a\\b'])
     expect(foldersTo('C:\\', 'C:\\Users\\ann')).toEqual(['C:\\', 'C:\\Users', 'C:\\Users\\ann'])
     expect(foldersTo('/srv/downloads', '/srv/downloads-wide')).toEqual([])
   })

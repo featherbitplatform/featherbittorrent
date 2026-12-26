@@ -135,6 +135,9 @@ pub(crate) struct Shared {
     /// answers to itself. See [`fs`]. An `Arc<[..]>` rather than a `Vec` because listing a folder runs on
     /// the blocking pool and hands the roots no ownership it should not have to share.
     roots: Arc<[fs::Root]>,
+    /// The config's own roots when this run started, kept separately from the runtime roots for
+    /// pinning a downloads save. Runtime-only folders never enter this list.
+    config_roots: Arc<[std::path::PathBuf]>,
     /// The library being served, for the routes that answer about a torrent ([`stream`]): which torrents
     /// there are, whether one's metadata has arrived, which files it has. fbt-api holds its own clone of the
     /// same session ([`crate::Server`]), and every clone is the same session, so the address this route
@@ -282,6 +285,7 @@ impl Shared {
         // The login stores are built from the server section; a config with none is the defaults, which is
         // what `Server::build` serves on in the same case.
         let server = config.server.clone().unwrap_or_default();
+        let config_roots = server.allowed_roots.clone();
         let devices = Mutex::new(DeviceTable::build(&server.auth.devices));
         // A launch secret means the desktop app started this engine - with `expose` off it is the app's
         // own alone, with it on the secret is accepted beside the config's logins - and only then may a
@@ -302,6 +306,7 @@ impl Shared {
             program_editable,
             paths,
             roots: roots.into(),
+            config_roots: config_roots.into(),
             session,
             base_settings: Mutex::new(base_settings),
             running_connection,
@@ -835,10 +840,10 @@ impl Shared {
         locked(&self.current).clone()
     }
 
-    /// The folders this run serves, as `config.yaml` spells them: what a submitted downloads folder has to
-    /// be inside, and what gets pinned into the file before a change moves the download folder.
+    /// The config's own roots when this run started, as `config.yaml` spells them. These are the roots
+    /// a downloads save may pin; runtime-only additions are deliberately not included.
     pub(crate) fn served_roots(&self) -> Vec<std::path::PathBuf> {
-        self.roots.iter().map(|root| root.given.clone()).collect()
+        self.config_roots.to_vec()
     }
 
     /// The folders this run serves in both spellings, given and canonical: what a submitted downloads

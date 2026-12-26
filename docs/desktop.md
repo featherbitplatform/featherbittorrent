@@ -467,7 +467,12 @@ setting off until you turn it on again with a user name and a password.
 Other machines stay inside `server.allowed_roots`, or the download folder when that list is empty, plus the
 resolved folders named by the Downloads settings. Those additions are in memory only. While serving is on,
 the window is held to the same folders, so turn serving off, or add the folder to `server.allowed_roots`, to
-choose one elsewhere.
+choose one elsewhere. Before turning serving on, choose a default folder of its own for other machines to
+browse, not the home folder or a whole disk.
+
+An unusable desktop root is skipped with a warning instead of stopping the start, although startup still
+fails if no usable root remains. The blocklist file named at startup is allowed only to the blocklist
+loader and never becomes a folder root.
 
 The app itself is unaffected either way: its window keeps reaching the engine on the private loopback port
 with its own secret, port open or closed, and the sign-in you complete in a browser is the browser's own.

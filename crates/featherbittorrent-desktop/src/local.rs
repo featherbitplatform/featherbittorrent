@@ -10,10 +10,11 @@
 //! second app (or a `serve` pointed at the same directories) is refused before it changes anything.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use fbtt_core::config::ConfigError;
-use fbtt_core::fs_list::machine_roots;
+use fbtt_core::fs_list::{browse_roots, inside_roots, machine_roots};
 use fbtt_core::{Config, ConfigLoad, EngineOptions, LibraryLock, LockError, Paths, ServerConfig};
 use fbtt_desktop_core::{DesktopPaths, launch_secret};
 use fbtt_server::{DesktopAccess, KeychainCallError, KeychainWorker, Server};
@@ -139,10 +140,11 @@ pub(crate) async fn start_with_options(
     // and a call that lands late still lands in order.
     let store = Arc::clone(&proxy_password);
     let paths_for = library.clone();
-    let (config, engine) = tokio::task::spawn_blocking(move || {
+    let (config, engine, roots) = tokio::task::spawn_blocking(move || {
         let mut config = config;
         move_password_to_keychain(&mut config, &paths_for, &store);
-        let config = with_allowed_roots(config, &paths_for, serve);
+        let config = with_allowed_roots(config, &paths_for);
+        let roots = run_roots(&config, serve);
         // The engine logs in with the keychain's password; `config` keeps saying what the file holds,
         // which is what the server reports from and writes back. A keychain that does not answer in time
         // is no password at hand: the engine then starts on the proxy with no login, never direct.
@@ -159,7 +161,7 @@ pub(crate) async fn start_with_options(
                 }
             };
         }
-        (config, engine)
+        (config, engine, roots)
     })
     .await
     .map_err(|problem| format!("This computer could not start: {problem}"))?;
@@ -168,6 +170,7 @@ pub(crate) async fn start_with_options(
         launch_secret: secret.clone(),
         origins: vec![desktop_origin().to_string()],
         expose: serve,
+        roots: Some(roots),
         proxy_password: Some(proxy_password),
     };
     let server = Server::start_desktop_with_options(
@@ -273,38 +276,53 @@ fn move_password_to_keychain(config: &mut Config, paths: &Paths, store: &Keychai
     }
 }
 
-/// `config` as the engine runs it, with the folders this desktop engine may name kept only in memory.
+/// The config this desktop engine starts on: a missing `server:` section is added in memory, then the
+/// config is resolved. Runtime-only folders are returned separately by [`run_roots`], so this config can
+/// always be written back without serializing them.
+fn with_allowed_roots(mut config: Config, paths: &Paths) -> Config {
+    if config.server.is_none() {
+        config.server = Some(ServerConfig::default());
+    }
+    config.resolve(paths)
+}
+
+/// The folders this run may name, kept outside `Config` and handed to the server separately.
 ///
-/// A window-only engine ignores the file's `server.allowed_roots`: its loopback listener and launch
-/// secret are for this window, not for other machines. It uses the download folder, home and the file
-/// system's own roots instead. A serving engine keeps the configured roots, or the download folder when
-/// they are empty, and adds any downloads folder that is not already inside one of them. A missing
-/// `server:` section is added in memory in either mode. This function runs on the blocking pool because
-/// the window-only list checks which folders exist; it never saves this config.
-fn with_allowed_roots(mut config: Config, paths: &Paths, serve: bool) -> Config {
-    config = config.resolve(paths);
-    let download_dir = config.download_dir.clone();
-    let downloads_folders = [
-        Some(download_dir.clone()),
+/// A window-only engine ignores the config's roots and uses the download folder, home and the file
+/// system's own roots. A serving engine starts with the config's roots, or the download folder when they
+/// are empty, and appends downloads folders not already inside one of them. Containment is resolved with
+/// [`inside_roots`] over [`browse_roots`], so a link leading out of a root is appended rather than hidden
+/// by a lexical prefix. This function touches the disk and runs on the blocking pool.
+fn run_roots(config: &Config, serve: bool) -> Vec<PathBuf> {
+    if !serve {
+        return machine_roots(&config.download_dir);
+    }
+    let mut roots = config
+        .server
+        .as_ref()
+        .map(|server| server.allowed_roots.clone())
+        .unwrap_or_default();
+    if roots.is_empty() {
+        roots.push(config.download_dir.clone());
+    }
+    let folders = [
+        Some(config.download_dir.clone()),
         config.downloads.unfinished_dir.clone(),
         config.downloads.watch_dir.clone(),
     ];
-    let server = config.server.get_or_insert_with(ServerConfig::default);
-    if serve {
-        if server.allowed_roots.is_empty() {
-            server.allowed_roots.push(download_dir);
+    for folder in folders.into_iter().flatten() {
+        let browse = browse_roots(&roots);
+        // A missing root is about to be created, so its future children are contained lexically.
+        // Existing roots always go through the resolved check, which catches a link leading out.
+        let contained = roots
+            .iter()
+            .any(|root| root == &folder || (!root.exists() && folder.starts_with(root)))
+            || inside_roots(&browse, &folder);
+        if !contained {
+            roots.push(folder);
         }
-        let mut roots = server.allowed_roots.clone();
-        for folder in downloads_folders.into_iter().flatten() {
-            if !roots.iter().any(|root| folder.starts_with(root)) {
-                roots.push(folder);
-            }
-        }
-        server.allowed_roots = roots;
-    } else {
-        server.allowed_roots = machine_roots(&download_dir);
     }
-    config
+    roots
 }
 
 impl ThisComputer {
@@ -417,6 +435,22 @@ pub(crate) mod tests {
                 paths,
                 false,
                 KeychainWorker::new(store),
+                offline,
+                EngineOptions::new(true),
+            ),
+        )
+        .await
+        .expect("This computer started within the deadline")
+    }
+
+    /// This computer with Serve the web UI on, kept on a loopback port chosen by the OS.
+    async fn start_exposed_offline(paths: &DesktopPaths) -> Result<ThisComputer, String> {
+        tokio::time::timeout(
+            DEADLINE,
+            start_with_options(
+                paths,
+                true,
+                memory_store(),
                 offline,
                 EngineOptions::new(true),
             ),
@@ -776,6 +810,74 @@ pub(crate) mod tests {
         })
     }
 
+    fn speed_body() -> serde_json::Value {
+        serde_json::json!({
+            "download_kib": 1,
+            "upload_kib": 1,
+            "active_downloads": null,
+            "active_seeds": null,
+            "active_total": null,
+        })
+    }
+
+    async fn put_json(
+        base: &str,
+        secret: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, String) {
+        let answer = tokio::time::timeout(
+            DEADLINE,
+            reqwest::Client::new()
+                .put(format!("{base}{path}"))
+                .bearer_auth(secret)
+                .json(&body)
+                .send(),
+        )
+        .await
+        .expect("an answer within the deadline")
+        .expect("the request completed");
+        let status = answer.status();
+        let text = answer.text().await.expect("a response body");
+        (status, text)
+    }
+
+    /// The saved config must not contain a host-wide root or the person's home directory. The home
+    /// path is only named here; no real home directory is listed or written.
+    fn assert_no_machine_roots(paths: &DesktopPaths) {
+        let saved = Config::load_for_edit(&paths.library().config_file())
+            .expect("the config reads")
+            .expect("the config was written");
+        let roots = saved
+            .server
+            .as_ref()
+            .map(|server| server.allowed_roots.clone())
+            .unwrap_or_default();
+        let home = fbtt_core::fs_list::browse_paths(&saved.download_dir)
+            .get(1)
+            .cloned();
+        for root in roots {
+            #[cfg(not(windows))]
+            assert_ne!(
+                root,
+                std::path::PathBuf::from("/"),
+                "a filesystem root was saved"
+            );
+            #[cfg(windows)]
+            for letter in b'A'..=b'Z' {
+                let drive = std::path::PathBuf::from(format!(
+                    "{}:{}",
+                    letter as char,
+                    std::path::MAIN_SEPARATOR
+                ));
+                assert_ne!(root, drive, "a drive root was saved");
+            }
+            if let Some(home) = &home {
+                assert_ne!(&root, home, "the home folder was saved");
+            }
+        }
+    }
+
     /// The window-only engine can save a default folder beside the old one, without adding a server
     /// section to the file that did not have one.
     #[tokio::test(flavor = "multi_thread")]
@@ -903,6 +1005,270 @@ pub(crate) mod tests {
         this.stop().await;
     }
 
+    /// Deleting the config while the window engine runs must not make a later speed save serialize
+    /// the runtime's wide roots into the replacement file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_the_config_then_saving_speed_does_not_write_runtime_roots() {
+        let dir = ScratchDir::new("desktop-local-deleted-config-speed");
+        let paths = scratch_paths(&dir);
+        let this = start_offline(&paths).await.expect("This computer starts");
+        let file = paths.library().config_file();
+        std::fs::remove_file(&file).expect("delete the config while the engine runs");
+        let (base, secret) = this.endpoint();
+        let (status, text) = put_json(&base, &secret, "/api/v1/settings/speed", speed_body()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_no_machine_roots(&paths);
+        this.stop().await;
+    }
+
+    /// The same missing-file case through the downloads route, which also moves the default folder
+    /// outside the old one and therefore exercises the pinning path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_the_config_then_saving_downloads_does_not_write_runtime_roots() {
+        let dir = ScratchDir::new("desktop-local-deleted-config-downloads");
+        let paths = scratch_paths(&dir);
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("make the outside folder");
+        let this = start_offline(&paths).await.expect("This computer starts");
+        let file = paths.library().config_file();
+        std::fs::remove_file(&file).expect("delete the config while the engine runs");
+        let (base, secret) = this.endpoint();
+        let (status, text) = put_json(
+            &base,
+            &secret,
+            "/api/v1/settings/downloads",
+            downloads_body(&outside),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_no_machine_roots(&paths);
+        this.stop().await;
+    }
+
+    /// A config renamed aside because it cannot be parsed still leaves a safe base config for the
+    /// first settings save after the window engine starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unparsable_config_does_not_write_runtime_roots_on_the_next_save() {
+        let dir = ScratchDir::new("desktop-local-unparsable-config-speed");
+        let paths = scratch_paths(&dir);
+        let file = paths.library().config_file();
+        std::fs::write(&file, "server: [not, a, section").expect("break the config");
+        let this = start_offline(&paths).await.expect("This computer starts");
+        assert!(
+            file.with_extension("yaml.bad").exists(),
+            "the bad file was kept"
+        );
+        let (base, secret) = this.endpoint();
+        let (status, text) = put_json(&base, &secret, "/api/v1/settings/speed", speed_body()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_no_machine_roots(&paths);
+        this.stop().await;
+    }
+
+    /// An exposed desktop engine pins the config's own root, not an unfinished folder added only to
+    /// this run's API roots.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_exposed_engine_pins_only_the_configs_own_root() {
+        let dir = ScratchDir::new("desktop-local-exposed-pin-config-root");
+        let paths = scratch_paths(&dir);
+        let file = paths.library().config_file();
+        let mut config = Config::load_for_edit(&file)
+            .expect("the config reads")
+            .expect("the scratch config is there");
+        let download = dir.path().join("downloads");
+        let outside = dir.path().join("unfinished");
+        std::fs::create_dir_all(&outside).expect("make the unfinished folder");
+        config.download_dir = download.clone();
+        config.downloads.unfinished_dir = Some(outside.clone());
+        config.server = Some(ServerConfig {
+            bind: "127.0.0.1:0".parse().expect("a loopback bind"),
+            allowed_roots: Vec::new(),
+            ..ServerConfig::default()
+        });
+        config.save(&file).expect("write the serving config");
+        let this = start_exposed_offline(&paths)
+            .await
+            .expect("the exposed engine starts");
+        assert!(this.exposed());
+        let new_default = outside.join("new-default");
+        std::fs::create_dir_all(&new_default).expect("make the new default folder");
+        let (base, secret) = this.endpoint();
+        let body = serde_json::json!({
+            "default_dir": new_default.to_string_lossy(),
+            "unfinished_dir": outside.to_string_lossy(),
+            "start_paused": false,
+            "watch_dir": null,
+        });
+        let (status, text) = put_json(&base, &secret, "/api/v1/settings/downloads", body).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let saved = Config::load_for_edit(&file)
+            .expect("the config reads")
+            .expect("the config is there");
+        assert_eq!(
+            saved
+                .server
+                .as_ref()
+                .expect("a server section")
+                .allowed_roots,
+            vec![download],
+            "only the config's own root was pinned"
+        );
+        this.stop().await;
+    }
+
+    /// A download folder below a regular file cannot be made, but the window engine must still start
+    /// and accept a save to a usable folder.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unmakeable_download_folder_does_not_stop_the_window_engine() {
+        let dir = ScratchDir::new("desktop-local-unmakeable-download");
+        let paths = scratch_paths(&dir);
+        let file = paths.library().config_file();
+        let mut config = Config::load_for_edit(&file)
+            .expect("the config reads")
+            .expect("the scratch config is there");
+        let blocker = dir.path().join("regular-file");
+        std::fs::write(&blocker, "not a folder").expect("make the regular file");
+        config.download_dir = blocker.join("downloads");
+        config
+            .save(&file)
+            .expect("write the unusable download folder");
+
+        let this = start_offline(&paths)
+            .await
+            .expect("the window engine starts without the unusable root");
+        let usable = dir.path().join("usable");
+        std::fs::create_dir_all(&usable).expect("make the usable folder");
+        let (base, secret) = this.endpoint();
+        let (status, text) = put_json(
+            &base,
+            &secret,
+            "/api/v1/settings/downloads",
+            downloads_body(&usable),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        this.stop().await;
+    }
+
+    /// An unusable watch folder is omitted from the serving engine's roots with a warning, and the
+    /// exposed engine stays up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unusable_watch_folder_does_not_stop_serving() {
+        let dir = ScratchDir::new("desktop-local-unusable-watch");
+        let paths = scratch_paths(&dir);
+        let file = paths.library().config_file();
+        let mut config = Config::load_for_edit(&file)
+            .expect("the config reads")
+            .expect("the scratch config is there");
+        let blocker = dir.path().join("regular-file");
+        std::fs::write(&blocker, "not a folder").expect("make the regular file");
+        config.downloads.watch_dir = Some(blocker.join("watch"));
+        config.server = Some(ServerConfig {
+            bind: "127.0.0.1:0".parse().expect("a loopback bind"),
+            ..ServerConfig::default()
+        });
+        config.save(&file).expect("write the unusable watch folder");
+
+        let this = start_exposed_offline(&paths)
+            .await
+            .expect("the exposed engine starts without the unusable watch root");
+        assert!(this.exposed(), "the engine remains exposed");
+        this.stop().await;
+    }
+
+    /// The blocklist file named at startup is a loader exception only. It loads and can be kept by a
+    /// Privacy save, but it never becomes a folder root and a different outside file is still refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_starting_blocklist_file_is_only_a_loader_exception() {
+        let dir = ScratchDir::new("desktop-local-blocklist-loader-exception");
+        let paths = scratch_paths(&dir);
+        let file = paths.library().config_file();
+        let mut config = Config::load_for_edit(&file)
+            .expect("the config reads")
+            .expect("the scratch config is there");
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).expect("make the configured root");
+        std::fs::create_dir_all(&outside).expect("make the outside folder");
+        let list = outside.join("block.p2p");
+        let other = outside.join("other.p2p");
+        std::fs::write(&list, "one:10.5.0.1-10.5.0.2\n").expect("write the blocklist");
+        std::fs::write(&other, "one:10.6.0.1-10.6.0.2\n").expect("write the other list");
+        config.download_dir = root.clone();
+        config.privacy.blocklist = Some(list.to_string_lossy().to_string());
+        config.server = Some(ServerConfig {
+            bind: "127.0.0.1:0".parse().expect("a loopback bind"),
+            allowed_roots: vec![root],
+            ..ServerConfig::default()
+        });
+        config.save(&file).expect("write the blocklist config");
+        let this = start_exposed_offline(&paths)
+            .await
+            .expect("the exposed engine starts");
+        let (base, secret) = this.endpoint();
+        let client = reqwest::Client::new();
+        let mut view = serde_json::Value::Null;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let response = client
+                    .get(format!("{base}/api/v1/settings"))
+                    .bearer_auth(&secret)
+                    .send()
+                    .await
+                    .expect("the settings answer");
+                assert_eq!(response.status(), StatusCode::OK);
+                let candidate: serde_json::Value = response.json().await.expect("a settings view");
+                if candidate["privacy"]["blocklist_state"]["ranges"] == 1
+                    && candidate["privacy"]["blocklist_state"]["problem"].is_null()
+                {
+                    view = candidate;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the blocklist loaded without a problem");
+
+        let roots_answer = client
+            .get(format!("{base}/api/v1/fs/roots"))
+            .bearer_auth(&secret)
+            .send()
+            .await
+            .expect("the roots answer");
+        assert_eq!(roots_answer.status(), StatusCode::OK);
+        let roots: Vec<String> = roots_answer.json().await.expect("a list of roots");
+        assert!(!roots.contains(&list.to_string_lossy().to_string()));
+
+        let privacy = view["privacy"].clone();
+        let body = |blocklist: String| {
+            serde_json::json!({
+                "dht": privacy["dht"],
+                "pex": privacy["pex"],
+                "lsd": privacy["lsd"],
+                "interface": privacy["interface"],
+                "blocklist": blocklist,
+            })
+        };
+        let (status, text) = put_json(
+            &base,
+            &secret,
+            "/api/v1/settings/privacy",
+            body(list.to_string_lossy().to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let (status, text) = put_json(
+            &base,
+            &secret,
+            "/api/v1/settings/privacy",
+            body(other.to_string_lossy().to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+        this.stop().await;
+    }
+
     /// The engine answers on loopback, opens for the launch secret and nothing else, and holds the library
     /// so a second start on the same directories is refused with the one line the app shows.
     #[tokio::test(flavor = "multi_thread")]
@@ -967,9 +1333,29 @@ pub(crate) mod tests {
         assert!(written.server.is_none(), "no server section was written");
 
         let download_dir = config.download_dir.clone();
-        let engine = super::with_allowed_roots(config, &library, false);
-        let roots = engine.server.expect("a section in memory").allowed_roots;
-        assert_eq!(roots.first(), Some(&download_dir));
+        let config = super::with_allowed_roots(config, &library);
+        assert_eq!(
+            config
+                .server
+                .as_ref()
+                .expect("a section in memory")
+                .allowed_roots,
+            vec![download_dir.clone()],
+            "the config keeps only its own root"
+        );
+        let roots = super::run_roots(&config, false);
+        let machine = fbtt_core::fs_list::machine_roots(&download_dir);
+        assert!(
+            machine.len() > 1,
+            "a download-only list is not enough: {machine:?}"
+        );
+        assert_eq!(roots, machine);
+        if let Some(home) = fbtt_core::fs_list::browse_paths(&download_dir)
+            .get(1)
+            .filter(|home| home.is_dir())
+        {
+            assert!(machine.contains(home), "the real home folder is a root");
+        }
         let unique: std::collections::BTreeSet<_> = roots.iter().collect();
         assert_eq!(unique.len(), roots.len(), "no root is repeated: {roots:?}");
         let after = Config::load_for_edit(&library.config_file())
@@ -1001,8 +1387,17 @@ pub(crate) mod tests {
             ..ServerConfig::default()
         });
 
-        let engine = super::with_allowed_roots(config, &library, true);
-        let roots = engine.server.expect("a section in memory").allowed_roots;
+        let config = super::with_allowed_roots(config, &library);
+        assert_eq!(
+            config
+                .server
+                .as_ref()
+                .expect("a section in memory")
+                .allowed_roots,
+            vec![configured.clone()],
+            "appended folders stay out of the config"
+        );
+        let roots = super::run_roots(&config, true);
         assert_eq!(
             roots,
             vec![configured, download.clone(), outside],
@@ -1042,9 +1437,49 @@ pub(crate) mod tests {
         config.downloads.watch_dir = Some(outside.clone());
         config.server = Some(ServerConfig::default());
 
-        let engine = super::with_allowed_roots(config, &library, true);
-        let roots = engine.server.expect("a section in memory").allowed_roots;
+        let config = super::with_allowed_roots(config, &library);
+        assert_eq!(
+            config
+                .server
+                .as_ref()
+                .expect("a section in memory")
+                .allowed_roots,
+            vec![download.clone()]
+        );
+        let roots = super::run_roots(&config, true);
         assert_eq!(roots, vec![download, outside]);
+    }
+
+    /// A symlink inside a serving root that leads outside it is not considered contained. The runtime
+    /// roots therefore include the link itself, where the resolved containment check can refuse it.
+    #[cfg(unix)]
+    #[test]
+    fn serving_roots_append_a_symlink_that_leads_outside() {
+        let dir = ScratchDir::new("desktop-local-serving-symlink");
+        let paths = scratch_paths(&dir);
+        let library = paths.library();
+        let mut config = Config::load_for_edit(&library.config_file())
+            .expect("the config reads")
+            .expect("the scratch config is there");
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).expect("make the root");
+        std::fs::create_dir_all(&outside).expect("make the outside folder");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&outside, &link).expect("make the symlink");
+        config.download_dir = root.clone();
+        config.downloads.unfinished_dir = Some(link.clone());
+        config.server = Some(ServerConfig {
+            allowed_roots: vec![root],
+            ..ServerConfig::default()
+        });
+
+        let config = super::with_allowed_roots(config, &library);
+        let roots = super::run_roots(&config, true);
+        assert!(
+            roots.contains(&link),
+            "the escaping link was appended: {roots:?}"
+        );
     }
 
     /// A config.yaml whose `proxy:` cannot be used is the startup problem: This computer does not start an

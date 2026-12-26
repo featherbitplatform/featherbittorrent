@@ -531,8 +531,8 @@ mod tests {
     async fn running(name: &str) -> Running {
         let dir = ScratchDir::new(name);
         let paths = scratch_paths(&dir);
-        // No `server:` section: the window's own engine still has the download folder as its root, so a
-        // torrent can be added while serving is off (the fresh-library fix).
+        // No `server:` section: the window-only engine's runtime roots still include the download
+        // folder, so a torrent can be added while serving is off.
         let library = paths.library();
         let config = Config::load_for_edit(&library.config_file())
             .expect("reads")
