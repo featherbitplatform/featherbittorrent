@@ -76,12 +76,12 @@ function FolderField({ client, label, value, start, onChange }: FolderFieldProps
   // A folder just switched on has none yet: the picker opens for it.
   const [open, setOpen] = useState(value === '')
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex flex-wrap items-center gap-2">
+    <div className="flex min-w-0 flex-col gap-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
         {value === '' ? (
           <span className="text-[12px] text-muted">Choose a folder.</span>
         ) : (
-          <code className="min-w-0 break-all font-mono text-[12px] text-strong">{value}</code>
+          <code className="min-w-0 truncate font-mono text-[12px] text-strong">{value}</code>
         )}
         <Button
           variant="secondary"
@@ -209,13 +209,13 @@ export default function DownloadsSection({ client: given }: { client?: Api }) {
 
   return (
     <form
-      className="flex max-w-xl flex-col gap-5"
+      className="flex min-w-0 max-w-xl flex-col gap-5"
       onSubmit={(event) => {
         event.preventDefault()
         void save()
       }}
     >
-      <fieldset className="flex flex-col gap-2 border-0 p-0">
+      <fieldset className="flex min-w-0 flex-col gap-2 border-0 p-0">
         <legend className="mb-2 text-[13px] text-body">Default folder</legend>
         <FolderField
           client={client}
@@ -226,7 +226,7 @@ export default function DownloadsSection({ client: given }: { client?: Api }) {
         />
       </fieldset>
 
-      <fieldset className="flex flex-col gap-2 border-0 p-0">
+      <fieldset className="flex min-w-0 flex-col gap-2 border-0 p-0">
         <legend className="mb-2 text-[13px] text-body">Unfinished folder</legend>
         <label className={ROW}>
           <input
@@ -258,7 +258,7 @@ export default function DownloadsSection({ client: given }: { client?: Api }) {
         Start torrents paused
       </label>
 
-      <fieldset className="flex flex-col gap-2 border-0 p-0">
+      <fieldset className="flex min-w-0 flex-col gap-2 border-0 p-0">
         <legend className="mb-2 text-[13px] text-body">Watch folder</legend>
         <label className={ROW}>
           <input

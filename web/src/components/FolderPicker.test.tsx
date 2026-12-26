@@ -5,7 +5,8 @@
  *
  * @module components/FolderPicker.test
  */
-import { act, cleanup, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import FolderPicker from './FolderPicker'
 import { createClient } from '../api/client'
@@ -94,6 +95,48 @@ describe('opening a value with nested roots', () => {
     expect(listed).toEqual([])
     expect(onPathChange).not.toHaveBeenCalled()
     expect(container.querySelector('[aria-pressed="true"]')).toBeNull()
+  })
+})
+
+describe('the first saved row scroll', () => {
+  it('scrolls once when the row appears and not after later clicks', async () => {
+    const { client } = server(['/'], {
+      '/': ['data'],
+      '/data': ['saved'],
+      '/data/saved': [],
+    })
+    const scrollIntoView = vi.fn()
+    const original = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = scrollIntoView
+
+    function Harness() {
+      const [value, setValue] = useState('/data/saved')
+      return <FolderPicker client={client} value={value} keep onPathChange={setValue} />
+    }
+
+    try {
+      const { container } = render(<Harness />)
+      await waitFor(() => expect(row(container, '/data/saved')).not.toBeNull())
+      await flush()
+      expect(scrollIntoView).toHaveBeenCalledTimes(1)
+      expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' })
+
+      const dataRow = row(container, '/data') as Element
+      fireEvent.click(dataRow)
+      await flush()
+      fireEvent.click(dataRow)
+      await flush()
+      fireEvent.click(dataRow)
+      await flush()
+      fireEvent.click(row(container, '/') as Element)
+      await flush()
+      fireEvent.click(dataRow)
+      await waitFor(() => expect(row(container, '/data/saved')).not.toBeNull())
+      await flush()
+      expect(scrollIntoView).toHaveBeenCalledTimes(1)
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original
+    }
   })
 })
 

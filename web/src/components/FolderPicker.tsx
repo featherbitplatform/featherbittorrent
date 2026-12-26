@@ -75,6 +75,8 @@ interface RowProps {
   /** Bumped when a folder was created, so every open folder asks `list()` again and shows it. */
   reload: number
   onPick(path: string): void
+  /** Called after this row mounts, for the picker's one initial scroll. */
+  onRowMount(path: string, row: HTMLButtonElement): void
 }
 
 /** One folder and, once it is open, the folders `list()` says are inside it. */
@@ -90,9 +92,11 @@ function FolderRow({
   isOpen,
   reload,
   onPick,
+  onRowMount,
 }: RowProps) {
   const [dirs, setDirs] = useState<string[] | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const rowRef = useRef<HTMLButtonElement>(null)
   const isSelected = selected === path
 
   // Listed once per folder for as long as it stays open: the effect re-runs on open and on a new
@@ -120,11 +124,16 @@ function FolderRow({
     }
   }, [client, open, path, reload])
 
+  useEffect(() => {
+    if (rowRef.current !== null) onRowMount(path, rowRef.current)
+  }, [onRowMount, path])
+
   const note = isDefault ? DEFAULT_NOTE : isRoot ? ROOT_NOTE : null
 
   return (
     <li>
       <button
+        ref={rowRef}
         type="button"
         data-folder={path}
         aria-pressed={isSelected}
@@ -181,6 +190,7 @@ function FolderRow({
                 isOpen={isOpen}
                 reload={reload}
                 onPick={onPick}
+                onRowMount={onRowMount}
               />
             )
           })}
@@ -232,6 +242,17 @@ export default function FolderPicker({ client, value, onPathChange, start, keep 
   const valueRef = useRef(value)
   const startRef = useRef(start)
   const keepRef = useRef(keep)
+  const initialScrollPending = useRef(true)
+  const scrollTarget = useRef<string | null>(null)
+
+  /** Scroll the saved row only when it first appears, never after a later pick or remount. */
+  const scrollRow = useCallback((path: string, row: HTMLButtonElement): void => {
+    if (!initialScrollPending.current || scrollTarget.current !== path) return
+    initialScrollPending.current = false
+    if (typeof row.scrollIntoView === 'function') {
+      row.scrollIntoView({ block: 'nearest' })
+    }
+  }, [])
 
   /** Open only the chain from the deepest root containing this folder, so a pick is visible. */
   const expand = useCallback((path: string, availableRoots: string[]): void => {
@@ -245,6 +266,8 @@ export default function FolderPicker({ client, value, onPathChange, start, keep 
   }, [])
 
   useEffect(() => {
+    initialScrollPending.current = true
+    scrollTarget.current = null
     let cancelled = false
     async function load(): Promise<void> {
       try {
@@ -253,6 +276,8 @@ export default function FolderPicker({ client, value, onPathChange, start, keep 
         setRoots(list)
         if (keepRef.current) {
           // Nothing chosen yet: open the first root so there is something to pick, without picking it.
+          const target = valueRef.current !== '' ? valueRef.current : list[0]
+          scrollTarget.current = target ?? null
           if (valueRef.current !== '') expand(valueRef.current, list)
           else if (list.length > 0) expand(list[0] as string, list)
         } else if (list.length > 0) {
@@ -263,6 +288,7 @@ export default function FolderPicker({ client, value, onPathChange, start, keep 
             asked !== undefined && list.some((root: string) => isInside(root, asked))
               ? asked
               : (list[0] as string)
+          scrollTarget.current = first
           expand(first, list)
           onPathChange(first)
         }
@@ -398,7 +424,7 @@ export default function FolderPicker({ client, value, onPathChange, start, keep 
           {createError !== null && <Banner tone="danger">{createError}</Banner>}
         </div>
       )}
-      <div className="overflow-hidden rounded-card border border-rule bg-sunken">
+      <div className="max-h-[20rem] overflow-y-auto overflow-x-hidden rounded-card border border-rule bg-sunken">
         <ul role="list">
           {roots.map((root: string) => (
             <FolderRow
@@ -414,6 +440,7 @@ export default function FolderPicker({ client, value, onPathChange, start, keep 
               isOpen={isOpen}
               reload={reload}
               onPick={pick}
+              onRowMount={scrollRow}
             />
           ))}
         </ul>
