@@ -42,6 +42,9 @@ const config: Config = {
           routeBasePath: '/',
           sidebarPath: './sidebars.ts',
         },
+        // The blog's feeds are the one user of cheerio, whose selectors do not work with the css-select 7
+        // and domutils 4 that `overrides` in package.json sets for the security advisories of December
+        // 2026. Before turning the blog on, move to a cheerio built on them and drop those overrides.
         blog: false,
         theme: {
           customCss: './src/css/custom.css',
