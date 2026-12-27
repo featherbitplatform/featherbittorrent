@@ -25,7 +25,7 @@ function server(
   beforeList?: (path: string) => Promise<void> | void,
 ) {
   const listed: string[] = []
-  const fetchFn = async (input: RequestInfo | URL, _init?: RequestInit): Promise<Response> => {
+  const fetchFn = async (input: RequestInfo | URL): Promise<Response> => {
     const url = String(input)
     if (url === '/api/v1/fs/roots') return json(200, roots)
     if (url.startsWith('/api/v1/fs/list')) {
