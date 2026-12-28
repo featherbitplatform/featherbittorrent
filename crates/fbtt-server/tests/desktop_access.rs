@@ -63,6 +63,7 @@ impl Served {
             launch_secret: LAUNCH_SECRET.to_string(),
             origins: vec![DESKTOP_ORIGIN.to_string()],
             expose,
+            roots: None,
             proxy_password: None,
         };
         let server = within(Server::start_desktop(
@@ -519,6 +520,7 @@ async fn start_with_secret(tag: &str, secret: String) -> Result<(), ServerError>
         launch_secret: secret,
         origins: vec![DESKTOP_ORIGIN.to_string()],
         expose: false,
+        roots: None,
         proxy_password: None,
     };
     let started = within(Server::start_desktop(
@@ -786,6 +788,7 @@ async fn start_with_worker(
         launch_secret: LAUNCH_SECRET.to_string(),
         origins: vec![DESKTOP_ORIGIN.to_string()],
         expose: false,
+        roots: None,
         proxy_password: worker.clone(),
     };
     let server = within(Server::start_desktop(
@@ -1498,6 +1501,7 @@ fn desktop_access_debug_never_prints_the_proxy_password() {
         launch_secret: LAUNCH_SECRET.to_string(),
         origins: Vec::new(),
         expose: false,
+        roots: None,
         proxy_password: Some(KeychainWorker::new(MemoryStore::holding(Some(
             PROXY_PASSWORD,
         )))),

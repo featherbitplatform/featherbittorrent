@@ -311,7 +311,46 @@ async fn the_view_shows_a_found_update() {
 /// check after the rebind would have reached the server.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rebind_hands_the_checker_the_new_network() {
-    let lib = Library::new("updates_rebind");
+    // A loaded machine can take the whole interval to get from the engine's start to the rebind,
+    // and then the scheduled check may have run on the old network and the last assertion would
+    // fail for the wrong reason. One attempt says so instead of failing (see [`rebind_scenario`]),
+    // and the test tries again on a longer interval, where the same stretch of the machine is
+    // slack enough. Each attempt runs on a library of its own, so two attempts never share state.
+    let attempts = [
+        (Duration::from_secs(5), "updates_rebind_5s"),
+        (Duration::from_secs(15), "updates_rebind_15s"),
+        (Duration::from_secs(45), "updates_rebind_45s"),
+    ];
+    let intervals = attempts.map(|(interval, _)| interval);
+    for (interval, tag) in attempts {
+        match rebind_scenario(interval, tag).await {
+            Outcome::Conclusive => return,
+            Outcome::TooSlow => {}
+        }
+    }
+    panic!("the machine was too slow for all three intervals: {intervals:?}");
+}
+
+/// Whether one attempt at the rebind scenario proved the point: the machine got from the start to
+/// the rebind inside the interval's slack, so the check scheduled after the rebind ran on the new
+/// network and the count says it never reached the server.
+enum Outcome {
+    Conclusive,
+    /// The machine took the whole slack to get to the rebind: the scheduled check may already have
+    /// run on the old network, so the scenario proves nothing and the caller can try a longer
+    /// interval.
+    TooSlow,
+}
+
+/// The rebind scenario on its own: an engine on `interval` with a library in a scratch directory
+/// named after `tag`, the interface comes back carrying an address the machine does not have, and
+/// the check that follows must fail at the bind instead of reaching the server. The slack is three
+/// fifths of the interval, as the three seconds of the five-second interval this replaced were:
+/// inside it the rebind lands before the scheduled check and the run is conclusive; past it, the
+/// run shuts down cleanly and answers [`Outcome::TooSlow`] instead of failing, because the
+/// scheduled check may already have run on the old network.
+async fn rebind_scenario(interval: Duration, tag: &str) -> Outcome {
+    let lib = Library::new(tag);
     let server = UpdatesServer::start(newer_release());
     let fake = FakeInterfaces::new(vec![iface(&["127.0.0.1"])]);
     let config = Config {
@@ -326,10 +365,11 @@ async fn a_rebind_hands_the_checker_the_new_network() {
         .with_interfaces(Arc::clone(&fake) as Arc<dyn Interfaces>, WATCH)
         .with_blocklist_from(server.addr)
         .with_updates_at(server.addr)
-        .with_update_interval(Duration::from_secs(5));
-    // The first check runs at start and anchors the interval, so the slack below is measured
+        .with_update_interval(interval);
+    // The first check runs at start and anchors the schedule, so the slack below is measured
     // from before the start, not after it.
     let started = std::time::Instant::now();
+    let slack = interval / 5 * 3;
     let lock = LibraryLock::acquire(&lib.paths.lock_file()).expect("lock the library");
     let (mut client, task, _session, _automation) =
         within(LocalBackend::start_for_test_with_options(
@@ -362,6 +402,15 @@ async fn a_rebind_hands_the_checker_the_new_network() {
         found.version, "9.0.0",
         "the first check found it: {found:?}"
     );
+    // The first check's own start anchored the schedule, and it started before this point: if
+    // the machine took the whole slack to get here, the second check is due already and may
+    // have run on the old network, so the count below would not be a real one. Under the slack
+    // no second check can be due yet, so the assertion below is one. Say too slow when it is
+    // not.
+    if started.elapsed() >= slack {
+        shutdown(client, task).await;
+        return Outcome::TooSlow;
+    }
     assert_eq!(
         server.accepted(),
         1,
@@ -369,19 +418,23 @@ async fn a_rebind_hands_the_checker_the_new_network() {
     );
 
     // The interface comes back carrying an address the machine does not have: the watcher reads
-    // the changed list and rebinds, and the checker gets the new network. The interval is five
-    // seconds, so the check that follows runs on the schedule - no save to hand it the network a
-    // second time - and fails at the bind instead of reaching the server. With the old binding it
-    // would have reached it.
+    // the changed list and rebinds, and the checker gets the new network. The check that follows
+    // runs on the schedule - no save to hand it the network a second time - and fails at the bind
+    // instead of reaching the server. With the old binding it would have reached it.
     fake.set(vec![iface(&["192.0.2.1"])]);
-    // The rebind lands within a watcher tick of this point. If the machine took more than three
-    // seconds of the five-second interval to get here, the scheduled check may have run before
-    // the rebind and the assertion below would fail for the wrong reason: say so instead.
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "the machine was too slow for this test's interval"
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    // The rebind lands within a watcher tick of this point. If the machine took the whole slack
+    // of the interval to get here, the scheduled check may have run before the rebind and the
+    // assertion below would fail for the wrong reason: shut down cleanly and say too slow, so
+    // the caller can try a longer interval instead of the test failing on a loaded machine.
+    if started.elapsed() >= slack {
+        shutdown(client, task).await;
+        return Outcome::TooSlow;
+    }
+    // The wait covers the scheduled check: the schedule is anchored at the first check's own
+    // start, which is at or after `started`, so the scheduled check is due before `now +
+    // interval`; the three seconds after that give it time to fail at the bind and leave the
+    // count where it is.
+    let deadline = std::time::Instant::now() + interval + Duration::from_secs(3);
     while server.accepted() < 2 && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -392,4 +445,5 @@ async fn a_rebind_hands_the_checker_the_new_network() {
          the server"
     );
     shutdown(client, task).await;
+    Outcome::Conclusive
 }

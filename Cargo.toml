@@ -4,7 +4,7 @@ resolver = "3"
 
 [workspace.package]
 # Bumped on the release/X.Y.Z branch; main holds the annotated vX.Y.Z tag.
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -248,7 +248,7 @@ tauri-plugin-opener = "=2.7.3"
 # The Linux tray check (Task 8): whether a StatusNotifier host owns `org.kde.StatusNotifierWatcher` on the
 # session bus, since the tray builder succeeds without one. Already in the tree through keyring's Linux
 # store, at its default features (async-io and the blocking API), so this adds no crates.
-zbus = "5.19"
+zbus = "5.19.1"
 # The update check (plan 2026-12-13-update-check): a release's `tag_name` is parsed as semver and
 # compared with the running version, so `0.10.0` is newer than `0.9.9` the way the spec says and not
 # the way a string comparison says. Already in the lock through the build tooling's own crates.

@@ -1251,11 +1251,14 @@ mod tests {
     }
 
     /// Under `https_only`, a redirect to an `http:` address that is not the one a test allowed is
-    /// refused with the https phrase: the allowed server answers `302` to a closed loopback port and
-    /// the fetch never follows it.
+    /// refused with the https phrase: the allowed server answers `302` to another loopback port and
+    /// the fetch never follows it. That port stays bound for the whole test: a freed one can be handed
+    /// to the server itself, whose redirect would then lead back to the address the test allowed.
     #[tokio::test]
     async fn a_small_fetch_refuses_a_redirect_to_plain_http() {
-        let elsewhere = format!("http://127.0.0.1:{}/latest", closed_port());
+        let other = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let port = other.local_addr().expect("its address").port();
+        let elsewhere = format!("http://127.0.0.1:{port}/latest");
         let server = SmallServer::start_with(&Answer::Redirect(elsewhere));
         let limits = Limits {
             headers: Vec::new(),

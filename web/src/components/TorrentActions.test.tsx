@@ -127,6 +127,25 @@ describe('TorrentActions', () => {
     })
   })
 
+  it('move opens on the settings default folder', async () => {
+    const client = fake({
+      roots: vi.fn(async () => ['/old', '/']),
+      list: vi.fn(async (path: string) => ({
+        path,
+        dirs: path === '/' ? ['new'] : path === '/new' ? ['place'] : [],
+      })),
+      settings: vi.fn(async () => ({
+        downloads: { default_dir: '/new/place', start_paused: false },
+      })),
+    })
+    open(client)
+    fireEvent.click(screen.getByRole('menuitem', { name: /move files/i }))
+    await waitFor(() => {
+      const folder = document.querySelector('[data-folder="/new/place"]')
+      expect(folder?.getAttribute('aria-pressed')).toBe('true')
+    })
+  })
+
   it('a refused move shows the reason in the banner', async () => {
     const client = fake({
       moveStorage: vi.fn(async () => {

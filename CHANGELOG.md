@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-28
+
+### Fixed
+
+- Desktop app: the download folder of This computer can be any folder on the computer, external drives included, where only subfolders of the current one could be chosen. Adding and moving torrents follow the same rule. While Serve the web UI is on, the folders stay limited to `server.allowed_roots`, or the download folder, and the folders the Downloads settings name. ([#123](https://github.com/featherbitplatform/featherbittorrent/pull/123))
+- Desktop app: when the default download folder cannot be used, for example because its drive is not connected, the message at the start names the folder and says what to do, and the library is left as it is. An unfinished or watch folder that is missing no longer matters to the start. ([#123](https://github.com/featherbitplatform/featherbittorrent/pull/123))
+- The folder list in Settings, Add torrent and Move files scrolls inside its own box and fits a phone screen, and Move files opens on the current default folder. ([#123](https://github.com/featherbitplatform/featherbittorrent/pull/123))
+
+### Security
+
+- Linux: `zbus` moves from 5.19.0 to 5.19.1 for RUSTSEC-2026-0724, where one crafted message from another program on the same D-Bus could cut the app off from it, and with it from the saved passwords and from links handed to the running desktop app. ([#123](https://github.com/featherbitplatform/featherbittorrent/pull/123))
+
 ## [0.6.0] - 2026-12-14
 
 ### Added
