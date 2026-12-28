@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-28
+
 ### Fixed
 
 - Desktop app: the download folder of This computer can be any folder on the computer, external drives included, where only subfolders of the current one could be chosen. Adding and moving torrents follow the same rule. While Serve the web UI is on, the folders stay limited to `server.allowed_roots`, or the download folder, and the folders the Downloads settings name. ([#123](https://github.com/featherbitplatform/featherbittorrent/pull/123))
