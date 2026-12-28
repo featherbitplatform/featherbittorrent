@@ -12,13 +12,13 @@
  * [`childPath`] joining the name onto its parent - taking the name for a path of its own would ask
  * the server about `music space` and be told it is outside the allowed folders.
  *
- * The picked folder and everything above it stay open, so a pick is visible instead of remembered
- * somewhere off screen. A child row draws the folder's own name - the parent path on the end of
- * every row would leave nothing but "/var/.../media/music sp..." to read - and keeps the full path
- * in the row's tooltip, its data attribute and the request, where a root row, having no parent to
- * borrow one from, draws its whole path. The two notes the prototype draws are here too: `default`
- * on the folder the server picks when asked to choose, `allowed root` on a root that is browsable
- * but is not that one.
+ * The picked folder and the chain from the deepest root containing it stay open, so a pick is visible
+ * instead of remembered somewhere off screen. Other roots and their ancestors stay closed. A child row
+ * draws the folder's own name - the parent path on the end of every row would leave nothing but
+ * "/var/.../media/music sp..." to read - and keeps the full path in the row's tooltip, its data attribute
+ * and the request, where a root row, having no parent to borrow one from, draws its whole path. The two
+ * notes the prototype draws are here too: `default` on the root named by `start`, or the first root when
+ * there is no `start`, and `allowed root` on a root that is browsable but is not that one.
  *
  * @module components/FolderPicker
  */
@@ -28,7 +28,7 @@ import { Folder, FolderOpen, FolderPlus } from 'lucide-react'
 import { errorMessage } from '../api/client'
 import type { Api } from '../api/client'
 import { displaySafe } from '../format'
-import { childPath } from '../paths'
+import { childPath, foldersTo, isInside } from '../paths'
 import Banner from './Banner'
 import Button from './Button'
 
@@ -49,10 +49,13 @@ function indentOf(depth: number): number {
   return 12 + depth * 20
 }
 
-/** The folders a path runs through on the way down, outermost first. */
-function ancestorsOf(path: string): string[] {
-  const parts = path.split('/').filter(Boolean)
-  return parts.slice(0, -1).map((_, index) => `/${parts.slice(0, index + 1).join('/')}`)
+/** The deepest root containing `path`, so nested roots do not open their ancestors as well. */
+function deepestRoot(roots: string[], path: string): string | null {
+  let deepest: string | null = null
+  for (const root of roots) {
+    if (isInside(root, path) && (deepest === null || root.length > deepest.length)) deepest = root
+  }
+  return deepest
 }
 
 interface RowProps {
@@ -72,6 +75,8 @@ interface RowProps {
   /** Bumped when a folder was created, so every open folder asks `list()` again and shows it. */
   reload: number
   onPick(path: string): void
+  /** Called after this row mounts, for the picker's one initial scroll. */
+  onRowMount(path: string, row: HTMLButtonElement): void
 }
 
 /** One folder and, once it is open, the folders `list()` says are inside it. */
@@ -87,9 +92,11 @@ function FolderRow({
   isOpen,
   reload,
   onPick,
+  onRowMount,
 }: RowProps) {
   const [dirs, setDirs] = useState<string[] | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const rowRef = useRef<HTMLButtonElement>(null)
   const isSelected = selected === path
 
   // Listed once per folder for as long as it stays open: the effect re-runs on open and on a new
@@ -117,11 +124,16 @@ function FolderRow({
     }
   }, [client, open, path, reload])
 
+  useEffect(() => {
+    if (rowRef.current !== null) onRowMount(path, rowRef.current)
+  }, [onRowMount, path])
+
   const note = isDefault ? DEFAULT_NOTE : isRoot ? ROOT_NOTE : null
 
   return (
     <li>
       <button
+        ref={rowRef}
         type="button"
         data-folder={path}
         aria-pressed={isSelected}
@@ -178,6 +190,7 @@ function FolderRow({
                 isOpen={isOpen}
                 reload={reload}
                 onPick={onPick}
+                onRowMount={onRowMount}
               />
             )
           })}
@@ -196,6 +209,7 @@ export interface FolderPickerProps {
   /**
    * The folder to start in instead of the first root, when it is inside one of the roots (the Add dialog
    * starts in the default folder the settings name). Anything else starts in the first root, as before.
+   * The `default` note is on the root exactly equal to this value, or on no root when none is equal.
    */
   start?: string
   /**
@@ -228,18 +242,32 @@ export default function FolderPicker({ client, value, onPathChange, start, keep 
   const valueRef = useRef(value)
   const startRef = useRef(start)
   const keepRef = useRef(keep)
+  const initialScrollPending = useRef(true)
+  const scrollTarget = useRef<string | null>(null)
 
-  /** Open this folder and every folder above it, so a pick is visible instead of remembered off screen. */
-  const expand = useCallback((path: string): void => {
+  /** Scroll the saved row only when it first appears, never after a later pick or remount. */
+  const scrollRow = useCallback((path: string, row: HTMLButtonElement): void => {
+    if (!initialScrollPending.current || scrollTarget.current !== path) return
+    initialScrollPending.current = false
+    if (typeof row.scrollIntoView === 'function') {
+      row.scrollIntoView({ block: 'nearest' })
+    }
+  }, [])
+
+  /** Open only the chain from the deepest root containing this folder, so a pick is visible. */
+  const expand = useCallback((path: string, availableRoots: string[]): void => {
     setOpenSet((current: ReadonlySet<string>) => {
+      const root = deepestRoot(availableRoots, path)
+      if (root === null) return current
       const next = new Set(current)
-      for (const folder of ancestorsOf(path)) next.add(folder)
-      next.add(path)
+      for (const folder of foldersTo(root, path)) next.add(folder)
       return next
     })
   }, [])
 
   useEffect(() => {
+    initialScrollPending.current = true
+    scrollTarget.current = null
     let cancelled = false
     async function load(): Promise<void> {
       try {
@@ -248,15 +276,20 @@ export default function FolderPicker({ client, value, onPathChange, start, keep 
         setRoots(list)
         if (keepRef.current) {
           // Nothing chosen yet: open the first root so there is something to pick, without picking it.
-          if (valueRef.current !== '') expand(valueRef.current)
-          else if (list.length > 0) expand(list[0] as string)
+          const target = valueRef.current !== '' ? valueRef.current : list[0]
+          scrollTarget.current = target ?? null
+          if (valueRef.current !== '') expand(valueRef.current, list)
+          else if (list.length > 0) expand(list[0] as string, list)
         } else if (list.length > 0) {
           // The dialog starts inside the server's default folder, not at the roof of the filesystem,
           // and it starts *inside* it: the folder is picked and opened in the same breath.
           const asked = startRef.current
-          const inside = (root: string): boolean => asked === root || (asked?.startsWith(`${root}/`) ?? false)
-          const first = asked !== undefined && list.some(inside) ? asked : (list[0] as string)
-          expand(first)
+          const first =
+            asked !== undefined && list.some((root: string) => isInside(root, asked))
+              ? asked
+              : (list[0] as string)
+          scrollTarget.current = first
+          expand(first, list)
           onPathChange(first)
         }
       } catch (cause) {
@@ -277,8 +310,11 @@ export default function FolderPicker({ client, value, onPathChange, start, keep 
     return <p className="px-3 py-2 font-mono text-[12px] text-muted">Reading the folders...</p>
 
   const isOpen = (path: string): boolean => openSet.has(path)
+  const defaultRoot = start === undefined ? roots[0] : start
 
   function pick(path: string): void {
+    // A person's pick wins over a slow initial reveal: never scroll the list afterwards.
+    initialScrollPending.current = false
     setCreateError(null)
     if (path === value) {
       // Clicking the picked folder again closes its list: the row is the only handle on it.
@@ -289,12 +325,13 @@ export default function FolderPicker({ client, value, onPathChange, start, keep 
       })
       return
     }
-    expand(path)
+    expand(path, roots ?? [])
     onPathChange(path)
   }
 
   /** Make the folder inside the one shown, send the name as typed (the server owns the rules), then open it. */
   async function create(): Promise<void> {
+    initialScrollPending.current = false
     if (creating || folderName.trim() === '' || value === '') return
     setCreating(true)
     try {
@@ -302,7 +339,7 @@ export default function FolderPicker({ client, value, onPathChange, start, keep 
       setCreateError(null)
       closeNaming()
       setReload((count: number) => count + 1)
-      expand(made)
+      expand(made, roots ?? [])
       onPathChange(made)
     } catch (cause) {
       setCreateError(errorMessage(cause))
@@ -390,22 +427,23 @@ export default function FolderPicker({ client, value, onPathChange, start, keep 
           {createError !== null && <Banner tone="danger">{createError}</Banner>}
         </div>
       )}
-      <div className="overflow-hidden rounded-card border border-rule bg-sunken">
+      <div className="max-h-[20rem] overflow-y-auto overflow-x-hidden rounded-card border border-rule bg-sunken">
         <ul role="list">
-          {roots.map((root: string, index: number) => (
+          {roots.map((root: string) => (
             <FolderRow
               key={root}
               client={client}
               path={root}
               label={root}
               depth={0}
-              isDefault={index === 0}
+              isDefault={root === defaultRoot}
               isRoot
               selected={value}
               open={isOpen(root)}
               isOpen={isOpen}
               reload={reload}
               onPick={pick}
+              onRowMount={scrollRow}
             />
           ))}
         </ul>

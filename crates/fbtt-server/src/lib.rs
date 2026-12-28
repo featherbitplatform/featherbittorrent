@@ -24,4 +24,6 @@ pub use auth::{Clock, FbttAuth, LOGIN_NAMESPACE};
 pub use keychain::{
     KEYCHAIN_BUSY, KEYCHAIN_DEADLINE, KEYCHAIN_TIMED_OUT, KeychainCallError, KeychainWorker,
 };
-pub use server::{DesktopAccess, MIN_LAUNCH_SECRET_CHARS, ProxyPasswordStore, Server, ServerError};
+pub use server::{
+    DesktopAccess, DesktopRoots, MIN_LAUNCH_SECRET_CHARS, ProxyPasswordStore, Server, ServerError,
+};

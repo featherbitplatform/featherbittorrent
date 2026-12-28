@@ -66,16 +66,18 @@ interface FolderFieldProps {
   client: Api
   label: string
   value: string
+  /** The saved default folder, which marks the default root after every save. */
+  start: string
   onChange(path: string): void
 }
 
 /** One folder: its path, and a button that opens the picker on the server's roots. */
-function FolderField({ client, label, value, onChange }: FolderFieldProps) {
+function FolderField({ client, label, value, start, onChange }: FolderFieldProps) {
   // A folder just switched on has none yet: the picker opens for it.
   const [open, setOpen] = useState(value === '')
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex flex-wrap items-center gap-2">
+    <div className="flex min-w-0 flex-col gap-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
         {value === '' ? (
           <span className="text-[12px] text-muted">Choose a folder.</span>
         ) : (
@@ -91,7 +93,16 @@ function FolderField({ client, label, value, onChange }: FolderFieldProps) {
           {open ? 'Done' : 'Choose...'}
         </Button>
       </div>
-      {open && <FolderPicker client={client} value={value} keep label={label} onPathChange={onChange} />}
+      {open && (
+        <FolderPicker
+          client={client}
+          value={value}
+          start={start}
+          keep
+          label={label}
+          onPathChange={onChange}
+        />
+      )}
     </div>
   )
 }
@@ -198,18 +209,24 @@ export default function DownloadsSection({ client: given }: { client?: Api }) {
 
   return (
     <form
-      className="flex max-w-xl flex-col gap-5"
+      className="flex min-w-0 max-w-xl flex-col gap-5"
       onSubmit={(event) => {
         event.preventDefault()
         void save()
       }}
     >
-      <fieldset className="flex flex-col gap-2 border-0 p-0">
+      <fieldset className="flex min-w-0 flex-col gap-2 border-0 p-0">
         <legend className="mb-2 text-[13px] text-body">Default folder</legend>
-        <FolderField client={client} label="Default folder" value={values.defaultDir} onChange={setDefaultDir} />
+        <FolderField
+          client={client}
+          label="Default folder"
+          value={values.defaultDir}
+          start={settings.default_dir}
+          onChange={setDefaultDir}
+        />
       </fieldset>
 
-      <fieldset className="flex flex-col gap-2 border-0 p-0">
+      <fieldset className="flex min-w-0 flex-col gap-2 border-0 p-0">
         <legend className="mb-2 text-[13px] text-body">Unfinished folder</legend>
         <label className={ROW}>
           <input
@@ -225,6 +242,7 @@ export default function DownloadsSection({ client: given }: { client?: Api }) {
             client={client}
             label="Unfinished folder"
             value={values.unfinishedDir}
+            start={settings.default_dir}
             onChange={setUnfinishedDir}
           />
         )}
@@ -240,7 +258,7 @@ export default function DownloadsSection({ client: given }: { client?: Api }) {
         Start torrents paused
       </label>
 
-      <fieldset className="flex flex-col gap-2 border-0 p-0">
+      <fieldset className="flex min-w-0 flex-col gap-2 border-0 p-0">
         <legend className="mb-2 text-[13px] text-body">Watch folder</legend>
         <label className={ROW}>
           <input
@@ -252,7 +270,13 @@ export default function DownloadsSection({ client: given }: { client?: Api }) {
           Use a watch folder
         </label>
         {values.watchDir !== null && (
-          <FolderField client={client} label="Watch folder" value={values.watchDir} onChange={setWatchDir} />
+          <FolderField
+            client={client}
+            label="Watch folder"
+            value={values.watchDir}
+            start={settings.default_dir}
+            onChange={setWatchDir}
+          />
         )}
         <Problem text={settings.watch_problem} />
       </fieldset>

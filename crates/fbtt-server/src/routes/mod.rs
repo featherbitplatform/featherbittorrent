@@ -116,7 +116,9 @@ pub(crate) struct Shared {
     changing_config: tokio::sync::Mutex<()>,
     /// What this run started on, its folders already rooted in the library. The config to write back
     /// when `config.yaml` is not there yet, so that saving a device cannot invent a different library
-    /// than the one being served.
+    /// than the one being served. Kept as it belongs in a file ([`Config::for_the_file`]): roots that are
+    /// only the resolved download folder are left empty, so a save that moves the folder decides whether
+    /// to pin the old one exactly as it does with a file that is there.
     base_config: Config,
     /// The config as the last write left it, this run's own to begin with: what the settings route
     /// reports the downloads section from, so a screen reads back what a save wrote rather than what the
@@ -135,6 +137,9 @@ pub(crate) struct Shared {
     /// answers to itself. See [`fs`]. An `Arc<[..]>` rather than a `Vec` because listing a folder runs on
     /// the blocking pool and hands the roots no ownership it should not have to share.
     roots: Arc<[fs::Root]>,
+    /// The config's own roots when this run started, kept separately from the runtime roots for
+    /// pinning a downloads save. Runtime-only folders never enter this list.
+    config_roots: Arc<[std::path::PathBuf]>,
     /// The library being served, for the routes that answer about a torrent ([`stream`]): which torrents
     /// there are, whether one's metadata has arrived, which files it has. fbt-api holds its own clone of the
     /// same session ([`crate::Server`]), and every clone is the same session, so the address this route
@@ -282,6 +287,7 @@ impl Shared {
         // The login stores are built from the server section; a config with none is the defaults, which is
         // what `Server::build` serves on in the same case.
         let server = config.server.clone().unwrap_or_default();
+        let config_roots = server.allowed_roots.clone();
         let devices = Mutex::new(DeviceTable::build(&server.auth.devices));
         // A launch secret means the desktop app started this engine - with `expose` off it is the app's
         // own alone, with it on the secret is accepted beside the config's logins - and only then may a
@@ -297,11 +303,12 @@ impl Shared {
             users: server.auth.users.clone(),
             devices,
             changing_config: tokio::sync::Mutex::new(()),
-            base_config: config,
+            base_config: config.for_the_file(),
             current,
             program_editable,
             paths,
             roots: roots.into(),
+            config_roots: config_roots.into(),
             session,
             base_settings: Mutex::new(base_settings),
             running_connection,
@@ -835,10 +842,10 @@ impl Shared {
         locked(&self.current).clone()
     }
 
-    /// The folders this run serves, as `config.yaml` spells them: what a submitted downloads folder has to
-    /// be inside, and what gets pinned into the file before a change moves the download folder.
+    /// The config's own roots when this run started, as `config.yaml` spells them. These are the roots
+    /// a downloads save may pin; runtime-only additions are deliberately not included.
     pub(crate) fn served_roots(&self) -> Vec<std::path::PathBuf> {
-        self.roots.iter().map(|root| root.given.clone()).collect()
+        self.config_roots.to_vec()
     }
 
     /// The folders this run serves in both spellings, given and canonical: what a submitted downloads

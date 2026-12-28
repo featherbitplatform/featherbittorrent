@@ -62,6 +62,10 @@ pub enum ServerError {
     /// and a folder the API may name but that is not there has nothing to browse.
     #[error("{0}")]
     Root(String),
+    /// A required desktop root could not be prepared. The path is kept so the desktop can give
+    /// download-folder-specific guidance without the server knowing product copy.
+    #[error("{problem}")]
+    RootAt { path: PathBuf, problem: String },
     /// The Argon2 work that lets an unknown user name cost a password check could not be prepared: the
     /// blocking pool refused the job, which means this process is already being shut down or has run out
     /// of memory for it. Without that work every wrong user name would answer immediately, and anyone
@@ -81,6 +85,20 @@ pub enum ServerError {
     LaunchSecret,
 }
 
+/// The folders a desktop run may name, separated by whether an unusable folder must stop the start.
+/// Checked and required folders are prepared strictly; optional roots are warned about and omitted. The
+/// roots are kept in picker order: required first, then optional. A checked folder is not a root.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopRoots {
+    /// Folders that must be usable before the engine starts, prepared first and never listed: a download
+    /// folder one of the roots below already covers is still one the library cannot run without.
+    pub check: Vec<PathBuf>,
+    /// Folders required for this run, including the default download folder.
+    pub required: Vec<PathBuf>,
+    /// Folders that may be omitted when they cannot be used.
+    pub optional: Vec<PathBuf>,
+}
+
 /// How the desktop app reaches the engine it starts ([`Server::start_desktop`]).
 ///
 /// The app makes a secret at every launch, keeps it in memory only, and presents it as a bearer token (or
@@ -97,6 +115,10 @@ pub struct DesktopAccess {
     /// accept the launch secret alone. `true`: serve the config's `server` section exactly as
     /// [`Server::start`] does, and accept the launch secret beside its logins.
     pub expose: bool,
+    /// The required and optional folders this run may name, in place of the config's
+    /// `server.allowed_roots`; never written to the file. `None` uses the config's roots exactly as
+    /// before.
+    pub roots: Option<DesktopRoots>,
     /// Where the proxy password is kept instead of `config.yaml`: the system keychain the app files its
     /// passwords in. With one that is [`available`](ProxyPasswordStore::available), the engine starts on
     /// the password it holds, a proxy save writes the password there and never into the file, and the
@@ -414,6 +436,7 @@ impl Server {
         // or a run serving a library somewhere other than where its config points) may hand a config that
         // says nothing about a server, and the defaults are then what an unwritten section means.
         let server = config.server.clone().unwrap_or_default();
+        let roots_override = desktop.as_ref().and_then(|access| access.roots.clone());
         // The desktop app's own engine, serving nobody else: loopback on a port the OS picks, whatever the
         // config asks, because the window is the only client and the secret the only credential.
         let secret_only = desktop.as_ref().is_some_and(|access| !access.expose);
@@ -443,7 +466,10 @@ impl Server {
         warn_if_passwords_are_exposed(bind, auth_on, passwords_in_use);
         warn_on_hosts_that_cannot_match(&server.allowed_hosts);
 
-        let roots = prepare_roots(&server.allowed_roots).await?;
+        let roots = match roots_override {
+            Some(configured) => prepare_desktop_roots(configured).await?,
+            None => prepare_roots(&server.allowed_roots).await?,
+        };
         // Both spellings of every root go to fbt-api too: it enforces the same containment on the paths
         // its own routes take (save targets, move destinations), and this is the one place the two
         // servers of this library agree about what is allowed.
@@ -579,13 +605,28 @@ impl Server {
         // reason: a route cannot be given a library that does not exist yet.
         // The blocklist loader, on the same session. A file source must be inside the folders this server
         // serves, checked again at every load, links followed.
-        let roots_for_blocklist: Arc<[fs::Root]> = roots.clone().into();
+        let start_blocklist = config.privacy.blocklist.clone();
+        let mut blocklist_roots = roots.clone();
+        if launch.is_some()
+            && let Some(Ok(fbtt_core::blocklist::Source::File(path))) = start_blocklist
+                .as_deref()
+                .map(fbtt_core::blocklist::Source::parse)
+        {
+            // A desktop's configured list is allowed to be read by its loader even when it is outside
+            // the folder roots. This entry is only for the loader: it is not handed to fbt-api or the
+            // folder routes, and the file itself satisfies the loader's starts_with containment check.
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            blocklist_roots.push(fs::Root {
+                given: path,
+                canonical,
+            });
+        }
+        let roots_for_blocklist: Arc<[fs::Root]> = blocklist_roots.into();
         let (blocklist, blocklist_task) = fbtt_core::blocklist::Blocklist::spawn(
             engine.session().clone(),
             Some(roots_for_blocklist),
             options.blocklist_exempt(),
         );
-        let start_blocklist = config.privacy.blocklist.clone();
         // The update checker, beside the blocklist loader and stopped the same way. It starts
         // switched off and takes its switch and network from the config's `check_updates` key and
         // this run's network; the address asked is `LATEST_URL` unless a test's options pointed it
@@ -981,6 +1022,64 @@ async fn prepare_roots(configured: &[PathBuf]) -> Result<Vec<fs::Root>, ServerEr
             ))
         })?
         .map_err(ServerError::Root)
+}
+
+/// Prepare required desktop roots strictly, retaining the failing path for the desktop's own error
+/// message. This runs before the engine is started, just like the config-root preparation for `serve`.
+async fn prepare_required_roots(configured: &[PathBuf]) -> Result<Vec<fs::Root>, ServerError> {
+    let configured = configured.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut roots = Vec::new();
+        for given in configured {
+            match fs::Root::prepare(std::slice::from_ref(&given)) {
+                Ok(mut prepared) => roots.append(&mut prepared),
+                Err(problem) => {
+                    return Err(ServerError::RootAt {
+                        path: given,
+                        problem,
+                    });
+                }
+            }
+        }
+        Ok(roots)
+    })
+    .await
+    .map_err(|problem| {
+        ServerError::Root(format!(
+            "the allowed folders could not be prepared ({problem})"
+        ))
+    })?
+}
+
+/// Prepare optional desktop roots without letting one unusable folder stop the engine. Every failure
+/// is warned about once and omitted; an empty optional result is not itself a startup error.
+async fn prepare_optional_roots(configured: &[PathBuf]) -> Result<Vec<fs::Root>, ServerError> {
+    let configured = configured.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut roots = Vec::new();
+        for given in configured {
+            match fs::Root::prepare(std::slice::from_ref(&given)) {
+                Ok(mut prepared) => roots.append(&mut prepared),
+                Err(problem) => tracing::warn!("{problem}"),
+            }
+        }
+        roots
+    })
+    .await
+    .map_err(|problem| {
+        ServerError::Root(format!(
+            "the allowed folders could not be prepared ({problem})"
+        ))
+    })
+}
+
+/// Prepare a desktop run's required roots first and its optional roots second, preserving picker order.
+/// The checked folders come before both, so their problem is the one reported, and are not in the answer.
+async fn prepare_desktop_roots(configured: DesktopRoots) -> Result<Vec<fs::Root>, ServerError> {
+    prepare_required_roots(&configured.check).await?;
+    let mut roots = prepare_required_roots(&configured.required).await?;
+    roots.extend(prepare_optional_roots(&configured.optional).await?);
+    Ok(roots)
 }
 
 /// The warning about passwords on a bind address anyone can reach, or `None` when there is nothing to

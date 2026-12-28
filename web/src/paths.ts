@@ -11,6 +11,11 @@
  * @module paths
  */
 
+/** The separator used by `childPath` for this spelling of a path. */
+function pathSeparator(path: string): string {
+  return path.includes('\\') && !path.includes('/') ? '\\' : '/'
+}
+
 /**
  * The absolute path of a folder `list()` only named, given the path of its parent.
  *
@@ -19,6 +24,39 @@
  * (`/`, `C:\`) is not doubled.
  */
 export function childPath(parent: string, name: string): string {
-  const separator = parent.includes('\\') && !parent.includes('/') ? '\\' : '/'
+  const separator = pathSeparator(parent)
   return parent.endsWith(separator) ? parent + name : parent + separator + name
+}
+
+/**
+ * The part of `path` below `root`, including its leading separator, or null when `path` is outside it.
+ * Trailing separators on a root do not change the answer, and a separator is required at the boundary so
+ * `/srv/downloads-wide` is not below `/srv/downloads`.
+ */
+function relativeTo(root: string, path: string): string | null {
+  if (root === '') return null
+  const base = root.replace(/[\\/]+$/, '')
+  if (path === root || path === base) return ''
+  if (!path.startsWith(base)) return null
+  const rest = path.slice(base.length)
+  if (rest === '') return ''
+  return rest.startsWith(pathSeparator(root)) ? rest : null
+}
+
+/** Whether `path` is `root` itself or a folder below it, for POSIX and Windows spellings alike. */
+export function isInside(root: string, path: string): boolean {
+  return relativeTo(root, path) !== null
+}
+
+/** The folders from `root` down to `path`, both included, built with {@link childPath}. */
+export function foldersTo(root: string, path: string): string[] {
+  const relative = relativeTo(root, path)
+  if (relative === null) return []
+  const folders = [root]
+  const names = relative.split(pathSeparator(root)).filter(Boolean)
+  for (const name of names) {
+    const parent = folders[folders.length - 1]
+    if (parent !== undefined) folders.push(childPath(parent, name))
+  }
+  return folders
 }
